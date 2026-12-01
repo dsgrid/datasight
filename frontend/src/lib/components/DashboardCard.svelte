@@ -57,6 +57,14 @@
     appliedFilterCount > 0 && rowCount === 0 && !cardError,
   );
 
+  // A rerun can also find no rows without any filter; don't show a blank card.
+  let emptyChart = $derived(
+    item.type === "chart" &&
+      rowCount === 0 &&
+      !item.html &&
+      !item.render_plotly_spec,
+  );
+
   let skippedFilterTooltip = $derived(
     skippedFilters
       .map(({ filter, status }) => {
@@ -232,15 +240,19 @@
           {cardError}
         </div>
       </div>
-    {:else if emptyAfterFilter}
+    {:else if emptyAfterFilter || emptyChart}
       <div
         class="absolute inset-0 z-10 flex flex-col items-center justify-center
           gap-1 p-4 text-center bg-surface/95 backdrop-blur-sm"
       >
-        <div class="text-xs font-medium text-text-primary">No rows after filter</div>
-        <div class="text-[11px] text-text-secondary">
-          {appliedFilterCount} active filter{appliedFilterCount === 1 ? "" : "s"} excluded every row.
+        <div class="text-xs font-medium text-text-primary">
+          {emptyAfterFilter ? "No rows after filter" : "No rows"}
         </div>
+        {#if emptyAfterFilter}
+          <div class="text-[11px] text-text-secondary">
+            {appliedFilterCount} active filter{appliedFilterCount === 1 ? "" : "s"} excluded every row.
+          </div>
+        {/if}
       </div>
     {/if}
     {#if item.type === "chart" && isDeckSpec(item.render_plotly_spec)}

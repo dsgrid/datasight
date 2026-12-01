@@ -195,6 +195,15 @@ async def test_session_and_dashboard_exports_contain_map(deck_spec, built_render
         assert "datasightRenderDeckMap" in html
 
 
+def test_dashboard_export_of_an_emptied_map_does_not_draw_the_template():
+    template = {"kind": "deck", "layers": [{"type": "scatter", "sql": "SELECT 1"}]}
+    html = export_dashboard_html(
+        [{"type": "chart", "html": "", "render_plotly_spec": None, "plotly_spec": template}]
+    )
+    assert "No rows to display" in html
+    assert "renderDeckMap" not in html
+
+
 async def test_python_export_writes_layer_sql_not_chart(deck_spec):
     script = export_session_python(_events(deck_spec))
     compile(script, "export.py", "exec")

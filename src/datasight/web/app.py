@@ -4112,8 +4112,9 @@ async def run_dashboard_card(request: Request, state: AppState = Depends(get_sta
     filters = body.get("filters") or []
     if not isinstance(filters, list):
         return {"ok": False, "error": "filters must be a list"}
-    allowed_columns = body.get("allowed_columns") or []
-    if allowed_columns:
+    # None means the card's columns are unknown; an empty list allows no filter.
+    allowed_columns = body.get("allowed_columns")
+    if allowed_columns is not None:
         if not isinstance(allowed_columns, list):
             return {"ok": False, "error": "allowed_columns must be a list"}
         allowed_column_set = {str(column) for column in allowed_columns}
@@ -4174,6 +4175,14 @@ async def run_dashboard_card(request: Request, state: AppState = Depends(get_sta
     }
 
 
+def _dashboard_item_columns(item: dict[str, Any]) -> list[Any] | None:
+    """Return the columns a card's last run reported, or None if unknown."""
+    source_meta = item.get("source_meta")
+    meta = source_meta.get("meta") if isinstance(source_meta, dict) else None
+    columns = meta.get("columns") if isinstance(meta, dict) else None
+    return columns if isinstance(columns, list) else None
+
+
 @app.post("/api/dashboard/filter-values")
 async def get_dashboard_filter_values(request: Request, state: AppState = Depends(get_state)):  # noqa: C901
     """Return distinct post-aggregation values for a dashboard filter column."""
@@ -4225,9 +4234,17 @@ async def get_dashboard_filter_values(request: Request, state: AppState = Depend
             continue
         if item.get("type") not in {"chart", "table"}:
             continue
+        item_filters = comparison_filters
+        known_columns = _dashboard_item_columns(item)
+        if known_columns is not None:
+            if column not in known_columns:
+                continue
+            item_filters = [
+                f for f in comparison_filters if str(f.get("column")).strip() in known_columns
+            ]
         for sql in item_queries(item):
             try:
-                filtered_sql = _apply_dashboard_filters(sql, comparison_filters)
+                filtered_sql = _apply_dashboard_filters(sql, item_filters)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc), "values": []}
 
@@ -4278,7 +4295,9 @@ async def add_report(request: Request, state: AppState = Depends(get_state)):
 
 
 @app.patch("/api/reports/{report_id}")
-async def update_report(report_id: int, request: Request, state: AppState = Depends(get_state)):
+async def update_report(  # noqa: C901
+    report_id: int, request: Request, state: AppState = Depends(get_state)
+):
     """Update a saved report's SQL, name, or plotly_spec."""
     if state.reports is None:
         return {"ok": False, "error": "No project loaded"}
@@ -4295,6 +4314,16 @@ async def update_report(report_id: int, request: Request, state: AppState = Depe
         fields["plotly_spec"] = body["plotly_spec"]
     if not fields:
         return {"ok": False, "error": "No fields to update"}
+    report = state.reports.get(report_id)
+    if report and report["tool"] == "visualize_map":
+        # A map runs its layers' SQL; the report's own SQL is only a display copy.
+        if "plotly_spec" in fields:
+            spec = fields["plotly_spec"]
+            fields["sql"] = normalize_map_input({"plotly_spec": spec})["sql"]
+            if not fields["sql"]:
+                return {"ok": False, "error": "A map needs at least one layer with SQL"}
+        elif "sql" in fields:
+            return {"ok": False, "error": "Edit a map's SQL in its layers"}
     updated = state.reports.update(report_id, fields)
     if updated is None:
         return {"ok": False, "error": "Report not found"}

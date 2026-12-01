@@ -295,9 +295,22 @@ def test_chat_map_is_stored_and_can_be_rerun(isolated_web_state: None, project_d
                 "plotly_spec": saved["plotly_spec"],
             },
         ).json()["report"]
-        rerun = client.post(f"/api/reports/{report['id']}/run").json()
+        url = f"/api/reports/{report['id']}"
+        rerun = client.post(f"{url}/run").json()
         assert rerun["type"] == "chart"
         assert rerun["plotly_spec"]["layers"][1]["length"] == 10
+
+        # Only the layers' SQL runs, so an edit must change the layers.
+        assert client.patch(url, json={"sql": "SELECT 1"}).json()["ok"] is False
+        assert client.patch(url, json={"plotly_spec": {"layers": []}}).json()["ok"] is False
+        edited = json.loads(json.dumps(saved["plotly_spec"]))
+        edited["layers"][0]["sql"] += " WHERE customer_state = 'CA'"
+        updated = client.patch(url, json={"sql": "SELECT 1", "plotly_spec": edited}).json()[
+            "report"
+        ]
+        assert "WHERE customer_state = 'CA'" in updated["sql"]
+        rerun = client.post(f"{url}/run").json()
+        assert [layer["length"] for layer in rerun["plotly_spec"]["layers"]] == [4, 10]
 
         # A dashboard filter applies to every layer.
         card = client.post(
@@ -312,12 +325,49 @@ def test_chat_map_is_stored_and_can_be_rerun(isolated_web_state: None, project_d
         assert card["ok"] is True, card
         assert [layer["length"] for layer in card["plotly_spec"]["layers"]] == [4, 4]
 
+        empty = client.post(
+            "/api/dashboard/run-card",
+            json={
+                "sql": saved["sql"],
+                "tool": "visualize_map",
+                "plotly_spec": saved["plotly_spec"],
+                "filters": [{"column": "customer_state", "operator": "eq", "value": "ZZ"}],
+            },
+        ).json()
+        assert empty["ok"] is True
+        assert empty["plotly_spec"] is None
+        assert empty["meta"]["row_count"] == 0
+
+        # A map whose layers share no column accepts no filter (None means unknown).
+        refused = client.post(
+            "/api/dashboard/run-card",
+            json={
+                "sql": saved["sql"],
+                "tool": "visualize_map",
+                "plotly_spec": saved["plotly_spec"],
+                "filters": [{"column": "customer_state", "operator": "eq", "value": "CA"}],
+                "allowed_columns": [],
+            },
+        ).json()
+        assert "not shared" in refused["error"]
+
         values = client.post(
             "/api/dashboard/filter-values",
             json={
                 "column": "customer_state",
+                "filters": [{"column": "missing", "operator": "eq", "value": 1}],
                 "items": [
-                    {"type": "chart", "sql": saved["sql"], "plotly_spec": saved["plotly_spec"]}
+                    {
+                        "type": "chart",
+                        "sql": saved["sql"],
+                        "plotly_spec": saved["plotly_spec"],
+                        "source_meta": {"meta": {"columns": ["lat", "lon", "customer_state"]}},
+                    },
+                    {
+                        "type": "table",
+                        "sql": "SELECT 1 AS other",
+                        "source_meta": {"meta": {"columns": []}},
+                    },
                 ],
             },
         ).json()

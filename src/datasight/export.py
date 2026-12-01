@@ -837,7 +837,9 @@ def _build_dashboard_cards(  # noqa: C901
             spec = item.get("render_plotly_spec")
             if not isinstance(spec, dict):
                 spec = _extract_plotly_spec(item.get("html", ""))
-            if not isinstance(spec, dict):
+            # An explicit null means the last run had no rows to draw.
+            emptied = "render_plotly_spec" in item and item["render_plotly_spec"] is None
+            if not isinstance(spec, dict) and not emptied:
                 candidate = item.get("plotly_spec")
                 spec = candidate if isinstance(candidate, dict) else None
             if spec and is_deck_spec(spec):
@@ -851,7 +853,9 @@ def _build_dashboard_cards(  # noqa: C901
             else:
                 # Fallback to iframe if no spec is available
                 card["is_iframe"] = True
-                card["html"] = escape_html_attr(item.get("html", ""))
+                card["html"] = escape_html_attr(
+                    item.get("html") or ("<p>No rows to display.</p>" if emptied else "")
+                )
         elif item_type == "note":
             card["is_note"] = True
             card["markdown"] = escape_html_attr(item.get("markdown", ""))
