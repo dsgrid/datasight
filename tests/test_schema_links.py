@@ -237,7 +237,7 @@ async def test_validate_url_safety_rejects_private_dns_resolution(monkeypatch):
     import asyncio
 
     monkeypatch.setattr(
-        asyncio.get_event_loop_policy().get_event_loop().__class__,
+        asyncio.get_running_loop().__class__,
         "getaddrinfo",
         _fake_getaddrinfo,
     )
@@ -254,7 +254,7 @@ async def test_validate_url_safety_allows_public_host_with_mocked_dns(monkeypatc
     import asyncio
 
     monkeypatch.setattr(
-        asyncio.get_event_loop_policy().get_event_loop().__class__,
+        asyncio.get_running_loop().__class__,
         "getaddrinfo",
         _fake_getaddrinfo,
     )

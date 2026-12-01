@@ -137,7 +137,7 @@ def export(  # noqa: C901
         table.add_column("Title", overflow="fold")
         table.add_column("Messages", justify="right")
         for s in sessions:
-            table.add_row(s["id"], s["title"], str(s["messages"]))
+            table.add_row(str(s["id"]), str(s["title"]), str(s["messages"]))
         console.print(table)
         return
 
