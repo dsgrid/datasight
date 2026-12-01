@@ -197,33 +197,54 @@ def _series_to_json_list(series: pd.Series) -> list[Any]:
     return out.tolist()
 
 
-def split_traces_by_group(traces: list[dict[str, Any]], df: pd.DataFrame) -> list[dict[str, Any]]:
-    """Auto-split traces when ``name`` references a DataFrame column."""
+def _resolve_column_refs(val: Any, df: pd.DataFrame) -> Any:
+    """Replace column names in ``val``, at any depth, with that column's values."""
+    if isinstance(val, dict):
+        if "literal" in val and len(val) == 1:
+            return val["literal"]
+        return {k: _resolve_column_refs(v, df) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_resolve_column_refs(item, df) for item in val]
+    if isinstance(val, str) and val in df.columns:
+        return _series_to_json_list(df[val])
+    return val
+
+
+def _has_column_ref(val: Any, columns: set[str]) -> bool:
+    if isinstance(val, dict):
+        if "literal" in val and len(val) == 1:
+            return False
+        return any(_has_column_ref(v, columns) for v in val.values())
+    if isinstance(val, list):
+        return any(_has_column_ref(item, columns) for item in val)
+    return isinstance(val, str) and val in columns
+
+
+def split_traces_by_group(
+    traces: list[dict[str, Any]], df: pd.DataFrame
+) -> list[tuple[dict[str, Any], pd.DataFrame]]:
+    """Auto-split traces when ``name`` references a DataFrame column.
+
+    Returns ``(trace, rows)`` pairs, with column references left unresolved, so
+    that every reference in a trace resolves against that trace's own rows.
+    """
     columns = set(df.columns)
-    expanded: list[dict[str, Any]] = []
+    expanded: list[tuple[dict[str, Any], pd.DataFrame]] = []
 
     for trace in traces:
         group_col = trace.get("name")
-        if not isinstance(group_col, str) or group_col not in columns:
-            expanded.append(trace)
-            continue
-
-        col_keys = [
-            k
-            for k, v in trace.items()
-            if k not in ("type", "mode", "name") and isinstance(v, str) and v in columns
-        ]
-        if not col_keys:
-            expanded.append(trace)
+        refs = {k: v for k, v in trace.items() if k not in ("type", "mode", "name")}
+        # A trace with no column refs would split into identical copies.
+        if (
+            not isinstance(group_col, str)
+            or group_col not in columns
+            or not _has_column_ref(refs, columns)
+        ):
+            expanded.append((trace, df))
             continue
 
         for group_value, sub_df in df.groupby(group_col, sort=True):
-            new_trace = {k: v for k, v in trace.items() if k != "name"}
-            new_trace["name"] = str(group_value)
-            for k in col_keys:
-                col_name = trace[k]
-                new_trace[k] = _series_to_json_list(sub_df[col_name])
-            expanded.append(new_trace)
+            expanded.append(({**trace, "name": str(group_value)}, sub_df))
 
     return expanded
 
@@ -231,31 +252,15 @@ def split_traces_by_group(traces: list[dict[str, Any]], df: pd.DataFrame) -> lis
 def resolve_plotly_spec(spec: dict[str, Any], df: pd.DataFrame) -> dict[str, Any]:
     """Replace column name references in a Plotly spec with actual data arrays."""
     df = coerce_dates(df)
-    columns = set(df.columns)
-
-    raw_traces = spec.get("data", [])
-    raw_traces = split_traces_by_group(raw_traces, df)
-
-    def _resolve_value(val: Any) -> Any:
-        if isinstance(val, dict):
-            if "literal" in val and len(val) == 1:
-                return val["literal"]
-            return {k: _resolve_value(v) for k, v in val.items()}
-        if isinstance(val, list):
-            return [_resolve_value(item) for item in val]
-        if isinstance(val, str) and val in columns:
-            return _series_to_json_list(df[val])
-        return val
 
     resolved: dict[str, Any] = {"data": []}
-    for trace in raw_traces:
-        resolved_trace = {}
-        for key, val in trace.items():
-            if key in ("type", "name"):
-                resolved_trace[key] = val
-            else:
-                resolved_trace[key] = _resolve_value(val)
-        resolved["data"].append(resolved_trace)
+    for trace, rows in split_traces_by_group(spec.get("data", []), df):
+        resolved["data"].append(
+            {
+                key: val if key in ("type", "name") else _resolve_column_refs(val, rows)
+                for key, val in trace.items()
+            }
+        )
     if "layout" in spec:
         resolved["layout"] = spec["layout"]
     return apply_consistent_category_colors(resolved)

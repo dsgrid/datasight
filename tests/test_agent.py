@@ -149,8 +149,57 @@ def test_split_traces_by_group():
     traces = [{"type": "scatter", "x": "year", "y": "val", "name": "state"}]
     expanded = split_traces_by_group(traces, df)
     assert len(expanded) == 2
-    names = {t["name"] for t in expanded}
+    names = {trace["name"] for trace, _ in expanded}
     assert names == {"CA", "NY"}
+    assert [list(rows["val"]) for _, rows in expanded] == [[10, 20], [30, 40]]
+
+
+@pytest.fixture
+def grouped_sites_df():
+    return pd.DataFrame(
+        {"g": ["a", "b", "a"], "lat": [1, 2, 3], "lon": [4, 5, 6], "mw": [10, 20, 30]}
+    )
+
+
+def test_resolve_plotly_spec_nested_refs_follow_group(grouped_sites_df):
+    spec = {
+        "data": [
+            {
+                "type": "scattermap",
+                "name": "g",
+                "lat": "lat",
+                "lon": "lon",
+                "marker": {"size": "mw", "line": {"color": "mw"}},
+            }
+        ]
+    }
+    a, b = resolve_plotly_spec(spec, grouped_sites_df)["data"]
+    assert a["lat"] == [1, 3]
+    assert a["marker"]["size"] == [10, 30]
+    assert b["marker"]["size"] == [20]
+    assert a["marker"]["line"]["color"] == [10, 30]
+    assert b["marker"]["line"]["color"] == [20]
+
+
+def test_resolve_plotly_spec_splits_when_only_refs_are_nested(grouped_sites_df):
+    spec = {"data": [{"type": "bar", "name": "g", "marker": {"size": "mw"}}]}
+    traces = resolve_plotly_spec(spec, grouped_sites_df)["data"]
+    assert [t["marker"]["size"] for t in traces] == [[10, 30], [20]]
+
+
+def test_resolve_plotly_spec_nested_literal_untouched(grouped_sites_df):
+    spec = {
+        "data": [{"type": "bar", "name": "g", "x": "lat", "marker": {"size": {"literal": "mw"}}}]
+    }
+    traces = resolve_plotly_spec(spec, grouped_sites_df)["data"]
+    assert [t["marker"]["size"] for t in traces] == ["mw", "mw"]
+
+
+def test_resolve_plotly_spec_values_matching_column_names_not_reresolved():
+    """A data value that equals a column name must stay a value."""
+    df = pd.DataFrame({"g": ["a", "a"], "x": ["y", "z"], "y": [1, 2]})
+    spec = {"data": [{"type": "bar", "name": "g", "x": "x", "y": "y"}]}
+    assert resolve_plotly_spec(spec, df)["data"][0]["x"] == ["y", "z"]
 
 
 def test_resolve_plotly_spec_assigns_stable_trace_colors():
