@@ -92,7 +92,7 @@ the same names so the script overwrites in place.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--format` | `table` | Output format: `table`, `csv`, or `json` |
-| `--chart-format` | -- | Chart export format: `html`, `json`, or `png` |
+| `--chart-format` | -- | Chart export format: `html`, `json`, or `png` (maps: `html` or `json`) |
 | `-o` / `--output` | -- | Save output to a file instead of printing |
 | `--print-sql` | off | Print executed SQL queries to the console |
 | `--sql-script` | -- | Write executed queries to a re-runnable SQL script |

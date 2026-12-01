@@ -1411,6 +1411,7 @@ def test_run_report_returns_plotly_spec(monkeypatch):
             {
                 "result_html": "<html><script>chart</script></html>",
                 "meta": {"sql": "select 1", "tool": "visualize_data", "row_count": 1},
+                "plotly_spec": {"data": [{"type": "bar", "x": [1]}]},
             },
         )()
 
@@ -1431,7 +1432,8 @@ def test_run_report_returns_plotly_spec(monkeypatch):
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True
-    assert body["plotly_spec"]["data"][0]["type"] == "bar"
+    # The resolved spec, which can be drawn, not the saved one with column names.
+    assert body["plotly_spec"]["data"][0] == {"type": "bar", "x": [1]}
 
 
 def test_sql_execute_returns_error_for_empty_sql():

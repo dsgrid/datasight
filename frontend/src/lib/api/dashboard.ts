@@ -100,9 +100,9 @@ export async function rerunDashboardCards(
   for (const item of items) {
     if (!item.sql || (item.type !== "chart" && item.type !== "table")) continue;
     const result = await runDashboardCard({ item, filters });
-    if (!result.html) continue;
+    if (!result.html && !result.plotly_spec) continue;
     dashboardStore.updateItem(item.id, {
-      html: result.html,
+      html: result.html ?? "",
       render_plotly_spec: result.plotly_spec ?? item.render_plotly_spec,
       plotly_spec: item.plotly_spec ?? result.plotly_spec,
       source_meta: {

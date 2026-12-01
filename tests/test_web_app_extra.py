@@ -231,6 +231,133 @@ def test_chat_visualize_streams_plotly_spec_by_reference(
         assert '"x": ["CA", "FL", "NY", "TX"]' not in cached_body
 
 
+MAP_LAYERS = [
+    {
+        "type": "scatter",
+        "sql": "SELECT 40 AS lat, -100 AS lon, customer_state FROM orders",
+        "lat": "lat",
+        "lon": "lon",
+        "color": "customer_state",
+    },
+    {
+        "type": "hexagon",
+        "sql": "SELECT 41 AS lat, -99 AS lon, customer_state FROM orders",
+        "lat": "lat",
+        "lon": "lon",
+    },
+]
+
+
+def _stub_map_turn() -> StubLLMClient:
+    return StubLLMClient(
+        responses=[
+            LLMResponse(
+                content=[
+                    ToolUseBlock(
+                        id="tool_1",
+                        name="visualize_map",
+                        input={"title": "Orders", "layers": MAP_LAYERS},
+                    )
+                ],
+                stop_reason="tool_use",
+                usage=Usage(input_tokens=1, output_tokens=1),
+            ),
+            LLMResponse(
+                content=[TextBlock(text="Here is the map.")],
+                stop_reason="end_turn",
+                usage=Usage(input_tokens=1, output_tokens=1),
+            ),
+        ]
+    )
+
+
+def test_chat_map_is_stored_and_can_be_rerun(isolated_web_state: None, project_dir: str) -> None:
+    with TestClient(web_app.app) as client:
+        client.post("/api/projects/load", json={"path": project_dir})
+        web_app._state.llm_client = _typed_stub(_stub_map_turn())
+        body = client.post("/api/chat", json={"message": "map it", "session_id": "map1"}).text
+        assert '"plotly_spec_ref"' in body
+
+        events = client.get("/api/conversations/map1").json()["events"]
+        by_type = {e["event"]: e["data"] for e in events}
+        assert by_type["tool_result"]["type"] == "chart"
+        assert by_type["tool_result"]["plotly_spec"]["layers"][0]["length"] == 10
+        assert by_type["provenance"]["tools"][0]["tool"] == "visualize_map"
+
+        # What the UI pins and saves: the unresolved input from tool_start.
+        saved = by_type["tool_start"]["input"]
+        report = client.post(
+            "/api/reports",
+            json={
+                "sql": saved["sql"],
+                "tool": "visualize_map",
+                "name": "Orders",
+                "plotly_spec": saved["plotly_spec"],
+            },
+        ).json()["report"]
+        rerun = client.post(f"/api/reports/{report['id']}/run").json()
+        assert rerun["type"] == "chart"
+        assert rerun["plotly_spec"]["layers"][1]["length"] == 10
+
+        # A dashboard filter applies to every layer.
+        card = client.post(
+            "/api/dashboard/run-card",
+            json={
+                "sql": saved["sql"],
+                "tool": "visualize_map",
+                "plotly_spec": saved["plotly_spec"],
+                "filters": [{"column": "customer_state", "operator": "eq", "value": "CA"}],
+            },
+        ).json()
+        assert card["ok"] is True, card
+        assert [layer["length"] for layer in card["plotly_spec"]["layers"]] == [4, 4]
+
+        values = client.post(
+            "/api/dashboard/filter-values",
+            json={
+                "column": "customer_state",
+                "items": [
+                    {"type": "chart", "sql": saved["sql"], "plotly_spec": saved["plotly_spec"]}
+                ],
+            },
+        ).json()
+        assert sorted(values["values"]) == ["CA", "FL", "NY", "TX"]
+
+
+@pytest.mark.parametrize("reject_second", [False, True])
+def test_chat_map_confirms_each_layer(
+    isolated_web_state: None,
+    project_dir: str,
+    monkeypatch: pytest.MonkeyPatch,
+    reject_second: bool,
+) -> None:
+    asked: list[str] = []
+
+    async def fake_confirmation(block, tool_input, state):  # noqa: ARG001
+        asked.append(tool_input["sql"])
+        yield "event: confirm_sql\ndata: {}\n\n"
+        if len(asked) == 2 and reject_second:
+            yield "SKIP:rejected"
+        elif len(asked) == 2:
+            tool_input["sql"] += " WHERE customer_state = 'CA'"
+
+    monkeypatch.setattr(web_app, "_handle_sql_confirmation", fake_confirmation)
+    with TestClient(web_app.app) as client:
+        client.post("/api/projects/load", json={"path": project_dir})
+        web_app._state.llm_client = _typed_stub(_stub_map_turn())
+        web_app._state.confirm_sql = True
+        client.post("/api/chat", json={"message": "map it", "session_id": "map2"})
+        events = client.get("/api/conversations/map2").json()["events"]
+
+    assert asked == [layer["sql"] for layer in MAP_LAYERS]
+    results = [e["data"] for e in events if e["event"] == "tool_result"]
+    if reject_second:
+        assert results == []
+    else:
+        lengths = [layer["length"] for layer in results[0]["plotly_spec"]["layers"]]
+        assert lengths == [10, 4]
+
+
 def test_chat_cache_hit_on_second_identical_question(
     isolated_web_state: None, project_dir: str
 ) -> None:

@@ -229,7 +229,7 @@
             ? () =>
                 bookmarkResult(
                   toolCtx.sql,
-                  "visualize_data",
+                  toolCtx.tool,
                   event.title || "",
                 )
             : undefined}

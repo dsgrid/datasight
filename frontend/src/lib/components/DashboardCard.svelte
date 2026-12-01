@@ -9,6 +9,8 @@
   import type { DashboardItem } from "$lib/stores/dashboard.svelte";
   import { sanitizeHtml } from "$lib/utils/markdown";
   import { toastStore } from "$lib/stores/toast.svelte";
+  import { isDeckSpec } from "$lib/map/renderDeckMap";
+  import DeckMap from "./DeckMap.svelte";
   import PlotlyChart, { type PlotlyPoint } from "./PlotlyChart.svelte";
 
   interface Props {
@@ -241,7 +243,9 @@
         </div>
       </div>
     {/if}
-    {#if item.type === "chart" && (item.html || item.render_plotly_spec)}
+    {#if item.type === "chart" && isDeckSpec(item.render_plotly_spec)}
+      <DeckMap spec={item.render_plotly_spec} className="w-full h-full min-h-[300px] border-0" />
+    {:else if item.type === "chart" && (item.html || item.render_plotly_spec)}
       <PlotlyChart
         html={item.html || ""}
         plotlySpec={item.render_plotly_spec}

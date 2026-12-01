@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from decimal import Decimal
 from hashlib import blake2b
 from dataclasses import dataclass, field
 from typing import Any
@@ -266,6 +267,174 @@ def resolve_plotly_spec(spec: dict[str, Any], df: pd.DataFrame) -> dict[str, Any
     return apply_consistent_category_colors(resolved)
 
 
+# ---------------------------------------------------------------------------
+# Map (deck.gl) specs
+# ---------------------------------------------------------------------------
+
+MAX_MAP_LAYERS = 5
+MAX_MAP_ROWS_PER_LAYER = 200_000
+
+# Layer type -> (required column keys, optional column keys). ``source`` and
+# ``target`` each hold a [lon, lat] pair of columns; every other key holds one.
+_MAP_LAYER_KEYS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "scatter": (("lat", "lon"), ("radius", "color")),
+    "line": (("source", "target"), ("color",)),
+    "arc": (("source", "target"), ("color",)),
+    "hexagon": (("lat", "lon"), ("weight",)),
+    "geojson": (("geometry",), ("fill",)),
+}
+
+
+def _decode_json(value: Any) -> Any:
+    """Decode a nested tool argument that a backend returned as a JSON string."""
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return None
+
+
+def normalize_map_input(input_data: dict[str, Any]) -> dict[str, Any]:
+    """Put visualize_map input into the ``sql``/``title``/``plotly_spec`` shape of charts.
+
+    Accepts the LLM's tool input (top-level ``view`` and ``layers``) or its own
+    output, so a stored map can be re-run from a report or dashboard card. ``sql``
+    is every layer's SQL joined for display; it is never executed.
+    """
+    spec = _decode_json(input_data.get("plotly_spec"))
+    source = spec if isinstance(spec, dict) else input_data
+    raw_layers = _decode_json(source.get("layers"))
+    layers: list[Any] = []
+    for layer in raw_layers if isinstance(raw_layers, list) else []:
+        layer = _decode_json(layer)
+        if isinstance(layer, dict):
+            # Drop data, length, palette and domain from an already resolved layer.
+            layer = {
+                k: v for k, v in layer.items() if k not in ("data", "length", "palette", "domain")
+            }
+            layer["sql"] = str(layer.get("sql") or "").strip().rstrip(";")
+        layers.append(layer)
+    view = _decode_json(source.get("view"))
+    return {
+        "title": input_data.get("title") or "Map",
+        "sql": ";\n\n".join(layer["sql"] for layer in layers if isinstance(layer, dict)),
+        "plotly_spec": {
+            "kind": "deck",
+            "view": view if isinstance(view, dict) else None,
+            "layers": layers,
+        },
+    }
+
+
+def _map_layer_columns(layer: dict[str, Any], df: pd.DataFrame) -> list[str]:
+    """Return the columns a map layer uses, or raise ValueError if it is malformed."""
+    layer_type = layer.get("type")
+    if layer_type not in _MAP_LAYER_KEYS:
+        valid = ", ".join(_MAP_LAYER_KEYS)
+        msg = f"Unknown layer type {layer_type!r}. Valid types: {valid}."
+        raise ValueError(msg)
+    required, optional = _MAP_LAYER_KEYS[layer_type]
+
+    columns: list[Any] = []
+    for key in (*required, *optional):
+        value = layer.get(key)
+        if value is None:
+            if key in required:
+                msg = f"A {layer_type} layer needs {key!r}."
+                raise ValueError(msg)
+        elif key in ("source", "target"):
+            if not isinstance(value, list) or len(value) != 2:
+                msg = f"{key!r} must be a [lon column, lat column] pair."
+                raise ValueError(msg)
+            columns.extend(value)
+        else:
+            columns.append(value)
+    tooltip = layer.get("tooltip") or []
+    if not isinstance(tooltip, list):
+        msg = "'tooltip' must be a list of column names."
+        raise ValueError(msg)
+    columns.extend(tooltip)
+
+    available = set(df.columns)
+    missing = [str(c) for c in columns if not isinstance(c, str) or c not in available]
+    if missing:
+        msg = (
+            f"Columns not in the query result: {', '.join(missing)}. "
+            f"Available columns: {', '.join(map(str, df.columns))}."
+        )
+        raise ValueError(msg)
+    return list(dict.fromkeys(columns))
+
+
+def _map_column(series: pd.Series) -> pd.Series:
+    """Convert Decimal columns (Postgres NUMERIC) to float so they count as numeric."""
+    if series.dtype == object and any(isinstance(v, Decimal) for v in series):
+        return pd.to_numeric(series, errors="coerce")
+    return series
+
+
+def _map_column_values(series: pd.Series) -> list[Any]:
+    return [
+        v if v is None or isinstance(v, (str, int, float, bool)) else str(v)
+        for v in _series_to_json_list(series)
+    ]
+
+
+def resolve_map_layer(layer: dict[str, Any], df: pd.DataFrame) -> dict[str, Any]:
+    """Attach a layer's raw columns and color scale to it.
+
+    The column-to-accessor mapping happens in the browser (``renderDeckMap.ts``).
+    Raises ValueError, with a message the LLM can act on, for a bad layer.
+    """
+    columns = _map_layer_columns(layer, df)
+    if len(df) > MAX_MAP_ROWS_PER_LAYER:
+        msg = (
+            f"The query returned {len(df):,} rows; the limit is {MAX_MAP_ROWS_PER_LAYER:,} "
+            "per layer. Aggregate in SQL, for example by rounding the coordinates."
+        )
+        raise ValueError(msg)
+
+    data = {col: _map_column(df[col]) for col in columns}
+    resolved = {
+        **layer,
+        "data": {col: _map_column_values(series) for col, series in data.items()},
+        "length": len(df),
+    }
+    color_col = layer.get("fill") if layer["type"] == "geojson" else layer.get("color")
+    if color_col is None:
+        return resolved
+
+    series = data[color_col]
+    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+        finite = [v for v in resolved["data"][color_col] if v is not None]
+        if finite:
+            resolved["domain"] = [min(finite), max(finite)]
+    else:
+        values = dict.fromkeys(v for v in resolved["data"][color_col] if v is not None)
+        # Keys match JavaScript's String(value): booleans are lowercase.
+        resolved["palette"] = {
+            v if isinstance(v, str) else json.dumps(v): _stable_category_color(v) for v in values
+        }
+    return resolved
+
+
+def _summarize_map_layer(number: int, layer: dict[str, Any]) -> str:
+    """Describe a resolved layer for the LLM: row count and a summary per column."""
+    parts = []
+    for col, values in layer["data"].items():
+        present = [v for v in values if v is not None]
+        if present and all(isinstance(v, (int, float)) for v in present):
+            summary = f"{min(present):g} to {max(present):g}"
+        elif layer["type"] == "geojson" and col == layer["geometry"]:
+            summary = "geometry"
+        else:
+            summary = f"{len(set(present))} distinct"
+        nulls = len(values) - len(present)
+        parts.append(f"{col} ({summary}{f', {nulls} null' if nulls else ''})")
+    return f"Layer {number} ({layer['type']}): {layer['length']} rows; " + ", ".join(parts)
+
+
 def sql_error_hint(error_msg: str, dialect: str = "duckdb") -> str:
     """Return a short hint to help the model fix common SQL errors."""
     hints: list[str] = []
@@ -480,7 +649,10 @@ class ToolResult:
     result_html: str | None = None  # HTML for UI display (table or chart)
     meta: dict[str, Any] = field(default_factory=dict)  # Timing / row info
     df: pd.DataFrame | None = None  # Raw dataframe for CLI output
-    plotly_spec: dict[str, Any] | None = None  # Resolved Plotly spec for export
+    # Resolved chart spec. Despite the name this is a Plotly spec *or* a map spec
+    # (``{"kind": "deck", ...}``, see ``is_deck_spec``): maps share the chart storage
+    # path, and every stored session, report and dashboard already uses this key.
+    plotly_spec: dict[str, Any] | None = None
 
 
 def _format_sql(sql: str, dialect: str = "duckdb") -> str | None:
@@ -738,6 +910,122 @@ async def _execute_visualize_data(
         )
 
 
+async def _execute_visualize_map(  # noqa: C901
+    input_data: dict[str, Any],
+    run_sql: RunSql,
+    schema_map: dict[str, set[str]] | None,
+    dialect: str,
+    measure_rules: dict[tuple[str, str], MeasureAggregationRule] | None,
+    query_logger: QueryLogger | None,
+    session_id: str,
+    user_question: str,
+    turn_id: str = "",
+) -> ToolResult:
+    """Execute the visualize_map tool."""
+    normalized = normalize_map_input(input_data)
+    title = normalized["title"]
+    spec = normalized["plotly_spec"]
+    layers = spec["layers"]
+
+    # Outcome of the layers run so far, combined for the tool metadata.
+    combined = SqlExecutionResult()
+    frames: list[pd.DataFrame] = []
+
+    def build_meta(error: str | None = None) -> dict[str, Any]:
+        if error and not combined.error and not combined.validation_error:
+            combined.error = error
+        meta = _build_tool_meta(
+            "visualize_map", normalized["sql"], combined, dialect=dialect, turn_id=turn_id
+        )
+        layer_sql = [
+            _format_sql(layer["sql"], dialect) or layer["sql"]
+            for layer in layers
+            if isinstance(layer, dict) and layer["sql"]
+        ]
+        meta["layer_sql"] = layer_sql
+        meta["formatted_sql"] = ";\n\n".join(layer_sql)
+        if frames:
+            meta["row_count"] = sum(len(df) for df in frames)
+            # Dashboard filters apply to every layer, so offer only shared columns.
+            meta["columns"] = [
+                col for col in frames[0].columns if all(col in df.columns for df in frames)
+            ]
+            meta["column_count"] = len(meta["columns"])
+        return meta
+
+    def failure(text: str) -> ToolResult:
+        return ToolResult(
+            result_text=f"Map error: {text}",
+            result_html=f"<p class='sql-error'>Map error: {escape_html(text)}</p>",
+            meta=build_meta(error=text),
+        )
+
+    # Checked before any SQL runs. The web app relies on this: it asks the user to
+    # confirm each layer's SQL only for maps that pass the layer limit.
+    if not layers:
+        return failure("'layers' must be a non-empty list.")
+    if len(layers) > MAX_MAP_LAYERS:
+        return failure(f"A map can have at most {MAX_MAP_LAYERS} layers; got {len(layers)}.")
+    if not all(isinstance(layer, dict) for layer in layers):
+        return failure("Each entry in 'layers' must be an object.")
+
+    resolved_layers: list[dict[str, Any]] = []
+    for number, layer in enumerate(layers, start=1):
+        result = await execute_sql_with_validation(
+            layer["sql"], run_sql, schema_map, dialect, measure_rules=measure_rules
+        )
+        _log_query(
+            query_logger,
+            session_id,
+            user_question,
+            "visualize_map",
+            layer["sql"],
+            result,
+            turn_id=turn_id,
+        )
+        combined.elapsed_ms += result.elapsed_ms
+        combined.error = result.error
+        combined.validation_error = result.validation_error
+        combined.validation_status = result.validation_status
+        combined.validation_errors = result.validation_errors
+        if result.truncated:
+            combined.truncated = True
+            combined.truncation_reason = result.truncation_reason
+
+        if result.validation_error:
+            return ToolResult(
+                result_text=f"Layer {number}: SQL validation error: {result.validation_error}\n"
+                "HINT: Check the schema and fix the table/column names.",
+                meta=build_meta(),
+            )
+        if result.error or result.df is None:
+            error = result.error or "The query returned no result."
+            return failure(f"Layer {number}: {error}{sql_error_hint(error, dialect=dialect)}")
+        frames.append(result.df)
+        try:
+            resolved_layers.append(resolve_map_layer(layer, result.df))
+        except ValueError as e:
+            return failure(f"Layer {number}: {e}")
+
+    df = frames[0] if len(frames) == 1 else None
+    if all(frame.empty for frame in frames):
+        return ToolResult(
+            result_text="Query returned no rows — nothing to map.", meta=build_meta(), df=df
+        )
+
+    summaries = [_summarize_map_layer(i, layer) for i, layer in enumerate(resolved_layers, 1)]
+    result_text = "\n".join([f"Created map: {title}.", *summaries])
+    if combined.truncated:
+        reason = combined.truncation_reason or "Result truncated by client-side cap."
+        result_text += f"\n\n⚠ Partial result — {reason}"
+    return ToolResult(
+        result_text=result_text,
+        meta=build_meta(),
+        df=df,
+        plotly_spec={**spec, "title": title, "layers": resolved_layers},
+    )
+
+
 async def execute_tool(
     name: str,
     input_data: dict[str, Any],
@@ -756,7 +1044,7 @@ async def execute_tool(
     Parameters
     ----------
     name:
-        Tool name ("run_sql" or "visualize_data").
+        Tool name ("run_sql", "visualize_data" or "visualize_map").
     input_data:
         Tool input parameters.
     run_sql:
@@ -791,6 +1079,18 @@ async def execute_tool(
             )
         case "visualize_data":
             return await _execute_visualize_data(
+                input_data,
+                run_sql,
+                schema_map,
+                dialect,
+                measure_rules,
+                query_logger,
+                session_id,
+                user_question,
+                turn_id,
+            )
+        case "visualize_map":
+            return await _execute_visualize_map(
                 input_data,
                 run_sql,
                 schema_map,

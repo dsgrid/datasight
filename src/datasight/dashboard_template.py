@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from datasight.chart import is_deck_spec, item_queries
 from datasight.schema import _quote_identifier
 
 try:
@@ -65,17 +66,15 @@ def collect_required_tables(items: list[dict[str, Any]]) -> list[str]:
         return []
     seen: dict[str, None] = {}
     for item in items:
-        sql = item.get("sql")
-        if not sql:
-            continue
-        try:
-            parsed = sqlglot.parse_one(sql, read="duckdb")
-        except Exception:
-            continue
-        for table in parsed.find_all(exp.Table):
-            name = table.name
-            if name and name not in seen:
-                seen[name] = None
+        for sql in item_queries(item):
+            try:
+                parsed = sqlglot.parse_one(sql, read="duckdb")
+            except Exception:
+                continue
+            for table in parsed.find_all(exp.Table):
+                name = table.name
+                if name and name not in seen:
+                    seen[name] = None
     return list(seen.keys())
 
 
@@ -182,6 +181,21 @@ def resolve_variables(
     return resolved
 
 
+def _map_item_sql(item: dict[str, Any], transform: Callable[[str], str]) -> dict[str, Any]:
+    """Return ``item`` with ``transform`` applied to its SQL and to any map layers' SQL."""
+    out = {**item, "sql": transform(item["sql"])}
+    spec = item.get("plotly_spec")
+    if isinstance(spec, dict) and is_deck_spec(spec):
+        out["plotly_spec"] = {
+            **spec,
+            "layers": [
+                {**layer, "sql": transform(str(layer.get("sql") or ""))}
+                for layer in spec.get("layers") or []
+            ],
+        }
+    return out
+
+
 def _rewrite_sql_with_variables(
     items: list[dict[str, Any]],
     variables: list[dict[str, Any]],
@@ -199,19 +213,19 @@ def _rewrite_sql_with_variables(
     # Longest literal first — avoids shadowing when one default is a
     # substring of another.
     rewrites.sort(key=lambda p: len(p[1]), reverse=True)
+
+    def rewrite(sql: str) -> str:
+        for var_name, literal in rewrites:
+            sql = sql.replace(literal, f"{{{{{var_name}}}}}")
+        return sql
+
     out: list[dict[str, Any]] = []
     for item in items:
         sql = item.get("sql")
         if not isinstance(sql, str) or not sql:
             out.append(item)
             continue
-        new_sql = sql
-        for var_name, literal in rewrites:
-            new_sql = new_sql.replace(literal, f"{{{{{var_name}}}}}")
-        if new_sql == sql:
-            out.append(item)
-        else:
-            out.append({**item, "sql": new_sql})
+        out.append(_map_item_sql(item, rewrite))
     return out
 
 
@@ -534,7 +548,7 @@ async def apply_template(  # noqa: C901
                 continue
 
             try:
-                sql = render_sql(sql, variable_values)
+                item = _map_item_sql(item, lambda sql: render_sql(sql, variable_values))
             except TemplateError as err:
                 card_results.append(
                     CardRenderResult(idx=idx, title=title_str, ok=False, error=str(err))
@@ -542,9 +556,12 @@ async def apply_template(  # noqa: C901
                 continue
 
             tool = "visualize_data" if item_type == "chart" else "run_sql"
-            tool_input: dict[str, Any] = {"sql": sql, "title": title_str}
+            tool_input: dict[str, Any] = {"sql": item["sql"], "title": title_str}
             if tool == "visualize_data":
-                tool_input["plotly_spec"] = item.get("plotly_spec") or {}
+                spec = item.get("plotly_spec") or {}
+                tool_input["plotly_spec"] = spec
+                if is_deck_spec(spec):
+                    tool = "visualize_map"
 
             result = await execute_tool(tool, tool_input, run_sql=runner.run_sql, dialect="duckdb")
             err = result.meta.get("error") if result.meta else None
@@ -562,6 +579,7 @@ async def apply_template(  # noqa: C901
                     "type": item_type,
                     "title": title_str,
                     "html": result.result_html or "",
+                    "render_plotly_spec": result.plotly_spec,
                     "source_meta": item.get("source_meta") or {},
                 }
             )

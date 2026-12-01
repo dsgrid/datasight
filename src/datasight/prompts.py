@@ -76,8 +76,91 @@ VISUALIZE_DATA_TOOL: dict[str, Any] = {
     },
 }
 
-# Web app exposes both tools; verify only exposes run_sql.
-WEB_TOOLS: list[dict[str, Any]] = [RUN_SQL_TOOL, VISUALIZE_DATA_TOOL]
+VISUALIZE_MAP_TOOL: dict[str, Any] = {
+    "name": "visualize_map",
+    "description": (
+        "Execute SQL and draw the results on an interactive map. Each layer has its own "
+        "SQL query, so one map can combine points, lines and areas. Every layer setting "
+        "other than type and sql is a column name from that layer's query. "
+        "scatter: points (lat, lon, optional radius and color). "
+        "line / arc: one row per segment or origin-destination flow (source, target, "
+        "optional color). hexagon: density of points (lat, lon, optional weight, extruded). "
+        "geojson: areas (geometry holding GeoJSON text, optional fill). "
+        "Text color columns are categorical; numeric color columns use a continuous scale. "
+        "At most 5 layers and 200,000 rows per layer."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "Map title"},
+            "view": {
+                "type": "object",
+                "description": "Initial camera. Omit to fit the data.",
+                "properties": {
+                    "lat": {"type": "number"},
+                    "lon": {"type": "number"},
+                    "zoom": {"type": "number"},
+                    "pitch": {"type": "number", "description": "Tilt in degrees, 0 to 60"},
+                },
+            },
+            "layers": {
+                "type": "array",
+                "description": (
+                    'Layers, drawn in order. Example: [{"type": "scatter", "sql": "SELECT '
+                    'lat, lon, value, category FROM t", "lat": "lat", "lon": "lon", '
+                    '"radius": "value", "color": "category", "tooltip": ["category", "value"]}]'
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "enum": ["scatter", "line", "arc", "hexagon", "geojson"],
+                        },
+                        "sql": {
+                            "type": "string",
+                            "description": "SQL SELECT query for this layer",
+                        },
+                        "lat": {"type": "string", "description": "Latitude column"},
+                        "lon": {"type": "string", "description": "Longitude column"},
+                        "radius": {"type": "string", "description": "Numeric point size column"},
+                        "color": {"type": "string", "description": "Color column"},
+                        "source": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "[longitude column, latitude column] of the start",
+                        },
+                        "target": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "[longitude column, latitude column] of the end",
+                        },
+                        "weight": {"type": "string", "description": "Numeric column to sum"},
+                        "extruded": {
+                            "type": "boolean",
+                            "description": "Draw hexagons as 3D columns",
+                        },
+                        "geometry": {
+                            "type": "string",
+                            "description": "GeoJSON geometry column, e.g. from ST_AsGeoJSON",
+                        },
+                        "fill": {"type": "string", "description": "Area color column"},
+                        "tooltip": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Columns shown on hover",
+                        },
+                    },
+                    "required": ["type", "sql"],
+                },
+            },
+        },
+        "required": ["layers"],
+    },
+}
+
+# The web app exposes every tool; verify only exposes run_sql.
+WEB_TOOLS: list[dict[str, Any]] = [RUN_SQL_TOOL, VISUALIZE_DATA_TOOL, VISUALIZE_MAP_TOOL]
 VERIFY_TOOLS: list[dict[str, Any]] = [RUN_SQL_TOOL]
 
 
@@ -152,6 +235,7 @@ _BASE_WEB_PROMPT = (
     "via SQL queries and Plotly visualizations.\n\n"
     "Use run_sql to query data (auto-creates a chart). "
     "Use visualize_data with a Plotly spec for custom charts. "
+    "Use visualize_map for maps. "
     "Explain results clearly.\n\n"
     "Always execute SQL via tools — never write it inline. {dialect_hint}\n\n"
     "You MUST only use tables and columns listed in the schema below. "
@@ -163,6 +247,12 @@ _BASE_WEB_PROMPT = (
     "that one query's SELECT list (use CTEs or window functions, not a second "
     "tool call). Do not call run_sql and then visualize_data with the same or "
     "overlapping SQL — pick one tool.\n\n"
+    "## Maps\n"
+    "When the answer depends on where things are and the data has coordinates or "
+    "geometry, call visualize_map instead of a Plotly map trace. Use separate layers, "
+    "each with its own SQL, to combine points, connections and areas. If the data has "
+    "only state or country codes, use visualize_data with a choropleth trace. If "
+    "location is just a label, such as in a ranking of regions, use a regular chart.\n\n"
     "## Trends and regression\n"
     "When the user asks about a trend, rate of change, correlation, or "
     "relationship between two numeric variables, fit a linear regression and "

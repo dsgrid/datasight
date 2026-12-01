@@ -77,6 +77,7 @@ nav:
               - Ask questions in the web UI: use/how-to/ask-in-web-ui.md
               - Ask questions from the CLI: use/how-to/ask-from-cli.md
               - Create visualizations: use/how-to/create-visualizations.md
+              - Create maps: use/how-to/create-maps.md
           - Save and share:
               - Build a dashboard: use/how-to/build-a-dashboard.md
               - Save a dashboard as a template: use/how-to/save-dashboard-template.md

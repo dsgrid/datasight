@@ -18,15 +18,15 @@ with the appropriate trace type, axis labels, and colors.
 
 ## Geographic maps
 
-datasight supports choropleth maps and scatter maps for geographic data.
-If your data includes state codes, country codes, or coordinates, you can ask:
+If your data includes state or country codes, ask for a choropleth:
 
 - "Show power generation by state on a US map"
 - "Map average temperature by country"
-- "Plot plant locations on a map using latitude and longitude"
 
-The AI will use Plotly's `choropleth` or `scattergeo` trace types and
-configure the appropriate geographic scope and projection.
+The AI will use Plotly's `choropleth` trace type and configure the appropriate
+geographic scope and projection.
+
+If your data has coordinates or geometry, see [Create maps](create-maps.md).
 
 ## Advanced chart types
 

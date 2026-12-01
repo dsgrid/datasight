@@ -22,7 +22,7 @@ flowchart TB
         GH[GitHub Models]
         OLL[Ollama local]
         SQL[run_sql tool]
-        VIZ[visualize_data tool]
+        VIZ[visualize_data and<br>visualize_map tools]
         LLM -.-> ANTH
         LLM -.-> GH
         LLM -.-> OLL
@@ -79,7 +79,7 @@ sequenceDiagram
     loop Until LLM stops calling tools
         W->>L: send messages + tools
         activate L
-        L-->>W: tool_use (run_sql / visualize_data)
+        L-->>W: tool_use (run_sql / visualize_data / visualize_map)
         deactivate L
         W->>D: Execute SQL
         activate D

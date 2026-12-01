@@ -18,7 +18,7 @@ import zipfile
 from typing import Any
 
 from datasight import __version__
-from datasight.chart import build_chart_html
+from datasight.chart import build_chart_html, is_deck_spec
 from datasight.events import EventType
 from datasight.templating import escape_html_attr, json_for_script, render_template
 
@@ -467,22 +467,36 @@ def _python_tool_call_context(
     name = f"{turn_number}{suffix}"
     spec = call.get("plotly_spec")
     chart_title = call.get("chart_title") or f"turn {turn_number}{suffix}"
+    is_map = is_deck_spec(spec) or call.get("tool_name") == "visualize_map"
+    layers = (spec.get("layers") or []) if spec and is_deck_spec(spec) else []
     return {
         "name": name,
         "turn_number": turn_number,
         "suffix": suffix,
         "has_error": bool(call.get("error")),
         "error_short": _shorten_for_header(call.get("error") or ""),
-        "has_sql": bool(call.get("sql")),
+        # A map's "sql" is several statements joined for display, so it is written
+        # out one layer at a time instead.
+        "has_sql": bool(call.get("sql")) and not is_map,
+        "has_map": bool(layers),
+        "map_layers": [
+            {
+                "layer_name": f"{name}_layer_{i}",
+                "layer_number": i,
+                "layer_type": layer.get("type") or "",
+                "layer_sql": str(layer.get("sql") or "").rstrip(),
+            }
+            for i, layer in enumerate(layers, start=1)
+        ],
         # Mustache emits the literal SQL between triple-quote fences, so strip
         # any trailing whitespace to keep the closing fence flush.
         "sql_text": (call.get("sql") or "").rstrip(),
-        "has_chart": bool(spec),
+        "has_chart": bool(spec) and not is_map,
         # Embed the spec as a JSON string the user can re-edit. Escape any
         # accidental triple-quotes so the surrounding `r"""..."""` stays valid.
         "chart_spec_json": (
             json.dumps(spec, ensure_ascii=False, indent=2).replace('"""', '\\"\\"\\"')
-            if spec
+            if spec and not is_map
             else ""
         ),
         "chart_title_short": _shorten_for_header(chart_title),
@@ -826,7 +840,12 @@ def _build_dashboard_cards(  # noqa: C901
             if not isinstance(spec, dict):
                 candidate = item.get("plotly_spec")
                 spec = candidate if isinstance(candidate, dict) else None
-            if spec:
+            if spec and is_deck_spec(spec):
+                card["is_iframe"] = True
+                card["html"] = escape_html_attr(
+                    build_chart_html(spec, str(item_title or spec.get("title") or "Map"))
+                )
+            elif spec:
                 chart_specs.append({"idx": idx, "spec": spec})
                 card["is_chart"] = True
             else:
