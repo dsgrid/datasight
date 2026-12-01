@@ -9,12 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from datasight.cdn import DECK_CDN, MAPLIBRE_CDN, MAPLIBRE_CSS, PLOTLY_CDN, cdn_tag
 from datasight.templating import inline_frontend_script, json_for_script, render_template
-
-PLOTLY_CDN = "https://cdn.plot.ly/plotly-2.35.2.min.js"
-DECK_CDN = "https://cdn.jsdelivr.net/npm/deck.gl@9.4.1/dist.min.js"
-MAPLIBRE_CDN = "https://cdn.jsdelivr.net/npm/maplibre-gl@6.17.0/dist/maplibre-gl.mjs"
-MAPLIBRE_CSS = "https://cdn.jsdelivr.net/npm/maplibre-gl@6.17.0/dist/maplibre-gl.css"
 
 
 def is_deck_spec(spec: Any) -> bool:
@@ -57,9 +53,9 @@ def build_chart_html(
             "map",
             {
                 "title": title,
-                "deck_cdn": DECK_CDN,
+                "deck_tag": cdn_tag(DECK_CDN),
                 "maplibre_cdn": MAPLIBRE_CDN,
-                "maplibre_css": MAPLIBRE_CSS,
+                "maplibre_css_tag": cdn_tag(MAPLIBRE_CSS),
                 "map_renderer": inline_frontend_script("renderDeckMap.js"),
                 "map_json": json_for_script(chart_dict),
                 "street_basemap": json_for_script(street_basemap),
@@ -68,7 +64,7 @@ def build_chart_html(
     return render_template(
         "chart",
         {
-            "plotly_cdn": PLOTLY_CDN,
+            "plotly_tag": cdn_tag(PLOTLY_CDN),
             "chart_json": json_for_script(chart_dict),
             "title": title,
         },
