@@ -1,5 +1,7 @@
 """datasight — AI-powered data exploration with natural language."""
 
+from importlib.metadata import version
+
 # Use the OS certificate store so HTTPS works behind corporate proxies,
 # but only if truststore is installed (it's a core dependency but guard
 # against edge cases where it may be missing or unsupported).
@@ -11,4 +13,4 @@ try:
 except (ImportError, Exception):
     pass
 
-__version__ = "0.2.0"
+__version__ = version("datasight")
