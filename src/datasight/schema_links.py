@@ -205,7 +205,7 @@ async def _validate_url_safety(url: str) -> None:
         msg = f"failed to resolve {hostname!r}: {e}"
         raise ValueError(msg) from e
     for _family, _type, _proto, _canon, sockaddr in infos:
-        addr = sockaddr[0]
+        addr = str(sockaddr[0])
         if _is_disallowed_ip(addr):
             msg = f"{hostname!r} resolves to disallowed address {addr!r}"
             raise ValueError(msg)

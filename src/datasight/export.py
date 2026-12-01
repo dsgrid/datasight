@@ -473,23 +473,24 @@ def _group_events_for_bundle(  # noqa: C901
                     current["assistant_messages"].append(text)
             case EventType.TOOL_START:
                 flush_pending()
-                pending_call = new_tool_call(data.get("tool") or "tool")
-                pending_call["sql"] = ((data.get("input") or {}).get("sql")) or None
+                call = new_tool_call(data.get("tool") or "tool")
+                call["sql"] = ((data.get("input") or {}).get("sql")) or None
+                pending_call = call
             case EventType.TOOL_RESULT:
-                if pending_call is None:
-                    pending_call = new_tool_call()
+                call = pending_call or new_tool_call()
                 if data.get("type") == "chart":
-                    pending_call["plotly_spec"] = data.get("plotly_spec") or data.get("plotlySpec")
-                    pending_call["chart_title"] = data.get("title")
+                    call["plotly_spec"] = data.get("plotly_spec") or data.get("plotlySpec")
+                    call["chart_title"] = data.get("title")
                 else:
-                    pending_call["table_html"] = data.get("html") or None
+                    call["table_html"] = data.get("html") or None
+                pending_call = call
             case EventType.TOOL_DONE:
-                if pending_call is None:
-                    pending_call = new_tool_call(data.get("tool") or "tool")
-                pending_call["tool_name"] = data.get("tool") or pending_call["tool_name"]
-                pending_call["formatted_sql"] = data.get("formatted_sql") or data.get("sql")
-                pending_call["sql"] = pending_call["formatted_sql"] or pending_call["sql"]
-                pending_call["error"] = data.get("error")
+                call = pending_call or new_tool_call(data.get("tool") or "tool")
+                call["tool_name"] = data.get("tool") or call["tool_name"]
+                call["formatted_sql"] = data.get("formatted_sql") or data.get("sql")
+                call["sql"] = call["formatted_sql"] or call["sql"]
+                call["error"] = data.get("error")
+                pending_call = call
                 flush_pending()
             case EventType.PROVENANCE:
                 current["provenance"] = data
@@ -980,7 +981,7 @@ def _format_filter_scope(scope: Any) -> str:
     return f"{n} card{'' if n == 1 else 's'}"
 
 
-def _build_filter_chips(filters: list[dict[str, Any]]) -> list[dict[str, str]]:
+def _build_filter_chips(filters: list[dict[str, Any]]) -> list[dict[str, Any]]:
     chips = []
     for f in filters:
         column = f.get("column")
