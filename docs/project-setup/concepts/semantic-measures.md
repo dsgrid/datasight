@@ -36,8 +36,8 @@ suggested rollup SQL before it writes a query.
 
 ### 2. Pre-execution validation
 
-Before `run_sql` or `visualize_data` executes, datasight validates the
-generated SQL against project-defined physical measure rules from
+Before `run_sql`, `visualize_data` or `visualize_map` executes, datasight
+validates the generated SQL against project-defined physical measure rules from
 `measures.yaml`.
 
 For physical measures with a `column`:

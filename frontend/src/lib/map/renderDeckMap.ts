@@ -471,7 +471,7 @@ export function renderDeckMap(
   }
   map.addControl(new libs.maplibregl.NavigationControl({}), "top-right");
 
-  // Offline or on a compute node the basemap can't load. The deck.gl layers
+  // Offline, the basemap can't load. The deck.gl layers
   // don't depend on it, so keep them on a plain background.
   let noticeShown = false;
   map.on("error", () => {

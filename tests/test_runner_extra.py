@@ -87,6 +87,67 @@ async def test_ephemeral_duckdb_runner_basic():
     runner.close()
 
 
+class _FakeSpatialConn:
+    """A DuckDB connection whose queries need spatial. No test should download it."""
+
+    def __init__(self, installed: bool, online: bool = True):
+        self.installed, self.online, self.loaded = installed, online, False
+        self.calls: list[str] = []
+
+    def execute(self, sql: str):
+        import duckdb
+
+        self.calls.append(sql)
+        if sql == "INSTALL spatial":
+            if not self.online:
+                msg = "Failed to download extension"
+                raise duckdb.IOException(msg)
+            self.installed = True
+        elif sql == "LOAD spatial":
+            if not self.installed:
+                msg = "not found"
+                raise duckdb.IOException(msg)
+            self.loaded = True
+        elif not self.loaded:
+            msg = "not in the catalog, but it exists in the spatial extension"
+            raise duckdb.CatalogException(msg)
+        result = MagicMock()
+        result.fetchdf.return_value = pd.DataFrame({"a": [1]})
+        return result
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("installed", [True, False])
+async def test_duckdb_runner_loads_spatial_on_demand(installed):
+    conn = _FakeSpatialConn(installed)
+    runner = EphemeralDuckDBRunner(cast(Any, conn))
+    for _ in range(2):
+        assert len(await runner.run_sql("SELECT ST_AsGeoJSON(geom) FROM t")) == 1
+    assert conn.calls.count("INSTALL spatial") == (0 if installed else 1)
+    assert conn.calls.count("SELECT ST_AsGeoJSON(geom) FROM t") == 3
+
+
+async def test_duckdb_runner_reports_spatial_load_failure():
+    runner = EphemeralDuckDBRunner(cast(Any, _FakeSpatialConn(installed=False, online=False)))
+    with pytest.raises(QueryError, match="spatial extension, which failed to load"):
+        await runner.run_sql("SELECT ST_AsGeoJSON(geom) FROM t")
+
+
+async def test_duckdb_spatial_error_is_still_recognized():
+    """The loader matches DuckDB's message, so fail here if the wording changes."""
+    import duckdb
+
+    conn = duckdb.connect()
+    if conn.execute(
+        "SELECT loaded FROM duckdb_extensions() WHERE extension_name = 'spatial'"
+    ).fetchall() == [(True,)]:
+        pytest.skip("spatial is already loaded")
+    with pytest.raises(duckdb.CatalogException, match="exists in the spatial extension"):
+        conn.execute("SELECT ST_AsGeoJSON(NULL)")
+
+
 @pytest.mark.asyncio
 async def test_ephemeral_duckdb_runner_context_managers():
     import duckdb

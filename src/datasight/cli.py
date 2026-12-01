@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -950,6 +951,7 @@ def build_sql_script(result, question: str, dialect: str) -> str:
         f"-- Dialect: {dialect}",
         "",
     ]
+    header_end = len(lines)
     pairs = iter_sql_tool_results(result)
     if not pairs:
         lines.append("-- (no SQL queries were executed)")
@@ -986,6 +988,8 @@ def build_sql_script(result, question: str, dialect: str) -> str:
                 lines.append(f"CREATE TABLE {table} AS")
                 lines.append(f"{body};")
             lines.append("")
+    if dialect == "duckdb" and re.search(r"\bST_\w+\s*\(", "\n".join(lines), re.IGNORECASE):
+        lines[header_end:header_end] = ["INSTALL spatial;", "LOAD spatial;", ""]
     return "\n".join(lines)
 
 

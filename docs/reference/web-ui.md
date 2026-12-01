@@ -86,7 +86,7 @@ Toggle the sidebar with the hamburger button in the header or
 | **Chat / Dashboard / SQL tabs** | Switch view (dashboard badge shows pinned count; SQL opens the query editor) |
 | **New Chat** | Clear chat, SQL history, and dashboard |
 | **History button** | Open the SQL query history panel |
-| **Export** | Enter conversation export mode |
+| **Export** | Enter conversation export mode: **Export HTML** (check **Interactive** for a page whose [results can be queried in the browser](../use/how-to/save-and-rerun.md#export-an-interactive-page)), **Export Python script**, or **Export bundle** |
 | **Gear icon** | Open Settings panel |
 | **Toolbar toggles** | Clarify / SQL approval / SQL explanations (see [Query confidence toggles](query-confidence-toggles.md)) |
 

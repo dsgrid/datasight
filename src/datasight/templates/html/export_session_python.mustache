@@ -52,7 +52,14 @@ conn = duckdb.connect(DB_PATH, read_only=True)
 
 
 def run_sql(sql: str) -> pd.DataFrame:
-    return conn.execute(sql).fetchdf()
+    try:
+        return conn.execute(sql).fetchdf()
+    except duckdb.CatalogException as exc:
+        if "exists in the spatial extension" not in str(exc):
+            raise
+        conn.execute("INSTALL spatial")  # does nothing if already installed
+        conn.execute("LOAD spatial")
+        return conn.execute(sql).fetchdf()
 {{/is_duckdb}}
 {{#is_sqlite}}
 conn = sqlite3.connect(DB_PATH)

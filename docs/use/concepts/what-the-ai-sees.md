@@ -31,6 +31,12 @@ explains exactly what is and isn't included in those calls.
 - **Filesystem paths** beyond the table and column names introspected from the database.
 - **Other files or directories** outside the open project.
 
+## Maps contact a basemap server
+
+This is separate from the LLM: when you view a [map](../how-to/create-maps.md), your
+browser requests basemap tiles from CARTO. The requests reveal which area you are
+viewing, but contain none of your rows.
+
 ## Column names and samples can still be sensitive
 
 Even though full data is never sent, column names like `patient_id` or `salary_usd` and

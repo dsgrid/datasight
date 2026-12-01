@@ -66,6 +66,7 @@ datasight ask --file questions.txt --output-dir batch-output
 
 - **Natural language queries** — ask questions in English, get SQL + results
 - **Interactive charts** — Plotly visualizations with chart-type switching
+- **Interactive maps** — points, lines, arcs, hexagon density, and areas with deck.gl
 - **Multiple databases** — DuckDB, PostgreSQL, SQLite, and Flight SQL
 - **Query files directly** — point at a local CSV, Parquet, or Excel file (or directory) and start asking questions; datasight creates DuckDB views (or one table per Excel sheet) on the fly
 - **Headless CLI** — `datasight ask` runs queries without a web server
@@ -76,8 +77,8 @@ datasight ask --file questions.txt --output-dir batch-output
 - **Example queries** — seed the AI with question/SQL pairs
 - **Reusable prompt recipes** — project-specific analysis prompts derived from the schema
 - **Multi-chart dashboard** — pin results, filter cards, and configure layouts
-- **Session export** — share a session as a self-contained HTML page, or
-  export it as a runnable Python script (editable SQL constants, embedded
+- **Session export** — share a session as an HTML page, optionally interactive so
+  viewers can query the results in their browser with DuckDB WASM, or export it as a runnable Python script (editable SQL constants, embedded
   Plotly specs, hardcoded DB path with `--db` / `--output-dir` overrides)
   that re-runs the analysis without datasight or the AI in the loop
 - **Keyboard shortcuts** — `?` to see all shortcuts, `/` to focus input
@@ -93,7 +94,7 @@ frontend built with Vite. It supports multiple LLM backends — Anthropic
 datasight run / datasight ask / datasight profile / datasight quality
   → LLM provider (Anthropic / OpenAI / GitHub Models / Ollama)
     → DuckDB / PostgreSQL / SQLite / Flight SQL (or CSV/Parquet via DuckDB views)
-    → Plotly chart generator
+    → Plotly charts and deck.gl maps
   → Web UI (SSE streaming) or CLI output
 ```
 

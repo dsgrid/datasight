@@ -222,6 +222,24 @@ async def test_sql_script_materializes_each_layer(run_map):
     assert script.count("CREATE OR REPLACE TABLE") == 2
 
 
+@pytest.mark.parametrize(
+    ("sql", "dialect", "expected"),
+    [
+        ("SELECT ST_AsGeoJSON(geom) AS geometry FROM t", "duckdb", True),
+        ("SELECT ST_AsGeoJSON(geom) AS geometry FROM t", "postgres", False),
+        ("SELECT * FROM t", "duckdb", False),
+    ],
+)
+def test_sql_script_loads_spatial_before_first_query(sql, dialect, expected):
+    from types import SimpleNamespace
+
+    result = SimpleNamespace(meta={"tool": "run_sql", "sql": sql})
+    script = build_sql_script(SimpleNamespace(tool_results=[result]), "q", dialect)
+    assert ("LOAD spatial;" in script) is expected
+    if expected:
+        assert script.index("LOAD spatial;") < script.index("-- Query 1")
+
+
 def test_template_helpers_cover_map_layers():
     item = {
         "sql": "SELECT * FROM plants WHERE y = 2020;\n\nSELECT * FROM lines",

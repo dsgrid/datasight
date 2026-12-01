@@ -7,7 +7,7 @@ hide:
 # datasight
 
 **Ask questions about your data in plain English.** datasight translates your question
-into SQL, runs it, and gives you a table or interactive chart — no SQL knowledge needed.
+into SQL, runs it, and gives you a table, interactive chart, or map — no SQL knowledge needed.
 
 ![datasight chat view](assets/screenshots/02-chat-view.png)
 *The chat view: schema sidebar on the left, the AI's answer and an interactive chart on the right.*
@@ -65,6 +65,8 @@ does the rest.
     dashboards, audit data quality, and more.
 
     [:octicons-arrow-right-24: Five-minute tutorial (EIA generation data)](use/tutorials/getting-started.md)
+    [:octicons-arrow-right-24: Create maps](use/how-to/create-maps.md)
+    [:octicons-arrow-right-24: Share an interactive page](use/how-to/save-and-rerun.md#export-an-interactive-page)
     [:octicons-arrow-right-24: Choosing an AI provider](use/concepts/choosing-an-llm.md)
     [:octicons-arrow-right-24: What the AI sees](use/concepts/what-the-ai-sees.md)
 

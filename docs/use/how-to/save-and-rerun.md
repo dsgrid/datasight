@@ -103,10 +103,16 @@ datasight export <session-id> --format interactive -o my-analysis.html
   **all** of its rows. A map has one table per layer.
 - **Explore all rows** turns a result into a table you can sort and filter over
   every row.
-- **Edit SQL** under a result reruns your query and redraws its table and its
-  chart or map.
+- **Edit SQL** under a result queries that result, starting from
+  `SELECT * FROM result_1`, and redraws its table and its chart or map. The
+  query must keep the columns the chart or map uses. Past 200,000 rows, only
+  the table is updated.
 - The **SQL console** at the top can query and join any of the results, for
-  example `SELECT fuel_type, SUM(net_generation_mwh) FROM result_2 GROUP BY 1`.
+  example `SELECT energy_source_code, SUM(net_generation_mwh) FROM result_2 GROUP BY 1`.
+
+Viewers write **DuckDB SQL**, whatever database the project uses. They can query
+only the embedded results, not the source tables, so a result that is already
+grouped can't be broken down further. The **Original SQL** is shown for reference.
 
 Saved sessions keep only part of each result, so exporting **runs every query
 again**. The page shows the database as it was at export time, which is printed
@@ -115,7 +121,8 @@ at the top, and can differ from the written answers. Only single, read-only
 
 A result stays static, with a note, if its query fails, if it has more than
 `--max-rows-per-result` rows (default 1,000,000), or if it would take the
-embedded data past `--max-embed-mb` (default 50).
+embedded data past `--max-embed-mb` (default 50). The web UI always uses the
+defaults; use the CLI to change them.
 
 !!! warning
     Everyone who receives the file gets every row of the embedded results, not

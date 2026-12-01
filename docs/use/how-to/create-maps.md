@@ -9,7 +9,8 @@ interactive map with [deck.gl](https://deck.gl) and
 - "Draw lines from each state's largest plant to its other plants"
 
 A map can be pinned, saved as a report, filtered on a dashboard and exported,
-like any other chart.
+like any other chart. The chart-type toolbar, clicking a mark to filter a
+dashboard, and **Sync scales** work only on Plotly charts.
 
 !!! note
     If your data has only state or country codes, datasight draws a
@@ -33,10 +34,11 @@ that layer's result:
 | `geojson` | One shape per row | `geometry` | `fill` |
 
 - `source` and `target` are `[longitude, latitude]` pairs of columns.
-- `geometry` holds GeoJSON text, for example from `ST_AsGeoJSON`.
+- `geometry` holds GeoJSON text. See [Areas](#areas) for how to get it.
 - A **text** color column gets one color per category, matching the colors of
   the other charts. A **numeric** color column gets a continuous scale.
-- The area of a circle is proportional to its `radius` column.
+- The area of a circle grows with the size of its `radius` value, from a small
+  minimum so that zero stays visible. Negative values use their absolute value.
 - `weight` is summed in each hexagon; without it, points are counted.
 - `tooltip`, available on every layer but `hexagon`, lists the columns shown
   on hover.
@@ -105,10 +107,49 @@ These use the demo dataset from `datasight demo eia-generation`.
 }
 ```
 
+### Areas
+
+This example builds one-degree grid cells as GeoJSON, colored by generation:
+
+```json
+{
+  "title": "Generation by one-degree grid cell",
+  "layers": [
+    {
+      "type": "geojson",
+      "sql": "WITH cells AS (SELECT FLOOR(p.longitude)::INT AS x, FLOOR(p.latitude)::INT AS y, SUM(g.net_generation_mwh) AS mwh FROM plants p JOIN generation_fuel g USING (plant_id_eia) WHERE p.latitude IS NOT NULL AND p.longitude IS NOT NULL GROUP BY ALL) SELECT {'type': 'Polygon', 'coordinates': [[[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1], [x, y]]]}::JSON::VARCHAR AS geometry, mwh FROM cells",
+      "geometry": "geometry",
+      "fill": "mwh",
+      "tooltip": ["mwh"]
+    }
+  ]
+}
+```
+
+To draw real boundaries, store them in a geometry column and convert them in the
+layer's query, for example
+`SELECT name, ST_AsGeoJSON(geom) AS geometry FROM counties`. Coordinates must be
+longitude and latitude in degrees (WGS 84).
+
+!!! note "DuckDB's spatial extension"
+    In DuckDB projects and explore sessions, datasight loads DuckDB's `spatial`
+    extension the first time a query uses one of its functions, such as
+    `ST_AsGeoJSON`. If it isn't installed, datasight downloads it from
+    extensions.duckdb.org, once per machine and DuckDB version.
+
+    With PostgreSQL, `ST_AsGeoJSON` needs PostGIS. With Flight SQL, the server must
+    provide it.
+
+## Basemap and privacy
+
+The basemap comes from CARTO's public servers. Your rows aren't sent to CARTO,
+but the tile requests made by the viewer's browser reveal which area is being
+viewed. This also applies to exported maps.
+
 ## Offline use
 
-The basemap comes from CARTO's public servers. Without internet access, such
-as on an HPC compute node, the layers are drawn on a plain background and a
+The basemap is loaded by the browser, not by the datasight server. If the
+browser has no internet access, the layers are drawn on a plain background and a
 short notice is shown.
 
 ## Exporting

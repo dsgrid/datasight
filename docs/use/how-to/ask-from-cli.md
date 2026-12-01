@@ -174,12 +174,18 @@ datasight export --list-sessions
 # Export a conversation to HTML
 datasight export a1b2c3d4 -o analysis.html
 
+# Export a page whose results can be queried in the browser (re-runs the SQL)
+datasight export a1b2c3d4 --format interactive -o interactive.html
+
 # Export a portable bundle archive
 datasight export a1b2c3d4 --format bundle -o analysis.zip
 
 # Exclude specific turns by index (0-based)
 datasight export e5f6g7h8 --exclude 0,3 -o wind-report.html
 ```
+
+See [Export an interactive page](save-and-rerun.md#export-an-interactive-page)
+before sharing an interactive export: it embeds every row of its results.
 
 ## Run saved reports
 
