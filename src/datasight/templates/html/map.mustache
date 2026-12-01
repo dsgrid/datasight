@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>{{title}}</title>
+<link rel="stylesheet" href="{{maplibre_css}}">
+<script src="{{deck_cdn}}"></script>
+<style>
+  html, body, #map { margin: 0; width: 100%; height: 100%; }
+  body { font-family: 'Space Grotesk', system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<script type="module">{{{map_renderer}}}</script>
+<script type="module">
+  var spec = {{{map_json}}};
+  var el = document.getElementById('map');
+  try {
+    var maplibregl = await import('{{{maplibre_cdn}}}');
+    globalThis.datasightRenderDeckMap(el, spec, 'light', Object.assign({}, globalThis.deck, {
+      maplibregl: maplibregl
+    }));
+  } catch (err) {
+    el.textContent = globalThis.datasightRenderDeckMap
+      ? 'The map could not be loaded. An internet connection is required. (' + err + ')'
+      : 'The map renderer is missing from this export. Rebuild the datasight frontend and export again.';
+  }
+</script>
+</body>
+</html>

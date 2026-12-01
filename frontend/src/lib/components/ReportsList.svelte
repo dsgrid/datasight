@@ -85,15 +85,21 @@
             text-text-primary focus:outline-none focus:ring-1 focus:ring-teal/40"
           placeholder="Report name"
         />
-        <textarea
-          bind:value={editSql}
-          class="w-full h-20 px-2 py-1 text-xs font-mono rounded border
-            border-border bg-bg text-text-primary resize-y
-            focus:outline-none focus:ring-1 focus:ring-teal/40"
-          placeholder="SQL"
-        ></textarea>
+        {#if report.tool === "visualize_map"}
+          <div class="text-[10px] text-text-secondary">
+            Each map layer has its own SQL. Edit it in the JSON below.
+          </div>
+        {:else}
+          <textarea
+            bind:value={editSql}
+            class="w-full h-20 px-2 py-1 text-xs font-mono rounded border
+              border-border bg-bg text-text-primary resize-y
+              focus:outline-none focus:ring-1 focus:ring-teal/40"
+            placeholder="SQL"
+          ></textarea>
+        {/if}
         {#if editVizJson || report.plotly_spec}
-          <details>
+          <details open={report.tool === "visualize_map"}>
             <summary class="text-[10px] text-text-secondary cursor-pointer">
               Visualization JSON
             </summary>

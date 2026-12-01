@@ -64,7 +64,11 @@
           <!-- Header -->
           <div class="query-card-header">
             <span class="query-card-pill {query.error ? 'error' : ''}">
-              {query.tool === "visualize_data" ? "Chart" : "SQL"}
+              {query.tool === "visualize_map"
+                ? "Map"
+                : query.tool === "visualize_data"
+                  ? "Chart"
+                  : "SQL"}
             </span>
             {#if query.execution_time_ms}
               <span class="query-card-meta">{formatDuration(query.execution_time_ms)}</span>

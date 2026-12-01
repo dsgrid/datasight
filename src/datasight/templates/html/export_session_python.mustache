@@ -93,6 +93,20 @@ SQL_{{name}} = """
 df_{{name}} = run_sql(SQL_{{name}})
 print(f"[turn {{turn_number}}{{suffix}}] {len(df_{{name}})} rows")
 {{/has_sql}}
+{{#has_map}}
+
+# This result was a map. Maps are not reproduced in Python; each layer's
+# query is below.
+{{#map_layers}}
+
+SQL_{{layer_name}} = """
+{{{layer_sql}}}
+"""
+
+df_{{layer_name}} = run_sql(SQL_{{layer_name}})
+print(f"[turn {{turn_number}}{{suffix}}] map layer {{layer_number}} ({{layer_type}}): {len(df_{{layer_name}})} rows")
+{{/map_layers}}
+{{/has_map}}
 {{#has_chart}}
 
 CHART_{{name}}_SPEC = json.loads(r"""
