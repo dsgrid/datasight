@@ -68,6 +68,32 @@ class SqlRunner(Protocol):
         ...
 
 
+def _duckdb_fetch(conn: duckdb.DuckDBPyConnection, sql: str) -> pd.DataFrame:
+    """Run a query, loading the spatial extension if a function in it needs that.
+
+    DuckDB autoloads many extensions, but not spatial. It is installed, which needs
+    internet access once per machine and DuckDB version, only if it can't be loaded.
+    """
+    try:
+        return conn.execute(sql).fetchdf()
+    except duckdb.CatalogException as e:
+        if "exists in the spatial extension" not in str(e):
+            raise
+        try:
+            try:
+                conn.execute("LOAD spatial")
+            except duckdb.Error:
+                logger.info("Installing the DuckDB spatial extension")
+                conn.execute("INSTALL spatial")
+                conn.execute("LOAD spatial")
+        except duckdb.Error as load_error:
+            msg = (
+                f"This query needs DuckDB's spatial extension, which failed to load: {load_error}"
+            )
+            raise QueryError(msg) from e
+    return conn.execute(sql).fetchdf()
+
+
 class DuckDBRunner:
     """Execute SQL against a local DuckDB file."""
 
@@ -123,7 +149,7 @@ class DuckDBRunner:
         logger.debug(f"DuckDB query: {_sql_preview(sql)}")
         t0 = time.perf_counter()
         try:
-            df = self._conn.execute(sql).fetchdf()
+            df = _duckdb_fetch(self._conn, sql)
         except duckdb.Error as e:
             logger.debug(f"DuckDB query error: {e}\nSQL: {sql[:500]}")
             raise QueryError(str(e)) from e
@@ -207,7 +233,7 @@ class EphemeralDuckDBRunner:
         logger.debug(f"DuckDB query: {_sql_preview(sql)}")
         t0 = time.perf_counter()
         try:
-            df = self._conn.execute(sql).fetchdf()
+            df = _duckdb_fetch(self._conn, sql)
         except duckdb.Error as e:
             logger.debug(f"DuckDB query error: {e}\nSQL: {sql[:500]}")
             raise QueryError(str(e)) from e

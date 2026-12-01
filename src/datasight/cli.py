@@ -1,6 +1,7 @@
 """Command-line interface for datasight."""
 
 import asyncio
+import itertools
 import json
 import os
 import sys
@@ -10,7 +11,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 import rich_click as click
+import sqlglot
+import sqlglot.errors
 import yaml
+from sqlglot.tokens import TokenType
 from loguru import logger
 
 from datasight import __version__
@@ -925,6 +929,23 @@ def print_sql_queries(result) -> None:
         click.echo(sql.rstrip(";") + ";", err=True)
 
 
+def _calls_spatial_function(sql: str) -> bool:
+    """Return whether a DuckDB query calls an ``ST_`` function.
+
+    Works on tokens, which leave out comments and string literals.
+    """
+    try:
+        tokens = sqlglot.tokenize(sql, read="duckdb")
+    except sqlglot.errors.TokenError:
+        return False
+    return any(
+        name.text.upper().startswith("ST_")
+        and name.token_type == TokenType.VAR
+        and after.token_type == TokenType.L_PAREN
+        for name, after in itertools.pairwise(tokens)
+    )
+
+
 def build_sql_script(result, question: str, dialect: str) -> str:
     """Build an executable SQL script that materializes results to tables.
 
@@ -950,6 +971,7 @@ def build_sql_script(result, question: str, dialect: str) -> str:
         f"-- Dialect: {dialect}",
         "",
     ]
+    header_end = len(lines)
     pairs = iter_sql_tool_results(result)
     if not pairs:
         lines.append("-- (no SQL queries were executed)")
@@ -957,6 +979,7 @@ def build_sql_script(result, question: str, dialect: str) -> str:
         return "\n".join(lines)
 
     success_idx = 0
+    needs_spatial = False
     for _, tr in pairs:
         if tr.meta.get("error"):
             # Audit-only: failed attempts are preserved as comments but
@@ -979,6 +1002,7 @@ def build_sql_script(result, question: str, dialect: str) -> str:
             tool = tr.meta.get("tool", "")
             lines.append(f"-- Query {success_idx} (tool: {tool})")
             if dialect == "duckdb":
+                needs_spatial = needs_spatial or _calls_spatial_function(body)
                 lines.append(f"CREATE OR REPLACE TABLE {table} AS")
                 lines.append(f"{body};")
             else:
@@ -986,6 +1010,8 @@ def build_sql_script(result, question: str, dialect: str) -> str:
                 lines.append(f"CREATE TABLE {table} AS")
                 lines.append(f"{body};")
             lines.append("")
+    if needs_spatial:
+        lines[header_end:header_end] = ["INSTALL spatial;", "LOAD spatial;", ""]
     return "\n".join(lines)
 
 
@@ -1133,7 +1159,12 @@ def emit_ask_result(  # noqa: C901
             elif chart_format == "html":
                 from datasight.chart import _build_artifact_html
 
-                html = _build_artifact_html(tr.plotly_spec, tr.meta.get("title", "Chart"))
+                html = _build_artifact_html(
+                    tr.plotly_spec,
+                    tr.meta.get("title", "Chart"),
+                    # Commands load the project's .env before they get here.
+                    street_basemap=Settings.from_env().app.street_basemap,
+                )
                 Path(output_path).write_text(html, encoding="utf-8")
                 click.echo(f"Chart HTML saved to {output_path}", err=True)
             elif chart_format == "png" and is_deck_spec(tr.plotly_spec):
@@ -1299,7 +1330,12 @@ def write_batch_result_files(  # noqa: C901
             elif chart_format == "html":
                 from datasight.chart import _build_artifact_html
 
-                html = _build_artifact_html(tr.plotly_spec, tr.meta.get("title", "Chart"))
+                html = _build_artifact_html(
+                    tr.plotly_spec,
+                    tr.meta.get("title", "Chart"),
+                    # Commands load the project's .env before they get here.
+                    street_basemap=Settings.from_env().app.street_basemap,
+                )
                 chart_path.write_text(html, encoding="utf-8")
             elif chart_format == "png":
                 try:

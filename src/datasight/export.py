@@ -103,6 +103,8 @@ def _format_provenance(data: dict[str, Any]) -> dict[str, Any]:
 def _group_events_into_blocks(  # noqa: C901
     events: list[dict[str, Any]],
     exclude_indices: set[int],
+    *,
+    street_basemap: bool = False,
 ) -> list[dict[str, Any]]:
     """Group events into message blocks for rendering.
 
@@ -185,6 +187,7 @@ def _group_events_into_blocks(  # noqa: C901
                             chart_html = build_chart_html(
                                 spec,
                                 str(data.get("title") or "Chart"),
+                                street_basemap=street_basemap,
                             )
                         if chart_html:
                             pending_events.append(
@@ -214,6 +217,8 @@ def export_session_html(
     events: list[dict[str, Any]],
     title: str = "datasight session",
     exclude_indices: set[int] | None = None,
+    *,
+    street_basemap: bool = False,
 ) -> str:
     """Render conversation events as a self-contained HTML page.
 
@@ -236,7 +241,7 @@ def export_session_html(
     if exclude_indices is None:
         exclude_indices = set()
 
-    blocks = _group_events_into_blocks(events, exclude_indices)
+    blocks = _group_events_into_blocks(events, exclude_indices, street_basemap=street_basemap)
 
     return render_template(
         "export_session",
@@ -735,6 +740,7 @@ def export_session_bundle(  # noqa: C901
     db_mode: str = "duckdb",
     exclude_indices: set[int] | None = None,
     include: list[str] | set[str] | None = None,
+    street_basemap: bool = False,
 ) -> bytes:
     """Build a portable zip bundle for a saved session."""
     exclude = exclude_indices or set()
@@ -753,7 +759,9 @@ def export_session_bundle(  # noqa: C901
     if "html" in includes:
         add_file(
             "report/session.html",
-            export_session_html(events, title=title, exclude_indices=exclude),
+            export_session_html(
+                events, title=title, exclude_indices=exclude, street_basemap=street_basemap
+            ),
             "html",
         )
 
@@ -852,6 +860,8 @@ def _extract_plotly_spec(srcdoc: str) -> dict[str, Any] | None:
 
 def _build_dashboard_cards(  # noqa: C901
     items: list[dict[str, Any]],
+    *,
+    street_basemap: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Build card data and chart specs for dashboard export.
 
@@ -887,7 +897,11 @@ def _build_dashboard_cards(  # noqa: C901
             if spec and is_deck_spec(spec):
                 card["is_iframe"] = True
                 card["html"] = escape_html_attr(
-                    build_chart_html(spec, str(item_title or spec.get("title") or "Map"))
+                    build_chart_html(
+                        spec,
+                        str(item_title or spec.get("title") or "Map"),
+                        street_basemap=street_basemap,
+                    )
                 )
             elif spec:
                 chart_specs.append({"idx": idx, "spec": spec})
@@ -1007,6 +1021,8 @@ def export_dashboard_html(
     title: str = "",
     columns: int = 2,
     filters: list[dict[str, Any]] | None = None,
+    *,
+    street_basemap: bool = False,
 ) -> str:
     """Render dashboard items as a self-contained HTML page with unified Plotly.
 
@@ -1027,7 +1043,7 @@ def export_dashboard_html(
     -------
     A complete HTML string.
     """
-    cards, chart_specs = _build_dashboard_cards(items)
+    cards, chart_specs = _build_dashboard_cards(items, street_basemap=street_basemap)
     filter_chips = _build_filter_chips(filters or [])
 
     return render_template(
@@ -1104,6 +1120,7 @@ class _InteractiveExporter:
         measure_rules: dict[tuple[str, str], MeasureAggregationRule] | None,
         max_rows: int,
         max_embed_mb: float,
+        street_basemap: bool,
     ) -> None:
         self._run_sql = run_sql
         self._schema_map = schema_map
@@ -1111,6 +1128,7 @@ class _InteractiveExporter:
         self._measure_rules = measure_rules
         self._max_rows = max_rows
         self._max_embed_mb = max_embed_mb
+        self._street_basemap = street_basemap
         self._embedded_bytes = 0
         self.blobs: list[dict[str, Any]] = []  # {"name", "data"} per embedded result
         self.cards: list[dict[str, Any]] = []  # data for the page script
@@ -1194,7 +1212,11 @@ class _InteractiveExporter:
             if isinstance(stored_spec, dict):
                 context["has_static_chart"] = True
                 context["static_chart"] = escape_html_attr(
-                    build_chart_html(stored_spec, str(call.get("chart_title") or "Chart"))
+                    build_chart_html(
+                        stored_spec,
+                        str(call.get("chart_title") or "Chart"),
+                        street_basemap=self._street_basemap,
+                    )
                 )
             elif call.get("table_html"):
                 context["has_static_table"] = True
@@ -1254,6 +1276,7 @@ async def export_session_interactive(
     measure_rules: dict[tuple[str, str], MeasureAggregationRule] | None = None,
     max_rows: int = DEFAULT_MAX_ROWS_PER_RESULT,
     max_embed_mb: float = DEFAULT_MAX_EMBED_MB,
+    street_basemap: bool = False,
 ) -> str:
     """Render a session as one HTML page whose results can be queried in the browser.
 
@@ -1271,6 +1294,8 @@ async def export_session_interactive(
         Largest result, in rows, to embed.
     max_embed_mb:
         Total size of the embedded data, in MB, after which results stay static.
+    street_basemap:
+        Draw maps on CARTO's street map, which tells CARTO the area shown.
 
     Returns
     -------
@@ -1288,6 +1313,7 @@ async def export_session_interactive(
         measure_rules=measure_rules,
         max_rows=max_rows,
         max_embed_mb=max_embed_mb,
+        street_basemap=street_basemap,
     )
     turns = []
     for turn in _group_events_into_turns(events, exclude_indices or set()):
@@ -1307,6 +1333,7 @@ async def export_session_interactive(
         "results": [blob["name"] for blob in exporter.blobs],
         "duckdb_url": DUCKDB_WASM_CDN,
         "maplibre_url": MAPLIBRE_CDN,
+        "street_basemap": street_basemap,
     }
     has_maps = any(is_deck_spec(card["spec"]) for card in exporter.cards)
     return await asyncio.to_thread(

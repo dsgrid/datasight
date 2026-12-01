@@ -25,6 +25,7 @@ def isolated_web_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         "clarify_sql": web_app._state.clarify_sql,
         "show_cost": web_app._state.show_cost,
         "show_provenance": web_app._state.show_provenance,
+        "street_basemap": web_app._state.street_basemap,
     }
 
     scrub_datasight_env()
@@ -41,6 +42,7 @@ def isolated_web_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     web_app._state.clarify_sql = original_flags["clarify_sql"]
     web_app._state.show_cost = original_flags["show_cost"]
     web_app._state.show_provenance = original_flags["show_provenance"]
+    web_app._state.street_basemap = original_flags["street_basemap"]
 
     os.environ.clear()
     os.environ.update(original_env)
@@ -98,6 +100,7 @@ def test_ui_boot_contract_when_unloaded(isolated_web_state: None) -> None:
         "clarify_sql": True,
         "show_cost": True,
         "show_provenance": False,
+        "street_basemap": False,
     }
 
     llm_settings = llm_settings_response.json()

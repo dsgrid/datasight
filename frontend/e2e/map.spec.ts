@@ -1,9 +1,9 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 
 /**
- * Replays a stored conversation holding a canned map. No LLM, database or
- * basemap is needed: boot endpoints are mocked and basemap requests fail, so
- * this also covers the offline fallback.
+ * Replays a stored conversation holding a canned map. No LLM or database is
+ * needed: boot endpoints are mocked. Street map requests fail, so this also
+ * covers the fallback to outlines.
  */
 
 const N = 41;
@@ -46,7 +46,7 @@ const EVENTS = [
 
 const DASHBOARD = { items: [], columns: 0, filters: [] };
 
-test("renders a map result and shows a tooltip on hover", async ({ page }) => {
+async function openMap(page: Page, streetBasemap: boolean): Promise<string[]> {
   const responses: Array<[string | RegExp, unknown]> = [
     [
       "**/api/project",
@@ -61,6 +61,17 @@ test("renders a map result and shows a tooltip on hover", async ({ page }) => {
     ["**/api/dashboard*", DASHBOARD],
     ["**/api/measures/editor/catalog", { ok: true, measures: [] }],
     ["**/api/project-health", { checks: [] }],
+    [
+      "**/api/settings",
+      {
+        confirm_sql: false,
+        explain_sql: false,
+        clarify_sql: true,
+        show_cost: true,
+        show_provenance: false,
+        street_basemap: streetBasemap,
+      },
+    ],
     [/\/api\/conversations\/[^/]+$/, { events: EVENTS, title: "Map", dashboard: DASHBOARD }],
   ];
   for (const [url, body] of responses) {
@@ -68,13 +79,34 @@ test("renders a map result and shows a tooltip on hover", async ({ page }) => {
       route.fulfill({ contentType: "application/json", body: JSON.stringify(body) }),
     );
   }
+  // Vite and the API are on localhost; fonts are the app's only other outside requests.
+  const outside: string[] = [];
+  page.on("request", (request) => {
+    const { hostname, protocol } = new URL(request.url());
+    if (/^https?:$/.test(protocol) && !/^(localhost|127\.0\.0\.1)$|^fonts\./.test(hostname)) {
+      outside.push(hostname);
+    }
+  });
   await page.route(/cartocdn\.com/, (route) => route.abort());
 
   await page.goto("/");
   const map = page.locator("[data-deck-map]");
   await expect(map.locator("canvas").first()).toBeVisible({ timeout: 15000 });
+  return outside;
+}
+
+test("falls back to outlines when the street map can't load", async ({ page }) => {
+  const outside = await openMap(page, true);
+  await expect(page.locator("[data-map-notice]")).toBeVisible();
+  expect(outside.length).toBeGreaterThan(0);
+});
+
+test("renders a map with no third-party requests and shows a tooltip on hover", async ({
+  page,
+}) => {
+  const outside = await openMap(page, false);
+  const map = page.locator("[data-deck-map]");
   await expect(map.locator("[data-map-legend]")).toContainText("wind");
-  await expect(map.locator("[data-map-notice]")).toBeVisible();
 
   const tooltip = map.locator("[data-map-tooltip]");
   await map.scrollIntoViewIfNeeded();
@@ -86,4 +118,6 @@ test("renders a map result and shows a tooltip on hover", async ({ page }) => {
   }).toPass({ timeout: 15000 });
   // Values are data: markup in them is shown, not interpreted.
   await expect(tooltip).toContainText("<b>Prairie Wind</b>");
+  await expect(map.locator("[data-map-notice]")).toHaveCount(0);
+  expect(outside).toEqual([]);
 });

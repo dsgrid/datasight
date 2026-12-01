@@ -9,7 +9,8 @@ interactive map with [deck.gl](https://deck.gl) and
 - "Draw lines from each state's largest plant to its other plants"
 
 A map can be pinned, saved as a report, filtered on a dashboard and exported,
-like any other chart.
+like any other chart. The chart-type toolbar, clicking a mark to filter a
+dashboard, and **Sync scales** work only on Plotly charts.
 
 !!! note
     If your data has only state or country codes, datasight draws a
@@ -33,10 +34,11 @@ that layer's result:
 | `geojson` | One shape per row | `geometry` | `fill` |
 
 - `source` and `target` are `[longitude, latitude]` pairs of columns.
-- `geometry` holds GeoJSON text, for example from `ST_AsGeoJSON`.
+- `geometry` holds GeoJSON text. See [Areas](#areas) for how to get it.
 - A **text** color column gets one color per category, matching the colors of
   the other charts. A **numeric** color column gets a continuous scale.
-- The area of a circle is proportional to its `radius` column.
+- The area of a circle grows with the size of its `radius` value, from a small
+  minimum so that zero stays visible. Negative values use their absolute value.
 - `weight` is summed in each hexagon; without it, points are counted.
 - `tooltip`, available on every layer but `hexagon`, lists the columns shown
   on hover.
@@ -105,15 +107,67 @@ These use the demo dataset from `datasight demo eia-generation`.
 }
 ```
 
-## Offline use
+### Areas
 
-The basemap comes from CARTO's public servers. Without internet access, such
-as on an HPC compute node, the layers are drawn on a plain background and a
-short notice is shown.
+This example builds one-degree grid cells as GeoJSON, colored by generation:
+
+```json
+{
+  "title": "Generation by one-degree grid cell",
+  "layers": [
+    {
+      "type": "geojson",
+      "sql": "WITH cells AS (SELECT FLOOR(p.longitude)::INT AS x, FLOOR(p.latitude)::INT AS y, SUM(g.net_generation_mwh) AS mwh FROM plants p JOIN generation_fuel g USING (plant_id_eia) WHERE p.latitude IS NOT NULL AND p.longitude IS NOT NULL GROUP BY ALL) SELECT {'type': 'Polygon', 'coordinates': [[[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1], [x, y]]]}::JSON::VARCHAR AS geometry, mwh FROM cells",
+      "geometry": "geometry",
+      "fill": "mwh",
+      "tooltip": ["mwh"]
+    }
+  ]
+}
+```
+
+To draw real boundaries, store them in a geometry column and convert them in the
+layer's query, for example
+`SELECT name, ST_AsGeoJSON(geom) AS geometry FROM counties`. Coordinates must be
+longitude and latitude in degrees (WGS 84).
+
+!!! note "DuckDB's spatial extension"
+    In DuckDB projects and explore sessions, datasight loads DuckDB's `spatial`
+    extension the first time a query uses one of its functions, such as
+    `ST_AsGeoJSON`. If it isn't installed, datasight downloads it from
+    extensions.duckdb.org, once per machine and DuckDB version.
+
+    With PostgreSQL, `ST_AsGeoJSON` needs PostGIS. With Flight SQL, the server must
+    provide it.
+
+## Backdrop and privacy
+
+By default, maps are drawn on coastlines, country borders and state or province
+borders that ship with datasight. **Viewing a map in the app makes no requests to
+map services.** The outlines are from [Natural Earth](https://www.naturalearthdata.com/)
+and are accurate to a few kilometers, so they give orientation, not precise
+boundaries.
+
+For roads and place names, turn on **Settings > Query Behavior > Street Basemap**, or
+set `STREET_BASEMAP=true` in `.env`. Maps are then drawn on a street map from
+[CARTO](https://carto.com/basemaps).
+
+!!! warning "The street map reveals your data's location"
+    The browser asks CARTO for the tiles in view. Maps open zoomed to fit the data, so
+    CARTO, and anyone who can see the traffic, learns roughly where your data is,
+    along with the viewer's IP address. A map of a single site can give its location
+    to within a few kilometers, and closer if you zoom in. The rows themselves
+    aren't sent. Leave it off for sensitive locations.
+
+The setting also applies to exports, at the time of export: an exported street map
+makes these requests from every recipient's browser.
+
+If the street map can't be reached, the outlines are drawn and a short notice is shown.
 
 ## Exporting
 
 HTML session and dashboard exports include the interactive map. They load
-deck.gl and MapLibre from a CDN, so viewing them needs internet access. Python
+deck.gl and MapLibre from a CDN, so viewing them needs internet access. Those
+requests don't include your data or its location. Python
 script exports contain each layer's SQL but don't draw the map. `datasight ask
 --chart-format` supports `html` and `json` for maps, not `png`.

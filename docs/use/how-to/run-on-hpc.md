@@ -84,6 +84,10 @@ You have two low-friction options on the compute node:
 
 ## 4. Pick a workflow
 
+!!! note "Maps"
+    If your data has coordinates or geometry, you can also
+    [create maps](create-maps.md).
+
 === "CLI only (no tunnel needed)"
 
     For headless runs, scripts, and batch work, stay in the compute node

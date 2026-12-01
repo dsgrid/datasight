@@ -217,6 +217,7 @@ def export(  # noqa: C901
                 db_mode=settings.database.mode or "duckdb",
                 exclude_indices=exclude_indices,
                 include=normalize_bundle_includes(include_values),
+                street_basemap=settings.app.street_basemap,
             )
         except ValueError as exc:
             click.echo(f"Error: {exc}", err=True)
@@ -244,7 +245,13 @@ def export(  # noqa: C901
 
     from datasight.export import export_session_html
 
-    html = export_session_html(events, title=title, exclude_indices=exclude_indices)
+    settings, _ = cli.resolve_settings(project_dir)
+    html = export_session_html(
+        events,
+        title=title,
+        exclude_indices=exclude_indices,
+        street_basemap=settings.app.street_basemap,
+    )
 
     if not output_path:
         output_path = f"{session_id[:20]}.html"
@@ -277,6 +284,7 @@ def _export_interactive(events, *, title, project_dir, exclude_indices, max_rows
                 dialect=settings.database.sql_dialect,
                 max_rows=max_rows,
                 max_embed_mb=max_embed_mb,
+                street_basemap=settings.app.street_basemap,
             )
 
     try:

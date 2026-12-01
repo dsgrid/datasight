@@ -7,7 +7,7 @@ from typing import Any
 
 import rich_click as click
 
-from datasight.cli_helpers import format_epilog
+from datasight.cli_helpers import format_epilog, resolve_settings
 
 _PROJECT_DIR_OPT = click.option(
     "--project-dir",
@@ -364,6 +364,7 @@ def template_apply(  # noqa: C901
         cli_var_overrides[key] = value
 
     base_db = _resolve_project_duckdb(project_dir)
+    settings, _ = resolve_settings(project_dir)
 
     parsed: dict[str, str] = {}
     for mapping in table_mappings:
@@ -479,6 +480,7 @@ def template_apply(  # noqa: C901
                     sources=fixed,
                     base_db=base_db,
                     variables=variable_values,
+                    street_basemap=settings.app.street_basemap,
                 )
             ]
 
@@ -524,6 +526,7 @@ def template_apply(  # noqa: C901
                     sources=sources,
                     base_db=base_db,
                     variables=per_file_vars,
+                    street_basemap=settings.app.street_basemap,
                 )
                 batch_results.append(result)
                 if result.ok:

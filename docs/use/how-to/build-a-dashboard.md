@@ -8,7 +8,7 @@ page.
 
 ## Pin results
 
-Every result card (table or chart) has a **Pin** button on hover. Clicking
+Every result card (table, chart or [map](create-maps.md)) has a **Pin** button on hover. Clicking
 it copies the result to the dashboard.
 
 Switch between **Chat** and **Dashboard** using the tabs in the header. The
@@ -58,7 +58,8 @@ rerun the dashboard without filters.
 You can also click a chart mark to apply a filter when datasight can map
 the clicked value back to a result column — this works best for charts
 where the x-axis or labels come directly from a result column (generation
-by state, generation by fuel type, annual generation by report year).
+by state, generation by fuel type, annual generation by report year). Maps
+follow dashboard filters, but clicking a map does not add one.
 
 !!! note "Post-aggregation filters"
     Dashboard filters wrap the saved card SQL and filter the result set.

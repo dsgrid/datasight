@@ -31,6 +31,13 @@ explains exactly what is and isn't included in those calls.
 - **Filesystem paths** beyond the table and column names introspected from the database.
 - **Other files or directories** outside the open project.
 
+## Maps and third parties
+
+This is separate from the LLM. By default, [maps](../how-to/create-maps.md) are drawn on
+outlines that ship with datasight, with no requests to map services. If you turn on the
+street basemap, CARTO learns roughly where your data is. See
+[Backdrop and privacy](../how-to/create-maps.md#backdrop-and-privacy).
+
 ## Column names and samples can still be sensitive
 
 Even though full data is never sent, column names like `patient_id` or `salary_usd` and

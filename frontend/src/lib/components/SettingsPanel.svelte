@@ -21,7 +21,8 @@
       | "explain_sql"
       | "clarify_sql"
       | "show_cost"
-      | "show_provenance",
+      | "show_provenance"
+      | "street_basemap",
     currentValue: boolean,
   ) {
     // Optimistic update
@@ -41,6 +42,9 @@
         break;
       case "show_provenance":
         settingsStore.showProvenance = newValue;
+        break;
+      case "street_basemap":
+        settingsStore.streetBasemap = newValue;
         break;
     }
 
@@ -63,6 +67,9 @@
           break;
         case "show_provenance":
           settingsStore.showProvenance = currentValue;
+          break;
+        case "street_basemap":
+          settingsStore.streetBasemap = currentValue;
           break;
       }
     }
@@ -196,6 +203,22 @@
             <div class="text-sm text-text-primary">Show Run Details</div>
             <div class="text-xs text-text-secondary">
               Show copyable query provenance after results
+            </div>
+          </div>
+        </label>
+
+        <label class="flex items-center gap-3 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={settingsStore.streetBasemap}
+            onchange={() => toggleSetting("street_basemap", settingsStore.streetBasemap)}
+            class="w-4 h-4 rounded accent-teal"
+          />
+          <div>
+            <div class="text-sm text-text-primary">Street Basemap</div>
+            <div class="text-xs text-text-secondary">
+              Draw maps, including exported ones, on a street map from CARTO. This
+              tells CARTO which area is shown.
             </div>
           </div>
         </label>

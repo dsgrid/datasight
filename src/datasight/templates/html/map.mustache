@@ -20,7 +20,7 @@
     var maplibregl = await import('{{{maplibre_cdn}}}');
     globalThis.datasightRenderDeckMap(el, spec, 'light', Object.assign({}, globalThis.deck, {
       maplibregl: maplibregl
-    }));
+    }), { streetBasemap: {{street_basemap}} });
   } catch (err) {
     el.textContent = globalThis.datasightRenderDeckMap
       ? 'The map could not be loaded. An internet connection is required. (' + err + ')'

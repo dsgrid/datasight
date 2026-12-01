@@ -181,6 +181,18 @@ async def test_map_html_inlines_renderer_safely(deck_spec, built_renderer):
     assert '"kind": "deck"' in html
 
 
+async def test_map_exports_use_the_street_map_only_if_asked(deck_spec, built_renderer):
+    items = [{"type": "chart", "render_plotly_spec": deck_spec}]
+    for export in (
+        lambda **kw: build_chart_html(deck_spec, "Plants", **kw),
+        lambda **kw: export_session_html(_events(deck_spec), **kw),
+        lambda **kw: export_dashboard_html(items, **kw),
+    ):
+        assert "streetBasemap: false" in export()
+        assert "streetBasemap: true" not in export()
+        assert "streetBasemap: true" in export(street_basemap=True)
+
+
 async def test_map_html_without_frontend_build(deck_spec, tmp_path, monkeypatch):
     monkeypatch.setattr(templating, "_STATIC_ASSETS_DIR", tmp_path / "absent")
     assert "Rebuild the datasight frontend" in build_chart_html(deck_spec, "Plants")
@@ -220,6 +232,32 @@ async def test_sql_script_materializes_each_layer(run_map):
     result = await run_map({"layers": [SCATTER, SCATTER]})
     script = build_sql_script(SimpleNamespace(tool_results=[result]), "q", "duckdb")
     assert script.count("CREATE OR REPLACE TABLE") == 2
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect", "expected"),
+    [
+        ("SELECT ST_AsGeoJSON(geom) AS geometry FROM t", "duckdb", True),
+        ("SELECT ST_AsGeoJSON(geom) AS geometry FROM t", "postgres", False),
+        ("SELECT * FROM ST_Read('counties.shp')", "duckdb", True),
+        ("SELECT * FROM t", "duckdb", False),
+        ("SELECT 'ST_AsGeoJSON(geom)' AS s FROM t", "duckdb", False),
+        ("SELECT 1 AS mwh -- not ST_AsGeoJSON(geom)", "duckdb", False),
+        ("SELECT st_code FROM t", "duckdb", False),
+    ],
+)
+def test_sql_script_loads_spatial_before_first_query(sql, dialect, expected):
+    from types import SimpleNamespace
+
+    result = SimpleNamespace(meta={"tool": "run_sql", "sql": sql})
+    failed = SimpleNamespace(
+        meta={"tool": "run_sql", "sql": "SELECT ST_X(g)", "error": "no ST_X(g)"}
+    )
+    question = "What does ST_AsGeoJSON(geom) return?"
+    script = build_sql_script(SimpleNamespace(tool_results=[failed, result]), question, dialect)
+    assert ("LOAD spatial;" in script) is expected
+    if expected:
+        assert script.index("LOAD spatial;") < script.index("-- Query 1")
 
 
 def test_template_helpers_cover_map_layers():

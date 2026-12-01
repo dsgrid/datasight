@@ -96,6 +96,7 @@ _PROJECT_ENV_VARS = [
     "EXPLAIN_SQL",
     "CLARIFY_SQL",
     "SHOW_PROVENANCE",
+    "STREET_BASEMAP",
     "QUERY_LOG_PATH",
     "SQL_CACHE_MAX_BYTES",
     "MAX_COST_USD_PER_TURN",
@@ -291,6 +292,8 @@ class AppSettings:
     explain_sql: bool = False
     clarify_sql: bool = True
     show_provenance: bool = False
+    # Off by default: the tile requests tell CARTO which area a map shows.
+    street_basemap: bool = False
     max_history_pairs: int = 10
     response_cache_max: int = 100
     sql_cache_max_bytes: int = 1 << 30  # 1 GiB; 0 disables
@@ -404,6 +407,8 @@ class Settings:
                 explain_sql=os.environ.get("EXPLAIN_SQL", "").lower() in ("1", "true", "yes"),
                 clarify_sql=os.environ.get("CLARIFY_SQL", "1").lower() not in ("0", "false", "no"),
                 show_provenance=os.environ.get("SHOW_PROVENANCE", "").lower()
+                in ("1", "true", "yes"),
+                street_basemap=os.environ.get("STREET_BASEMAP", "").lower()
                 in ("1", "true", "yes"),
                 sql_cache_max_bytes=_safe_int(os.environ.get("SQL_CACHE_MAX_BYTES", ""), 1 << 30),
                 max_cost_usd_per_turn=_safe_optional_float(

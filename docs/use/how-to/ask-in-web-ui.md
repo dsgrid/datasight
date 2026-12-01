@@ -42,8 +42,7 @@ the same item is usually instant.
 ## Ask a question
 
 Type your question in the chat input. The AI writes SQL, runs it, and
-returns either a table or an interactive Plotly chart. After each response
-it suggests 2–3 follow-up questions as clickable buttons.
+returns a table, an interactive Plotly chart or a map. After each response it suggests 2–3 follow-up questions as clickable buttons.
 
 If your project has a `queries.yaml` file, example queries appear in the
 sidebar. Click one to populate the input. When a table is selected, only
@@ -110,6 +109,11 @@ Charts render as interactive Plotly plots. Use the chart toolbar to switch
 chart type (bar, line, scatter, pie), edit the title and axis labels, or
 save the Plotly JSON spec. See [Create visualizations](create-visualizations.md)
 for prompt patterns.
+
+### Maps
+
+If your data has coordinates or geometry, ask for a map. Hover over a mark to see
+its values. See [Create maps](create-maps.md) for layer types and limits.
 
 ### Result provenance
 

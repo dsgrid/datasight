@@ -10,9 +10,10 @@ export function loadMapLibs(): Promise<DeckMapLibs> {
     import("@deck.gl/mapbox"),
     import("@deck.gl/layers"),
     import("@deck.gl/aggregation-layers"),
+    import("./outlines.json"),
     import("maplibre-gl/dist/maplibre-gl.css"),
   ])
-    .then(([maplibregl, worker, mapbox, layers, aggregation]) => {
+    .then(([maplibregl, worker, mapbox, layers, aggregation, outlines]) => {
       maplibregl.setWorkerUrl(worker.default);
       return {
         maplibregl,
@@ -22,6 +23,7 @@ export function loadMapLibs(): Promise<DeckMapLibs> {
         ArcLayer: layers.ArcLayer,
         GeoJsonLayer: layers.GeoJsonLayer,
         HexagonLayer: aggregation.HexagonLayer,
+        outlines: outlines.default,
       };
     })
     .catch((error) => {

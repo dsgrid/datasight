@@ -10,6 +10,7 @@ export interface SettingsData {
   clarify_sql: boolean;
   show_cost: boolean;
   show_provenance: boolean;
+  street_basemap: boolean;
 }
 
 export async function loadSettings(): Promise<SettingsData> {

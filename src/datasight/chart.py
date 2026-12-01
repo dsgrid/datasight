@@ -33,7 +33,9 @@ def item_queries(item: dict[str, Any]) -> list[str]:
     return [sql for sql in queries if sql]
 
 
-def build_chart_html(chart_dict: dict[str, Any], title: str) -> str:
+def build_chart_html(
+    chart_dict: dict[str, Any], title: str, *, street_basemap: bool = False
+) -> str:
     """Build a self-contained HTML page that renders a Plotly chart or a map.
 
     Parameters
@@ -43,6 +45,8 @@ def build_chart_html(chart_dict: dict[str, Any], title: str) -> str:
         resolved map spec (``{"kind": "deck", ...}``).
     title:
         Chart title (used for default layout title).
+    street_basemap:
+        Draw maps on CARTO's street map, which tells CARTO the area shown.
 
     Returns
     -------
@@ -58,6 +62,7 @@ def build_chart_html(chart_dict: dict[str, Any], title: str) -> str:
                 "maplibre_css": MAPLIBRE_CSS,
                 "map_renderer": inline_frontend_script("renderDeckMap.js"),
                 "map_json": json_for_script(chart_dict),
+                "street_basemap": json_for_script(street_basemap),
             },
         )
     return render_template(

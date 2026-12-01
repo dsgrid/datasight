@@ -195,7 +195,11 @@ def report_run(report_id, project_dir, output_format, chart_format, output_path)
         else:
             from datasight.chart import build_chart_html
 
-            output = build_chart_html(result.plotly_spec, report_data.get("name", "Report"))
+            output = build_chart_html(
+                result.plotly_spec,
+                report_data.get("name", "Report"),
+                street_basemap=settings.app.street_basemap,
+            )
 
         if output_path:
             Path(output_path).write_text(output, encoding="utf-8")

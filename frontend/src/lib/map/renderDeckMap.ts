@@ -1,5 +1,6 @@
 /**
- * Draws a map spec (`kind: "deck"`) with deck.gl over a MapLibre basemap.
+ * Draws a map spec (`kind: "deck"`) with deck.gl over a MapLibre backdrop: bundled
+ * outlines by default, or a street map from a third party if asked for.
  *
  * The libraries are passed in, so the app (npm modules, loaded lazily) and the
  * exported HTML pages (CDN builds) share this one renderer. It must not import
@@ -54,6 +55,24 @@ export interface DeckMapLibs {
   ArcLayer: typeof ArcLayer;
   HexagonLayer: typeof HexagonLayer;
   GeoJsonLayer: typeof GeoJsonLayer;
+  /** The backdrop, from `outlines.json`. Without it the background is plain. */
+  outlines?: Outlines;
+}
+
+/** Built by `scripts/build_map_outlines.py`; lines are encoded for size. */
+export interface Outlines {
+  land: number[][][];
+  lakes: number[][][];
+  countries: number[][];
+  states: number[][];
+}
+
+export interface MapOptions {
+  /**
+   * Draw CARTO's street map. Off by default: its tile requests tell CARTO which
+   * area the data is in.
+   */
+  streetBasemap?: boolean;
 }
 
 type Rgb = [number, number, number];
@@ -79,11 +98,15 @@ interface GeoFeature {
   properties: { row: number };
 }
 
-const BASEMAPS: Record<string, string> = {
+const STREET_BASEMAPS: Record<string, string> = {
   light: "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
   dark: "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
 };
 const PLAIN_BACKGROUND: Record<string, string> = { light: "#f2f3f0", dark: "#161b22" };
+const OUTLINE_COLORS = {
+  light: { water: "#dbe3e8", land: "#f7f7f4", country: "#8f9aa3", state: "#c3cad0" },
+  dark: { water: "#10151b", land: "#1f262e", country: "#6b7783", state: "#3d4751" },
+};
 
 // Viridis, for numeric color columns and hexagon density.
 const RAMP: Rgb[] = [
@@ -439,12 +462,68 @@ function buildLegend(spec: DeckSpec, theme: string): HTMLDivElement | null {
   return legend.childElementCount ? legend : null;
 }
 
+/** Decode [x, y, dx, dy, ...] in hundredths of a degree into [lon, lat] points. */
+export function decodeLine(encoded: number[]): Position[] {
+  const points: Position[] = [];
+  let [x, y] = [0, 0];
+  for (let i = 0; i < encoded.length; i += 2) {
+    x += encoded[i];
+    y += encoded[i + 1];
+    points.push([x / 100, y / 100]);
+  }
+  return points;
+}
+
+/** A map style that needs no requests: only a background, and outlines if given. */
+export function localStyle(mode: "light" | "dark", outlines?: Outlines): StyleSpecification {
+  if (!outlines) return { version: 8, sources: {}, layers: [] };
+  const color = OUTLINE_COLORS[mode];
+  const polygons = (encoded: number[][][]) => ({
+    type: "geojson" as const,
+    data: {
+      type: "MultiPolygon" as const,
+      coordinates: encoded.map((rings) => rings.map(decodeLine)),
+    },
+  });
+  const lines = (encoded: number[][]) => ({
+    type: "geojson" as const,
+    data: { type: "MultiLineString" as const, coordinates: encoded.map(decodeLine) },
+  });
+  return {
+    version: 8,
+    sources: {
+      land: polygons(outlines.land),
+      lakes: polygons(outlines.lakes),
+      countries: lines(outlines.countries),
+      states: lines(outlines.states),
+    },
+    layers: [
+      { id: "water", type: "background", paint: { "background-color": color.water } },
+      { id: "land", type: "fill", source: "land", paint: { "fill-color": color.land } },
+      { id: "lakes", type: "fill", source: "lakes", paint: { "fill-color": color.water } },
+      {
+        id: "states",
+        type: "line",
+        source: "states",
+        paint: { "line-color": color.state, "line-width": 1 },
+      },
+      {
+        id: "countries",
+        type: "line",
+        source: "countries",
+        paint: { "line-color": color.country, "line-width": 1.2 },
+      },
+    ],
+  };
+}
+
 /** Draw `spec` into `el`. Returns a function that removes the map. */
 export function renderDeckMap(
   el: HTMLElement,
   spec: DeckSpec,
   theme: string,
   libs: DeckMapLibs,
+  { streetBasemap = false }: MapOptions = {},
 ): () => void {
   const { layers, bounds, rows } = buildLayers(spec, libs);
   const mode = theme === "dark" ? "dark" : "light";
@@ -460,7 +539,7 @@ export function renderDeckMap(
   const pitch = view.pitch ?? (extruded ? 45 : 0);
   const map = new libs.maplibregl.Map({
     container: mapEl,
-    style: BASEMAPS[mode],
+    style: streetBasemap ? STREET_BASEMAPS[mode] : localStyle(mode, libs.outlines),
     center: center ?? [0, 20],
     zoom: view.zoom ?? (center ? 4 : 1),
     pitch,
@@ -471,18 +550,17 @@ export function renderDeckMap(
   }
   map.addControl(new libs.maplibregl.NavigationControl({}), "top-right");
 
-  // Offline or on a compute node the basemap can't load. The deck.gl layers
-  // don't depend on it, so keep them on a plain background.
+  // Offline, the street map can't load. The deck.gl layers don't depend on it, so
+  // keep them on the local backdrop.
   let noticeShown = false;
   map.on("error", () => {
-    if (noticeShown) return;
+    if (noticeShown || !streetBasemap) return;
     noticeShown = true;
-    const notice = div(`${panelCss(mode)}left:8px;top:8px;`, "Basemap unavailable; showing data only.");
+    const notice = div(`${panelCss(mode)}left:8px;top:8px;`, "Street map unavailable; showing outlines.");
     notice.dataset.mapNotice = "";
     root.append(notice);
     if (!map.isStyleLoaded()) {
-      const plain: StyleSpecification = { version: 8, sources: {}, layers: [] };
-      map.setStyle(plain);
+      map.setStyle(localStyle(mode, libs.outlines));
     }
   });
 

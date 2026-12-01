@@ -10,7 +10,7 @@ import {
   type Columns,
   type PlotlySpec,
 } from "../lib/export/resolvePlotlySpec";
-import type { DeckLayerSpec, DeckMapLibs, DeckSpec } from "../lib/map/renderDeckMap";
+import type { DeckLayerSpec, DeckMapLibs, DeckSpec, MapOptions } from "../lib/map/renderDeckMap";
 
 interface Card {
   id: number;
@@ -27,6 +27,7 @@ interface Config {
   results: string[];
   duckdb_url: string;
   maplibre_url: string;
+  street_basemap: boolean;
 }
 interface Connection {
   query(sql: string): Promise<{ toArray(): { toJSON(): Record<string, unknown> }[] }>;
@@ -43,6 +44,7 @@ const page = globalThis as unknown as {
     spec: DeckSpec,
     theme: string,
     libs: DeckMapLibs,
+    options: MapOptions,
   ) => () => void;
 };
 
@@ -281,7 +283,8 @@ async function draw(card: Card, spec: PlotlySpec | DeckSpec): Promise<void> {
     });
   const libs = await mapLibs;
   cleanups.get(card.id)?.();
-  cleanups.set(card.id, page.datasightRenderDeckMap!(el, spec, "light", libs));
+  const options = { streetBasemap: config.street_basemap };
+  cleanups.set(card.id, page.datasightRenderDeckMap!(el, spec, "light", libs, options));
 }
 
 /** The columns a map layer uses; the server sends exactly these. */
