@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build && vite build --config vite.export.config.ts",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",
@@ -14,9 +14,14 @@
   },
   "dependencies": {
     "@codemirror/lang-sql": "^6.10.0",
+    "@deck.gl/aggregation-layers": "9.4.1",
+    "@deck.gl/core": "9.4.1",
+    "@deck.gl/layers": "9.4.1",
+    "@deck.gl/mapbox": "9.4.1",
     "codemirror": "^6.0.2",
     "dompurify": "^3.4.1",
     "highlight.js": "^11.11.1",
+    "maplibre-gl": "6.17.0",
     "marked": "^18.0.2",
     "marked-highlight": "^2.2.1",
     "plotly.js-dist-min": "^3.5.0"

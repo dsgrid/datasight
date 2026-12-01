@@ -34,7 +34,14 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
-from datasight.agent import df_to_html_table, execute_tool, extract_suggestions
+from datasight.agent import (
+    MAX_MAP_LAYERS,
+    df_to_html_table,
+    execute_tool,
+    extract_suggestions,
+    normalize_map_input,
+)
+from datasight.chart import item_queries
 from datasight.config import (
     create_sql_runner_from_settings,
     format_example_queries,
@@ -88,7 +95,8 @@ from datasight.generate import (
     sample_enum_columns,
     sample_timestamp_columns,
 )
-from datasight.runner import CachingSqlRunner, SqlRunner
+from datasight.exceptions import ConnectionError as DatasightConnectionError
+from datasight.runner import CachingSqlRunner, SqlRunner, uncached_read_only
 from datasight.schema import filter_tables, format_schema_context, introspect_schema
 from datasight.schema_links import resolve_schema_description_links
 from datasight.settings import (
@@ -1199,6 +1207,8 @@ async def _startup() -> None:
 # Tool Execution Helper
 # ---------------------------------------------------------------------------
 
+_SQL_TOOLS = ("run_sql", "visualize_data", "visualize_map")
+
 
 async def execute_tool_web(
     name: str,
@@ -1596,23 +1606,40 @@ async def generate_chat_response(  # noqa: C901
                 tool_input = dict(block.input)
 
                 # SQL confirmation flow
-                if state.confirm_sql and block.name in ("run_sql", "visualize_data"):
-                    async for evt in _handle_sql_confirmation(block, tool_input, state):
-                        if evt.startswith("SKIP:"):
-                            tool_results.append(
-                                {
-                                    "type": "tool_result",
-                                    "tool_use_id": block.id,
-                                    "content": evt[5:],
-                                }
-                            )
+                # A map has one query per layer, and each is confirmed (and can be
+                # edited) separately. execute_tool rejects a map with too many layers
+                # before running anything, so don't ask about those.
+                confirm_targets: list[dict[str, Any]] = [tool_input]
+                if block.name == "visualize_map":
+                    tool_input = normalize_map_input(tool_input)
+                    layers = tool_input["plotly_spec"]["layers"]
+                    confirm_targets = (
+                        [layer for layer in layers if isinstance(layer, dict)]
+                        if len(layers) <= MAX_MAP_LAYERS
+                        else []
+                    )
+                if state.confirm_sql and block.name in _SQL_TOOLS:
+                    skip_reason: str | None = None
+                    for target in confirm_targets:
+                        async for evt in _handle_sql_confirmation(block, target, state):
+                            if evt.startswith("SKIP:"):
+                                skip_reason = evt[5:]
+                                break
+                            yield evt
+                        if skip_reason is not None:
                             break
-                        yield evt
-                    else:
-                        # Confirmation approved, continue with execution
-                        pass
-                    if tool_results and tool_results[-1]["tool_use_id"] == block.id:
+                    if skip_reason is not None:
+                        tool_results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": block.id,
+                                "content": skip_reason,
+                            }
+                        )
                         continue
+                    if block.name == "visualize_map":
+                        # Pick up edited layer SQL.
+                        tool_input = normalize_map_input(tool_input)
 
                 tool_start_data = {"tool": block.name, "input": tool_input}
                 evt_log.append({"event": EventType.TOOL_START, "data": tool_start_data})
@@ -1627,8 +1654,8 @@ async def generate_chat_response(  # noqa: C901
                     turn_id=turn_id,
                 )
 
-                if result_html:
-                    is_chart = block.name == "visualize_data" and plotly_spec is not None
+                is_chart = plotly_spec is not None
+                if result_html or is_chart:
                     result_title = tool_input.get("title", message) if is_chart else message
                     tr_data: dict[str, Any] = {
                         # New chart results render from plotly_spec in the frontend. Do not stream
@@ -1656,7 +1683,7 @@ async def generate_chat_response(  # noqa: C901
                 if meta:
                     evt_log.append({"event": EventType.TOOL_DONE, "data": meta})
                     yield f"event: {EventType.TOOL_DONE}\ndata: {json.dumps(meta)}\n\n"
-                    if block.name in ("run_sql", "visualize_data"):
+                    if block.name in _SQL_TOOLS:
                         tool_provenance.append(
                             _build_tool_provenance(
                                 turn_id=turn_id,
@@ -2220,6 +2247,12 @@ async def remove_project_from_recent(project_path: str):
 
 @app.post("/api/explore")
 async def explore_files(request: Request, state: AppState = Depends(get_state)):
+    """Create an ephemeral session from file paths, once no export is using the project."""
+    async with state.state_lock:
+        return await _explore_files(request, state)
+
+
+async def _explore_files(request: Request, state: AppState) -> dict[str, Any]:
     """Create an ephemeral session from file paths.
 
     Request body:
@@ -2411,7 +2444,15 @@ async def save_explore_as_project(request: Request, state: AppState = Depends(ge
 
 
 @app.post("/api/add-files")
-async def add_files_endpoint(request: Request, state: AppState = Depends(get_state)):  # noqa: C901
+async def add_files_endpoint(request: Request, state: AppState = Depends(get_state)):
+    """Add files/tables to the current session, once no export is using its database."""
+    async with state.state_lock:
+        return await _add_files(request, state)
+
+
+async def _add_files(  # noqa: C901
+    request: Request, state: AppState
+) -> dict[str, Any]:
     """Add files/tables to the current session (explore or project).
 
     Request body:
@@ -4069,7 +4110,7 @@ async def clear_dashboard(state: AppState = Depends(get_state)):
 
 
 @app.post("/api/dashboard/run-card")
-async def run_dashboard_card(request: Request, state: AppState = Depends(get_state)):
+async def run_dashboard_card(request: Request, state: AppState = Depends(get_state)):  # noqa: C901
     """Re-execute a dashboard card with post-aggregation result filters."""
     if state.sql_runner is None:
         return {"ok": False, "error": "SQL runner not initialized"}
@@ -4080,14 +4121,15 @@ async def run_dashboard_card(request: Request, state: AppState = Depends(get_sta
         return {"ok": False, "error": "sql is required"}
 
     tool = str(body.get("tool") or "run_sql")
-    if tool not in {"run_sql", "visualize_data"}:
+    if tool not in _SQL_TOOLS:
         return {"ok": False, "error": f"Unsupported dashboard card tool: {tool}"}
 
     filters = body.get("filters") or []
     if not isinstance(filters, list):
         return {"ok": False, "error": "filters must be a list"}
-    allowed_columns = body.get("allowed_columns") or []
-    if allowed_columns:
+    # None means the card's columns are unknown; an empty list allows no filter.
+    allowed_columns = body.get("allowed_columns")
+    if allowed_columns is not None:
         if not isinstance(allowed_columns, list):
             return {"ok": False, "error": "allowed_columns must be a list"}
         allowed_column_set = {str(column) for column in allowed_columns}
@@ -4107,17 +4149,22 @@ async def run_dashboard_card(request: Request, state: AppState = Depends(get_sta
                 ),
             }
 
+    tool_input: dict[str, Any] = {
+        "sql": sql,
+        "title": body.get("title") or "Dashboard card",
+        "plotly_spec": body.get("plotly_spec") or {},
+    }
     try:
-        filtered_sql = _apply_dashboard_filters(sql, filters)
+        if tool == "visualize_map":
+            tool_input = normalize_map_input(tool_input)
+            for layer in tool_input["plotly_spec"]["layers"]:
+                if isinstance(layer, dict):
+                    layer["sql"] = _apply_dashboard_filters(layer["sql"], filters)
+            tool_input = normalize_map_input(tool_input)
+        else:
+            tool_input["sql"] = _apply_dashboard_filters(sql, filters)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
-
-    tool_input: dict[str, Any] = {
-        "sql": filtered_sql,
-        "title": body.get("title") or "Dashboard card",
-    }
-    if tool == "visualize_data":
-        tool_input["plotly_spec"] = body.get("plotly_spec") or {}
 
     result = await execute_tool(
         tool,
@@ -4131,17 +4178,24 @@ async def run_dashboard_card(request: Request, state: AppState = Depends(get_sta
         user_question="[Dashboard filter]",
     )
 
-    is_chart = tool == "visualize_data" and result.result_html and "<script" in result.result_html
     return {
         "ok": not bool(result.meta.get("error")),
         "html": result.result_html,
-        "type": "chart" if is_chart else "table",
+        "type": "chart" if result.plotly_spec is not None else "table",
         "title": body.get("title") or "",
         "meta": result.meta,
-        "sql": filtered_sql,
+        "sql": tool_input["sql"],
         "plotly_spec": result.plotly_spec,
         "error": result.meta.get("error"),
     }
+
+
+def _dashboard_item_columns(item: dict[str, Any]) -> list[Any] | None:
+    """Return the columns a card's last run reported, or None if unknown."""
+    source_meta = item.get("source_meta")
+    meta = source_meta.get("meta") if isinstance(source_meta, dict) else None
+    columns = meta.get("columns") if isinstance(meta, dict) else None
+    return columns if isinstance(columns, list) else None
 
 
 @app.post("/api/dashboard/filter-values")
@@ -4195,30 +4249,35 @@ async def get_dashboard_filter_values(request: Request, state: AppState = Depend
             continue
         if item.get("type") not in {"chart", "table"}:
             continue
-        sql = str(item.get("sql") or "").strip().rstrip(";")
-        if not sql:
-            continue
+        item_filters = comparison_filters
+        known_columns = _dashboard_item_columns(item)
+        if known_columns is not None:
+            if column not in known_columns:
+                continue
+            item_filters = [
+                f for f in comparison_filters if str(f.get("column")).strip() in known_columns
+            ]
+        for sql in item_queries(item):
+            try:
+                filtered_sql = _apply_dashboard_filters(sql, item_filters)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc), "values": []}
 
-        try:
-            filtered_sql = _apply_dashboard_filters(sql, comparison_filters)
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc), "values": []}
-
-        distinct_sql = (
-            f"SELECT DISTINCT {quoted_column} AS value\n"
-            "FROM (\n"
-            f"{filtered_sql}\n"
-            ") AS datasight_dashboard_values\n"
-            f"WHERE {quoted_column} IS NOT NULL\n"
-            f"ORDER BY {quoted_column}\n"
-            f"LIMIT {limit}"
-        )
-        try:
-            df = await state.sql_runner.run_sql(distinct_sql)
-        except Exception as exc:
-            return {"ok": False, "error": str(exc), "values": []}
-        if "value" in df.columns:
-            values.extend(df["value"].tolist())
+            distinct_sql = (
+                f"SELECT DISTINCT {quoted_column} AS value\n"
+                "FROM (\n"
+                f"{filtered_sql}\n"
+                ") AS datasight_dashboard_values\n"
+                f"WHERE {quoted_column} IS NOT NULL\n"
+                f"ORDER BY {quoted_column}\n"
+                f"LIMIT {limit}"
+            )
+            try:
+                df = await state.sql_runner.run_sql(distinct_sql)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "values": []}
+            if "value" in df.columns:
+                values.extend(df["value"].tolist())
         values = _normalize_dashboard_filter_values(values, limit)
         if len(values) >= limit:
             break
@@ -4251,7 +4310,9 @@ async def add_report(request: Request, state: AppState = Depends(get_state)):
 
 
 @app.patch("/api/reports/{report_id}")
-async def update_report(report_id: int, request: Request, state: AppState = Depends(get_state)):
+async def update_report(  # noqa: C901
+    report_id: int, request: Request, state: AppState = Depends(get_state)
+):
     """Update a saved report's SQL, name, or plotly_spec."""
     if state.reports is None:
         return {"ok": False, "error": "No project loaded"}
@@ -4268,6 +4329,16 @@ async def update_report(report_id: int, request: Request, state: AppState = Depe
         fields["plotly_spec"] = body["plotly_spec"]
     if not fields:
         return {"ok": False, "error": "No fields to update"}
+    report = state.reports.get(report_id)
+    if report and report["tool"] == "visualize_map":
+        # A map runs its layers' SQL; the report's own SQL is only a display copy.
+        if "plotly_spec" in fields:
+            spec = fields["plotly_spec"]
+            fields["sql"] = normalize_map_input({"plotly_spec": spec})["sql"]
+            if not fields["sql"]:
+                return {"ok": False, "error": "A map needs at least one layer with SQL"}
+        elif "sql" in fields:
+            return {"ok": False, "error": "Edit a map's SQL in its layers"}
     updated = state.reports.update(report_id, fields)
     if updated is None:
         return {"ok": False, "error": "Report not found"}
@@ -4319,18 +4390,14 @@ async def run_report(report_id: int, state: AppState = Depends(get_state)):
         user_question=f"[Report] {report.get('name', '')}",
     )
 
-    is_chart = (
-        report["tool"] == "visualize_data"
-        and result.result_html
-        and "<script" in result.result_html
-    )
     return {
         "ok": True,
-        "html": result.result_html,
-        "type": "chart" if is_chart else "table",
+        "html": result.result_html or "",
+        "type": "chart" if result.plotly_spec is not None else "table",
         "title": report.get("name", ""),
         "meta": result.meta,
-        "plotly_spec": report.get("plotly_spec"),
+        # The saved spec holds column names; only the resolved one can be drawn.
+        "plotly_spec": result.plotly_spec or report.get("plotly_spec"),
     }
 
 
@@ -4698,10 +4765,11 @@ async def clear_session(request: Request, state: AppState = Depends(get_state)):
 
 @app.post("/api/export/{session_id}")
 async def export_session(session_id: str, request: Request, state: AppState = Depends(get_state)):
-    """Export a conversation as HTML, Python, or a bundle zip."""
+    """Export a conversation as HTML (plain or interactive), Python, or a bundle zip."""
     from datasight.export import (
         export_session_bundle,
         export_session_html,
+        export_session_interactive,
         export_session_python,
         normalize_bundle_includes,
     )
@@ -4766,7 +4834,28 @@ async def export_session(session_id: str, request: Request, state: AppState = De
             },
         )
 
-    html = export_session_html(events, title=title, exclude_indices=exclude_set)
+    if fmt == "interactive":
+        try:
+            # Keeps the project, and its database connection, until the export ends.
+            async with state.state_lock:
+                if state.sql_runner is None or state.conversations is None:
+                    return PlainTextResponse(content="SQL runner not initialized", status_code=400)
+                # The project may have changed while waiting for the lock.
+                data = state.conversations.get(session_id)
+                async with uncached_read_only(state.sql_runner) as runner:
+                    html = await export_session_interactive(
+                        list(data.get("events", [])),
+                        runner.run_sql,
+                        title=data.get("title", "datasight session"),
+                        exclude_indices=exclude_set,
+                        schema_map=state.schema_map or None,
+                        dialect=state.sql_dialect,
+                        measure_rules=state.measure_rules or None,
+                    )
+        except (FileNotFoundError, DatasightConnectionError) as exc:
+            return PlainTextResponse(content=str(exc), status_code=500)
+    else:
+        html = export_session_html(events, title=title, exclude_indices=exclude_set)
     return HTMLResponse(
         content=html,
         headers={

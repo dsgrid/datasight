@@ -179,6 +179,49 @@ describe("dashboardStore", () => {
     ).toEqual([2, 3]);
   });
 
+  it("separates known-empty columns from unknown ones", async () => {
+    const { getCardFilterStatus } = await import("$lib/stores/dashboard.svelte");
+    const filter = {
+      id: 1,
+      column: "state",
+      operator: "eq" as const,
+      value: "CA",
+      scope: { type: "all" as const },
+    };
+    const card = (meta: Record<string, unknown>) => ({
+      id: 1,
+      type: "chart" as const,
+      source_meta: { question: "", resultType: "chart", meta },
+    });
+    expect(getCardFilterStatus(card({}), filter)).toBe("applied");
+    expect(getCardFilterStatus(card({ columns: [] }), filter)).toBe("not_applicable");
+  });
+
+  it("clears a drawing that a rerun emptied and keeps it when one fails", async () => {
+    const { dashboardStore } = await import("$lib/stores/dashboard.svelte");
+    const { rerunDashboardCards } = await import("$lib/api/dashboard");
+    const spec = { kind: "deck", layers: [] };
+    for (const ok of [true, false]) {
+      dashboardStore.clear();
+      dashboardStore.addItem({
+        type: "chart",
+        sql: "SELECT 1",
+        plotly_spec: spec,
+        render_plotly_spec: spec,
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => Response.json({ ok, html: null, plotly_spec: null, meta: { row_count: 0 } })),
+      );
+      await rerunDashboardCards([]);
+      const item = dashboardStore.pinnedItems[0];
+      expect(item.render_plotly_spec).toEqual(ok ? null : spec);
+      expect(item.plotly_spec).toEqual(spec);
+      expect(item.source_meta?.meta?.row_count).toBe(0);
+    }
+    vi.unstubAllGlobals();
+  });
+
   it("skips disabled filters when narrowing per card", async () => {
     const { filtersForCard } = await import("$lib/stores/dashboard.svelte");
 

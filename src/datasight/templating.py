@@ -8,6 +8,7 @@ from the templates directory.
 from __future__ import annotations
 
 import json
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ import chevron
 
 
 _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates" / "html"
+_STATIC_ASSETS_DIR = Path(__file__).resolve().parent / "web" / "static" / "assets"
 
 
 @lru_cache(maxsize=16)
@@ -63,7 +65,21 @@ def render_template(name: str, data: dict[str, Any]) -> str:
         If the template file does not exist.
     """
     template = _load_template(name)
-    return chevron.render(template, data)
+    return chevron.render(template, data, partials_path=str(_TEMPLATES_DIR))
+
+
+def inline_frontend_script(name: str) -> str:
+    """Return a standalone script from the frontend build, safe to inline in HTML.
+
+    Returns an empty string when the frontend has not been built; the templates
+    then show a notice instead of failing the whole export.
+    """
+    path = _STATIC_ASSETS_DIR / name
+    if not path.exists():
+        return ""
+    # In JavaScript, "</script" can only occur in strings, regexes and comments,
+    # where the escaped slash means the same thing.
+    return re.sub(r"</(?=script)", r"<\\/", path.read_text(encoding="utf-8"), flags=re.IGNORECASE)
 
 
 def escape_html(text: str) -> str:

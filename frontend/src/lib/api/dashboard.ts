@@ -7,6 +7,7 @@ import {
   filtersForCard,
   getAllCardColumns,
   getCardColumns,
+  hasCardColumns,
 } from "$lib/stores/dashboard.svelte";
 import type { DashboardFilter, DashboardItem } from "$lib/stores/dashboard.svelte";
 
@@ -89,7 +90,7 @@ export async function runDashboardCard({
     title: item.title || "Dashboard card",
     plotly_spec: item.plotly_spec,
     filters: cardFilters,
-    allowed_columns: getCardColumns(item),
+    allowed_columns: hasCardColumns(item) ? getCardColumns(item) : null,
   });
 }
 
@@ -100,14 +101,18 @@ export async function rerunDashboardCards(
   for (const item of items) {
     if (!item.sql || (item.type !== "chart" && item.type !== "table")) continue;
     const result = await runDashboardCard({ item, filters });
-    if (!result.html) continue;
+    if (!result.html && !result.plotly_spec && !result.meta) continue;
+    // A successful run with nothing to draw (no rows) clears the old drawing; a
+    // failed one keeps it. null, unlike undefined, survives saving.
     dashboardStore.updateItem(item.id, {
-      html: result.html,
-      render_plotly_spec: result.plotly_spec ?? item.render_plotly_spec,
+      html: result.html ?? (result.ok ? "" : item.html),
+      render_plotly_spec: result.ok
+        ? (result.plotly_spec ?? null)
+        : item.render_plotly_spec,
       plotly_spec: item.plotly_spec ?? result.plotly_spec,
       source_meta: {
         question: item.source_meta?.question || "",
-        resultType: result.type || item.source_meta?.resultType || item.type,
+        resultType: item.type,
         meta: result.meta,
       },
     });

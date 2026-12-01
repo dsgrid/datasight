@@ -26,6 +26,11 @@ export function getCardColumns(item: DashboardItem): string[] {
   );
 }
 
+/** False until a run reports columns. A map whose layers share none has an empty list. */
+export function hasCardColumns(item: DashboardItem): boolean {
+  return Array.isArray(item.source_meta?.meta?.columns);
+}
+
 export function isFilterableCard(item: DashboardItem): boolean {
   return Boolean(item.sql) && (item.type === "chart" || item.type === "table");
 }
@@ -37,11 +42,10 @@ export function getCardFilterStatus(
   if (filter.scope.type === "cards" && !filter.scope.cardIds.includes(item.id)) {
     return "excluded_by_scope";
   }
-  const columns = getCardColumns(item);
   // If columns metadata is missing (fresh pin, never rerun), trust the filter
   // and let the server decide — matches prior behavior.
-  if (columns.length === 0) return "applied";
-  if (!columns.includes(filter.column)) return "not_applicable";
+  if (!hasCardColumns(item)) return "applied";
+  if (!getCardColumns(item).includes(filter.column)) return "not_applicable";
   return "applied";
 }
 

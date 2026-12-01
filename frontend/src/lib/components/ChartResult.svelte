@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { isDeckSpec } from "$lib/map/renderDeckMap";
+  import DeckMap from "./DeckMap.svelte";
   import PlotlyChart from "./PlotlyChart.svelte";
 
   interface Props {
@@ -73,11 +75,15 @@
     </div>
   {/if}
 
-  <PlotlyChart
-    {html}
-    {plotlySpec}
-    title={title || "Chart"}
-    className="w-full h-[480px] border border-border bg-surface"
-    iframeClassName="w-full h-[480px] border border-border bg-surface"
-  />
+  {#if isDeckSpec(plotlySpec)}
+    <DeckMap spec={plotlySpec} />
+  {:else}
+    <PlotlyChart
+      {html}
+      {plotlySpec}
+      title={title || "Chart"}
+      className="w-full h-[480px] border border-border bg-surface"
+      iframeClassName="w-full h-[480px] border border-border bg-surface"
+    />
+  {/if}
 </div>

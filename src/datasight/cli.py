@@ -14,6 +14,7 @@ import yaml
 from loguru import logger
 
 from datasight import __version__
+from datasight.chart import is_deck_spec
 from datasight.cli_helpers import (
     format_epilog as format_epilog,
     resolve_db_path as resolve_db_path,
@@ -965,22 +966,26 @@ def build_sql_script(result, question: str, dialect: str) -> str:
             lines.extend(sql_comment_lines("  error", tr.meta["error"]))
             lines.append("")
             continue
-        body = (tr.meta.get("formatted_sql") or tr.meta.get("sql") or "").strip()
-        if not body:
-            continue
-        success_idx += 1
-        body = body.rstrip(";")
-        table = f"{prefix}_{success_idx}"
-        tool = tr.meta.get("tool", "")
-        lines.append(f"-- Query {success_idx} (tool: {tool})")
-        if dialect == "duckdb":
-            lines.append(f"CREATE OR REPLACE TABLE {table} AS")
-            lines.append(f"{body};")
-        else:
-            lines.append(f"DROP TABLE IF EXISTS {table};")
-            lines.append(f"CREATE TABLE {table} AS")
-            lines.append(f"{body};")
-        lines.append("")
+        # A map runs one query per layer; each gets its own table.
+        bodies = tr.meta.get("layer_sql") or [
+            tr.meta.get("formatted_sql") or tr.meta.get("sql") or ""
+        ]
+        for body in bodies:
+            body = body.strip().rstrip(";")
+            if not body:
+                continue
+            success_idx += 1
+            table = f"{prefix}_{success_idx}"
+            tool = tr.meta.get("tool", "")
+            lines.append(f"-- Query {success_idx} (tool: {tool})")
+            if dialect == "duckdb":
+                lines.append(f"CREATE OR REPLACE TABLE {table} AS")
+                lines.append(f"{body};")
+            else:
+                lines.append(f"DROP TABLE IF EXISTS {table};")
+                lines.append(f"CREATE TABLE {table} AS")
+                lines.append(f"{body};")
+            lines.append("")
     return "\n".join(lines)
 
 
@@ -1131,6 +1136,9 @@ def emit_ask_result(  # noqa: C901
                 html = _build_artifact_html(tr.plotly_spec, tr.meta.get("title", "Chart"))
                 Path(output_path).write_text(html, encoding="utf-8")
                 click.echo(f"Chart HTML saved to {output_path}", err=True)
+            elif chart_format == "png" and is_deck_spec(tr.plotly_spec):
+                click.echo("Error: Maps cannot be saved as PNG. Use html or json.", err=True)
+                sys.exit(1)
             elif chart_format == "png":
                 try:
                     import plotly.graph_objects as go
@@ -1280,7 +1288,9 @@ def write_batch_result_files(  # noqa: C901
                 data_path.write_text(tr.df.to_string(index=False), encoding="utf-8")
             written_paths.append(str(data_path))
 
-        if tr.plotly_spec and chart_format:
+        if chart_format == "png" and is_deck_spec(tr.plotly_spec):
+            click.echo("Skipped a map: maps cannot be saved as PNG. Use html or json.", err=True)
+        elif tr.plotly_spec and chart_format:
             chart_path = Path(
                 str(output_base) + f".chart-{tool_idx}{default_chart_extension(chart_format)}"
             )

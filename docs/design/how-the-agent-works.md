@@ -20,13 +20,13 @@ flowchart LR
     V -->|ok| E[Execute on DB]
     V -->|errors| L
     E -->|rows or error| L
-    L -->|visualize_data| C[Chart builder]
+    L -->|visualize_data / visualize_map| C[Chart builder]
     L --> A[Answer]
 ```
 
-The LLM does not talk to the database directly. It can only call two
-tools — `run_sql` and `visualize_data` — and every `run_sql` call passes
-through validation and then the database engine before any result comes
+The LLM does not talk to the database directly. It can only call three
+tools — `run_sql`, `visualize_data` and `visualize_map` — and every query they
+run passes through validation and then the database engine before any result comes
 back. If either step returns an error, the error is fed back into the
 conversation so the model can self-correct on the next turn.
 

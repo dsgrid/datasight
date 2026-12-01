@@ -1,0 +1,546 @@
+[
+ {
+  "name": "top-level refs and layout",
+  "columns": {
+   "cat": [
+    "b",
+    "a"
+   ],
+   "val": [
+    2,
+    1
+   ]
+  },
+  "spec": {
+   "data": [
+    {
+     "type": "scatter",
+     "mode": "markers",
+     "x": "cat",
+     "y": "val"
+    }
+   ],
+   "layout": {
+    "title": "cat"
+   }
+  },
+  "colors": {},
+  "expected": {
+   "data": [
+    {
+     "type": "scatter",
+     "mode": "markers",
+     "x": [
+      "b",
+      "a"
+     ],
+     "y": [
+      2,
+      1
+     ]
+    }
+   ],
+   "layout": {
+    "title": "cat"
+   }
+  }
+ },
+ {
+  "name": "grouping sorts groups, keeps row order and resolves nested refs per group",
+  "columns": {
+   "g": [
+    "wind",
+    "gas",
+    "wind"
+   ],
+   "lat": [
+    1,
+    2,
+    3
+   ],
+   "mw": [
+    10,
+    20,
+    30
+   ]
+  },
+  "spec": {
+   "data": [
+    {
+     "type": "scattermap",
+     "name": "g",
+     "lat": "lat",
+     "marker": {
+      "size": "mw",
+      "line": {
+       "color": "mw"
+      }
+     }
+    }
+   ]
+  },
+  "colors": {
+   "wind": "#17becf",
+   "gas": "#f28e2b"
+  },
+  "expected": {
+   "data": [
+    {
+     "type": "scattermap",
+     "name": "gas",
+     "lat": [
+      2
+     ],
+     "marker": {
+      "size": [
+       20
+      ],
+      "line": {
+       "color": [
+        20
+       ]
+      },
+      "color": "#f28e2b"
+     }
+    },
+    {
+     "type": "scattermap",
+     "name": "wind",
+     "lat": [
+      1,
+      3
+     ],
+     "marker": {
+      "size": [
+       10,
+       30
+      ],
+      "line": {
+       "color": [
+        10,
+        30
+       ]
+      },
+      "color": "#17becf"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "integer groups sort by number",
+  "columns": {
+   "g": [
+    10,
+    9,
+    10
+   ],
+   "v": [
+    "a1",
+    "b1",
+    "c1"
+   ]
+  },
+  "spec": {
+   "data": [
+    {
+     "type": "pie",
+     "name": "g",
+     "values": "v"
+    }
+   ]
+  },
+  "colors": {},
+  "expected": {
+   "data": [
+    {
+     "type": "pie",
+     "name": "9",
+     "values": [
+      "b1"
+     ]
+    },
+    {
+     "type": "pie",
+     "name": "10",
+     "values": [
+      "a1",
+      "c1"
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "name": "null groups are dropped",
+  "columns": {
+   "g": [
+    "wind",
+    null,
+    "gas"
+   ],
+   "v": [
+    1,
+    2,
+    3
+   ]
+  },
+  "spec": {
+   "data": [
+    {
+     "type": "bar",
+     "name": "g",
+     "y": "v"
+    }
+   ]
+  },
+  "colors": {
+   "wind": "#17becf",
+   "gas": "#f28e2b"
+  },
+  "expected": {
+   "data": [
+    {
+     "type": "bar",
+     "name": "gas",
+     "y": [
+      3
+     ],
+     "marker": {
+      "color": "#f28e2b"
+     }
+    },
+    {
+     "type": "bar",
+     "name": "wind",
+     "y": [
+      1
+     ],
+     "marker": {
+      "color": "#17becf"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "literals are unwrapped and never resolved",
+  "columns": {
+   "g": [
+    "wind"
+   ],
+   "x": [
+    1
+   ]
+  },
+  "spec": {
+   "data": [
+    {
+     "type": "pie",
+     "name": "g",
+     "values": "x",
+     "text": {
+      "literal": "x"
+     },
+     "marker": {
+      "line": {
+       "dash": {
+        "literal": "x"
+       }
+      }
+     }
+    }
+   ]
+  },
+  "colors": {},
+  "expected": {
+   "data": [
+    {
+     "type": "pie",
+     "name": "wind",
+     "values": [
+      1
+     ],
+     "text": "x",
+     "marker": {
+      "line": {
+       "dash": "x"
+      }
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "a trace whose only refs are literals is not split",
+  "columns": {
+   "g": [
+    "wind",
+    "gas"
+   ],
+   "x": [
+    1,
+    2
+   ]
+  },
+  "spec": {
+   "data": [
+    {
+     "type": "pie",
+     "name": "g",
+     "text": {
+      "literal": "x"
+     }
+    }
+   ]
+  },
+  "colors": {},
+  "expected": {
+   "data": [
+    {
+     "type": "pie",
+     "name": "g",
+     "text": "x"
+    }
+   ]
+  }
+ },
+ {
+  "name": "values equal to a column name stay values",
+  "columns": {
+   "g": [
+    "wind"
+   ],
+   "x": [
+    "y"
+   ],
+   "y": [
+    1
+   ]
+  },
+  "spec": {
+   "data": [
+    {
+     "type": "scatter",
+     "name": "g",
+     "x": "x",
+     "y": "y"
+    }
+   ]
+  },
+  "colors": {
+   "wind": "#17becf",
+   "gas": "#f28e2b"
+  },
+  "expected": {
+   "data": [
+    {
+     "type": "scatter",
+     "name": "wind",
+     "x": [
+      "y"
+     ],
+     "y": [
+      1
+     ],
+     "line": {
+      "color": "#17becf"
+     },
+     "marker": {
+      "color": "#17becf"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "refs inside lists, nulls kept",
+  "columns": {
+   "x": [
+    1,
+    null
+   ],
+   "y": [
+    "p",
+    "q"
+   ]
+  },
+  "spec": {
+   "data": [
+    {
+     "type": "heatmap",
+     "z": [
+      "x",
+      {
+       "deep": [
+        "y"
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "colors": {},
+  "expected": {
+   "data": [
+    {
+     "type": "heatmap",
+     "z": [
+      [
+       1,
+       null
+      ],
+      {
+       "deep": [
+        [
+         "p",
+         "q"
+        ]
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "name": "unnamed categorical bar and pie labels get category colors",
+  "columns": {
+   "f": [
+    "wind",
+    "gas"
+   ],
+   "v": [
+    1,
+    2
+   ]
+  },
+  "spec": {
+   "data": [
+    {
+     "type": "bar",
+     "x": "f",
+     "y": "v"
+    },
+    {
+     "type": "pie",
+     "labels": "f",
+     "values": "v"
+    }
+   ]
+  },
+  "colors": {
+   "wind": "#17becf",
+   "gas": "#f28e2b"
+  },
+  "expected": {
+   "data": [
+    {
+     "type": "bar",
+     "x": [
+      "wind",
+      "gas"
+     ],
+     "y": [
+      1,
+      2
+     ],
+     "marker": {
+      "color": [
+       "#17becf",
+       "#f28e2b"
+      ]
+     }
+    },
+    {
+     "type": "pie",
+     "labels": [
+      "wind",
+      "gas"
+     ],
+     "values": [
+      1,
+      2
+     ],
+     "marker": {
+      "colors": [
+       "#17becf",
+       "#f28e2b"
+      ]
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "explicit colors win and numeric bars are left alone",
+  "columns": {
+   "f": [
+    "wind",
+    "gas"
+   ],
+   "n": [
+    1,
+    2
+   ]
+  },
+  "spec": {
+   "data": [
+    {
+     "type": "bar",
+     "name": "f",
+     "y": "n",
+     "marker": {
+      "color": {
+       "literal": "red"
+      }
+     }
+    },
+    {
+     "type": "bar",
+     "x": "n",
+     "y": "n"
+    }
+   ]
+  },
+  "colors": {
+   "wind": "#17becf",
+   "gas": "#f28e2b"
+  },
+  "expected": {
+   "data": [
+    {
+     "type": "bar",
+     "name": "gas",
+     "y": [
+      2
+     ],
+     "marker": {
+      "color": "red"
+     }
+    },
+    {
+     "type": "bar",
+     "name": "wind",
+     "y": [
+      1
+     ],
+     "marker": {
+      "color": "red"
+     }
+    },
+    {
+     "type": "bar",
+     "x": [
+      1,
+      2
+     ],
+     "y": [
+      1,
+      2
+     ]
+    }
+   ]
+  }
+ }
+]

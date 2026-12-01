@@ -77,7 +77,7 @@ def test_split_traces_by_group_datetime_column():
     expanded = split_traces_by_group(traces, df)
     assert len(expanded) == 2
     # datetime gets serialized
-    for t in expanded:
+    for t in resolve_plotly_spec({"data": traces}, df)["data"]:
         assert isinstance(t["x"][0], str)
 
 
@@ -87,7 +87,7 @@ def test_split_traces_by_group_no_col_keys():
     traces = [{"type": "bar", "name": "g"}]
     expanded = split_traces_by_group(traces, df)
     assert len(expanded) == 1
-    assert expanded[0]["name"] == "g"
+    assert expanded[0][0]["name"] == "g"
 
 
 def test_split_traces_by_group_name_not_a_column():
@@ -95,7 +95,7 @@ def test_split_traces_by_group_name_not_a_column():
     traces = [{"type": "bar", "name": "literal-name", "x": "x"}]
     expanded = split_traces_by_group(traces, df)
     assert len(expanded) == 1
-    assert expanded[0]["name"] == "literal-name"
+    assert expanded[0][0]["name"] == "literal-name"
 
 
 # ---------------------------------------------------------------------------

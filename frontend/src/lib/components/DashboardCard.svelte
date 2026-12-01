@@ -9,6 +9,8 @@
   import type { DashboardItem } from "$lib/stores/dashboard.svelte";
   import { sanitizeHtml } from "$lib/utils/markdown";
   import { toastStore } from "$lib/stores/toast.svelte";
+  import { isDeckSpec } from "$lib/map/renderDeckMap";
+  import DeckMap from "./DeckMap.svelte";
   import PlotlyChart, { type PlotlyPoint } from "./PlotlyChart.svelte";
 
   interface Props {
@@ -53,6 +55,14 @@
 
   let emptyAfterFilter = $derived(
     appliedFilterCount > 0 && rowCount === 0 && !cardError,
+  );
+
+  // A rerun can also find no rows without any filter; don't show a blank card.
+  let emptyChart = $derived(
+    item.type === "chart" &&
+      rowCount === 0 &&
+      !item.html &&
+      !item.render_plotly_spec,
   );
 
   let skippedFilterTooltip = $derived(
@@ -230,18 +240,24 @@
           {cardError}
         </div>
       </div>
-    {:else if emptyAfterFilter}
+    {:else if emptyAfterFilter || emptyChart}
       <div
         class="absolute inset-0 z-10 flex flex-col items-center justify-center
           gap-1 p-4 text-center bg-surface/95 backdrop-blur-sm"
       >
-        <div class="text-xs font-medium text-text-primary">No rows after filter</div>
-        <div class="text-[11px] text-text-secondary">
-          {appliedFilterCount} active filter{appliedFilterCount === 1 ? "" : "s"} excluded every row.
+        <div class="text-xs font-medium text-text-primary">
+          {emptyAfterFilter ? "No rows after filter" : "No rows"}
         </div>
+        {#if emptyAfterFilter}
+          <div class="text-[11px] text-text-secondary">
+            {appliedFilterCount} active filter{appliedFilterCount === 1 ? "" : "s"} excluded every row.
+          </div>
+        {/if}
       </div>
     {/if}
-    {#if item.type === "chart" && (item.html || item.render_plotly_spec)}
+    {#if item.type === "chart" && isDeckSpec(item.render_plotly_spec)}
+      <DeckMap spec={item.render_plotly_spec} className="w-full h-full min-h-[300px] border-0" />
+    {:else if item.type === "chart" && (item.html || item.render_plotly_spec)}
       <PlotlyChart
         html={item.html || ""}
         plotlySpec={item.render_plotly_spec}
