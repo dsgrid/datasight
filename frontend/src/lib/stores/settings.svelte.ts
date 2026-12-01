@@ -17,6 +17,7 @@ function createSettingsStore() {
   let clarifySql = $state(false);
   let showCost = $state(true);
   let showProvenance = $state(false);
+  let streetBasemap = $state(false);
   let llmConnected = $state(false);
   let llmConfig = $state<LlmConfig | null>(null);
 
@@ -51,6 +52,12 @@ function createSettingsStore() {
     set showProvenance(v: boolean) {
       showProvenance = v;
     },
+    get streetBasemap() {
+      return streetBasemap;
+    },
+    set streetBasemap(v: boolean) {
+      streetBasemap = v;
+    },
     get llmConnected() {
       return llmConnected;
     },
@@ -70,12 +77,14 @@ function createSettingsStore() {
       clarify_sql: boolean;
       show_cost: boolean;
       show_provenance?: boolean;
+      street_basemap?: boolean;
     }) {
       confirmSql = data.confirm_sql;
       explainSql = data.explain_sql;
       clarifySql = data.clarify_sql;
       showCost = data.show_cost;
       showProvenance = data.show_provenance ?? false;
+      streetBasemap = data.street_basemap ?? false;
     },
   };
 }

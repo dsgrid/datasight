@@ -34,6 +34,7 @@ describe("settingsStore", () => {
   it("defaults provenance display to false and applies API values", async () => {
     const { settingsStore } = await import("$lib/stores/settings.svelte");
     expect(settingsStore.showProvenance).toBe(false);
+    expect(settingsStore.streetBasemap).toBe(false);
 
     settingsStore.applyFromApi({
       confirm_sql: false,
@@ -41,9 +42,11 @@ describe("settingsStore", () => {
       clarify_sql: true,
       show_cost: true,
       show_provenance: true,
+      street_basemap: true,
     });
 
     expect(settingsStore.showProvenance).toBe(true);
+    expect(settingsStore.streetBasemap).toBe(true);
   });
 });
 

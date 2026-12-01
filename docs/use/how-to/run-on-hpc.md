@@ -86,8 +86,7 @@ You have two low-friction options on the compute node:
 
 !!! note "Maps"
     If your data has coordinates or geometry, you can also
-    [create maps](create-maps.md). The basemap is downloaded by the browser on your
-    laptop, not by the compute node.
+    [create maps](create-maps.md).
 
 === "CLI only (no tunnel needed)"
 

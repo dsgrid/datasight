@@ -140,21 +140,34 @@ longitude and latitude in degrees (WGS 84).
     With PostgreSQL, `ST_AsGeoJSON` needs PostGIS. With Flight SQL, the server must
     provide it.
 
-## Basemap and privacy
+## Backdrop and privacy
 
-The basemap comes from CARTO's public servers. Your rows aren't sent to CARTO,
-but the tile requests made by the viewer's browser reveal which area is being
-viewed. This also applies to exported maps.
+By default, maps are drawn on coastlines, country borders and state or province
+borders that ship with datasight. **Viewing a map in the app makes no requests to
+map services.** The outlines are from [Natural Earth](https://www.naturalearthdata.com/)
+and are accurate to a few kilometers, so they give orientation, not precise
+boundaries.
 
-## Offline use
+For roads and place names, turn on **Settings > Query Behavior > Street Basemap**, or
+set `STREET_BASEMAP=true` in `.env`. Maps are then drawn on a street map from
+[CARTO](https://carto.com/basemaps).
 
-The basemap is loaded by the browser, not by the datasight server. If the
-browser has no internet access, the layers are drawn on a plain background and a
-short notice is shown.
+!!! warning "The street map reveals your data's location"
+    The browser asks CARTO for the tiles in view. Maps open zoomed to fit the data, so
+    CARTO, and anyone who can see the traffic, learns roughly where your data is,
+    along with the viewer's IP address. A map of a single site can give its location
+    to within a few kilometers, and closer if you zoom in. The rows themselves
+    aren't sent. Leave it off for sensitive locations.
+
+The setting also applies to exports, at the time of export: an exported street map
+makes these requests from every recipient's browser.
+
+If the street map can't be reached, the outlines are drawn and a short notice is shown.
 
 ## Exporting
 
 HTML session and dashboard exports include the interactive map. They load
-deck.gl and MapLibre from a CDN, so viewing them needs internet access. Python
+deck.gl and MapLibre from a CDN, so viewing them needs internet access. Those
+requests don't include your data or its location. Python
 script exports contain each layer's SQL but don't draw the map. `datasight ask
 --chart-format` supports `html` and `json` for maps, not `png`.

@@ -408,6 +408,7 @@ async def apply_template(  # noqa: C901
     base_db: str | Path | None = None,
     title: str | None = None,
     variables: Mapping[str, str] | None = None,
+    street_basemap: bool = False,
 ) -> ApplyResult:
     """Apply a template to a set of inputs, writing a dashboard HTML file.
 
@@ -589,6 +590,7 @@ async def apply_template(  # noqa: C901
             title=page_title,
             columns=columns,
             filters=filters,
+            street_basemap=street_basemap,
         )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(html, encoding="utf-8")

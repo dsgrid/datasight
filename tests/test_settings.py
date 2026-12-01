@@ -203,6 +203,12 @@ class TestSettingsFromEnv:
 
         assert settings.app.show_provenance is True
 
+    def test_street_basemap_is_off_unless_enabled(self, monkeypatch):
+        monkeypatch.delenv("STREET_BASEMAP", raising=False)
+        assert Settings.from_env().app.street_basemap is False
+        monkeypatch.setenv("STREET_BASEMAP", "true")
+        assert Settings.from_env().app.street_basemap is True
+
     @pytest.fixture(autouse=True)
     def clean_env(self, monkeypatch):
         """Ensure clean env for each test."""

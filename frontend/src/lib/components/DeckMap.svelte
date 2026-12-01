@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { loadMapLibs } from "$lib/map/loadLibs";
+  import { settingsStore } from "$lib/stores/settings.svelte";
   import { renderDeckMap, type DeckSpec } from "$lib/map/renderDeckMap";
 
   interface Props {
@@ -17,6 +18,7 @@
   $effect(() => {
     const el = mapEl;
     const activeSpec = spec;
+    const streetBasemap = settingsStore.streetBasemap;
     if (!el) return;
 
     let cancelled = false;
@@ -29,7 +31,9 @@
         if (cancelled || !el) return;
         cleanup?.();
         const theme = document.documentElement.getAttribute("data-theme") || "light";
-        cleanup = renderDeckMap(el, $state.snapshot(activeSpec) as DeckSpec, theme, libs);
+        cleanup = renderDeckMap(el, $state.snapshot(activeSpec) as DeckSpec, theme, libs, {
+          streetBasemap,
+        });
         renderError = "";
       } catch (error) {
         renderError = error instanceof Error ? error.message : String(error);

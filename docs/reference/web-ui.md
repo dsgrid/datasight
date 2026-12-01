@@ -96,7 +96,7 @@ Open from the gear icon in the header. Configures:
 
 - LLM provider, model, API key, and base URL
 - Query behavior toggles (SQL confirmation, explanations, clarifying questions)
-- Display options (cost visibility and run details)
+- Display options (cost visibility, run details and the street basemap for maps)
 
 Also includes a **Project Health** section that checks `.env`, LLM
 settings, database configuration, `schema_description.md`, `queries.yaml`,

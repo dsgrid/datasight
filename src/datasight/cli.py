@@ -1159,7 +1159,12 @@ def emit_ask_result(  # noqa: C901
             elif chart_format == "html":
                 from datasight.chart import _build_artifact_html
 
-                html = _build_artifact_html(tr.plotly_spec, tr.meta.get("title", "Chart"))
+                html = _build_artifact_html(
+                    tr.plotly_spec,
+                    tr.meta.get("title", "Chart"),
+                    # Commands load the project's .env before they get here.
+                    street_basemap=Settings.from_env().app.street_basemap,
+                )
                 Path(output_path).write_text(html, encoding="utf-8")
                 click.echo(f"Chart HTML saved to {output_path}", err=True)
             elif chart_format == "png" and is_deck_spec(tr.plotly_spec):
@@ -1325,7 +1330,12 @@ def write_batch_result_files(  # noqa: C901
             elif chart_format == "html":
                 from datasight.chart import _build_artifact_html
 
-                html = _build_artifact_html(tr.plotly_spec, tr.meta.get("title", "Chart"))
+                html = _build_artifact_html(
+                    tr.plotly_spec,
+                    tr.meta.get("title", "Chart"),
+                    # Commands load the project's .env before they get here.
+                    street_basemap=Settings.from_env().app.street_basemap,
+                )
                 chart_path.write_text(html, encoding="utf-8")
             elif chart_format == "png":
                 try:

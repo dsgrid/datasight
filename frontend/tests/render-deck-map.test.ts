@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import outlines from "$lib/map/outlines.json";
 import {
   buildLayers,
+  decodeLine,
   isDeckSpec,
   renderDeckMap,
   tooltipLines,
@@ -157,10 +159,10 @@ describe("tooltipLines", () => {
 });
 
 describe("renderDeckMap", () => {
-  it("shows data as text, falls back without a basemap, and cleans up", () => {
+  it("shows data as text, falls back without a street map, and cleans up", () => {
     const { libs, maps, overlays } = fakeLibs();
     const el = document.createElement("div");
-    const cleanup = renderDeckMap(el, spec, "dark", libs);
+    const cleanup = renderDeckMap(el, spec, "dark", libs, { streetBasemap: true });
 
     expect(maps[0].options.style).toContain("dark-matter");
     expect(maps[0].options.pitch).toBe(45); // an extruded layer tilts the map
@@ -181,6 +183,34 @@ describe("renderDeckMap", () => {
     cleanup();
     expect(maps[0].remove).toHaveBeenCalledOnce();
     expect(el.childElementCount).toBe(0);
+  });
+
+  it("needs no third-party requests by default", () => {
+    const { libs, maps } = fakeLibs();
+    const el = document.createElement("div");
+    renderDeckMap(el, spec, "light", { ...libs, outlines });
+    const { style } = maps[0].options;
+    expect(Object.keys(style.sources)).toEqual(["land", "lakes", "countries", "states"]);
+    expect(JSON.stringify(style)).not.toContain("://");
+    expect(style.sprite).toBeUndefined();
+    expect(style.glyphs).toBeUndefined();
+    maps[0].handlers.error();
+    expect(el.querySelector("[data-map-notice]")).toBeNull();
+  });
+
+  it("decodes outlines within the world", () => {
+    expect(decodeLine([-10000, 4000, 3, -5])).toEqual([
+      [-100, 40],
+      [-99.97, 39.95],
+    ]);
+    const points = [
+      ...outlines.land.flat(),
+      ...outlines.lakes.flat(),
+      ...outlines.countries,
+      ...outlines.states,
+    ].flatMap(decodeLine);
+    expect(points.length).toBeGreaterThan(10000);
+    expect(points.every(([x, y]) => Math.abs(x) <= 180 && Math.abs(y) <= 90)).toBe(true);
   });
 
   it("uses an explicit view instead of fitting the data", () => {

@@ -593,6 +593,7 @@ class AppState:
         self.clarify_sql: bool = True
         self.show_cost: bool = True
         self.show_provenance: bool = False
+        self.street_basemap: bool = False
         self.schema_text: str = ""
         self.schema_map: dict[str, set[str]] = {}
         self.measure_rules: dict[tuple[str, str], Any] = {}
@@ -1077,6 +1078,7 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     state.explain_sql = settings.app.explain_sql
     state.clarify_sql = settings.app.clarify_sql
     state.show_provenance = settings.app.show_provenance
+    state.street_basemap = settings.app.street_basemap
     state._max_history_pairs = settings.app.max_history_pairs
     state._response_cache_max = settings.app.response_cache_max
     state.max_cost_usd_per_turn = settings.app.max_cost_usd_per_turn
@@ -2287,6 +2289,7 @@ async def _explore_files(request: Request, state: AppState) -> dict[str, Any]:
         state.explain_sql = settings.app.explain_sql
         state.clarify_sql = settings.app.clarify_sql
         state.show_provenance = settings.app.show_provenance
+        state.street_basemap = settings.app.street_basemap
         state._max_history_pairs = settings.app.max_history_pairs
         state._response_cache_max = settings.app.response_cache_max
         state.max_cost_usd_per_turn = settings.app.max_cost_usd_per_turn
@@ -4410,6 +4413,7 @@ async def get_settings(state: AppState = Depends(get_state)):
         "clarify_sql": state.clarify_sql,
         "show_cost": state.show_cost,
         "show_provenance": state.show_provenance,
+        "street_basemap": state.street_basemap,
     }
 
 
@@ -4435,6 +4439,8 @@ async def update_settings(request: Request, state: AppState = Depends(get_state)
             state.show_cost = bool(body["show_cost"])
         if "show_provenance" in body:
             state.show_provenance = bool(body["show_provenance"])
+        if "street_basemap" in body:
+            state.street_basemap = bool(body["street_basemap"])
         if need_rebuild:
             state.rebuild_system_prompt()
         else:
@@ -4442,7 +4448,8 @@ async def update_settings(request: Request, state: AppState = Depends(get_state)
     logger.info(
         f"Settings updated: confirm_sql={state.confirm_sql}, "
         f"explain_sql={state.explain_sql}, clarify_sql={state.clarify_sql}, "
-        f"show_cost={state.show_cost}, show_provenance={state.show_provenance}"
+        f"show_cost={state.show_cost}, show_provenance={state.show_provenance}, "
+        f"street_basemap={state.street_basemap}"
     )
     return {
         "confirm_sql": state.confirm_sql,
@@ -4450,6 +4457,7 @@ async def update_settings(request: Request, state: AppState = Depends(get_state)
         "clarify_sql": state.clarify_sql,
         "show_cost": state.show_cost,
         "show_provenance": state.show_provenance,
+        "street_basemap": state.street_basemap,
     }
 
 
@@ -4823,6 +4831,7 @@ async def export_session(session_id: str, request: Request, state: AppState = De
                 db_mode=db_mode,
                 exclude_indices=exclude_set,
                 include=include_values,
+                street_basemap=state.street_basemap,
             )
         except ValueError as exc:
             return PlainTextResponse(content=str(exc), status_code=400)
@@ -4851,11 +4860,17 @@ async def export_session(session_id: str, request: Request, state: AppState = De
                         schema_map=state.schema_map or None,
                         dialect=state.sql_dialect,
                         measure_rules=state.measure_rules or None,
+                        street_basemap=state.street_basemap,
                     )
         except (FileNotFoundError, DatasightConnectionError) as exc:
             return PlainTextResponse(content=str(exc), status_code=500)
     else:
-        html = export_session_html(events, title=title, exclude_indices=exclude_set)
+        html = export_session_html(
+            events,
+            title=title,
+            exclude_indices=exclude_set,
+            street_basemap=state.street_basemap,
+        )
     return HTMLResponse(
         content=html,
         headers={
@@ -4885,7 +4900,7 @@ def _resolve_export_db_target(state: AppState) -> tuple[str, str]:
 
 
 @app.post("/api/dashboard/export")
-async def export_dashboard(request: Request):
+async def export_dashboard(request: Request, state: AppState = Depends(get_state)):
     """Export dashboard as self-contained HTML."""
     from datasight.export import export_dashboard_html
 
@@ -4895,7 +4910,13 @@ async def export_dashboard(request: Request):
     columns = body.get("columns", 2)
     filters = body.get("filters", [])
 
-    html = export_dashboard_html(items, title=title, columns=columns, filters=filters)
+    html = export_dashboard_html(
+        items,
+        title=title,
+        columns=columns,
+        filters=filters,
+        street_basemap=state.street_basemap,
+    )
     return HTMLResponse(
         content=html,
         headers={

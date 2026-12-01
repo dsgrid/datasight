@@ -181,6 +181,18 @@ async def test_map_html_inlines_renderer_safely(deck_spec, built_renderer):
     assert '"kind": "deck"' in html
 
 
+async def test_map_exports_use_the_street_map_only_if_asked(deck_spec, built_renderer):
+    items = [{"type": "chart", "render_plotly_spec": deck_spec}]
+    for export in (
+        lambda **kw: build_chart_html(deck_spec, "Plants", **kw),
+        lambda **kw: export_session_html(_events(deck_spec), **kw),
+        lambda **kw: export_dashboard_html(items, **kw),
+    ):
+        assert "streetBasemap: false" in export()
+        assert "streetBasemap: true" not in export()
+        assert "streetBasemap: true" in export(street_basemap=True)
+
+
 async def test_map_html_without_frontend_build(deck_spec, tmp_path, monkeypatch):
     monkeypatch.setattr(templating, "_STATIC_ASSETS_DIR", tmp_path / "absent")
     assert "Rebuild the datasight frontend" in build_chart_html(deck_spec, "Plants")
