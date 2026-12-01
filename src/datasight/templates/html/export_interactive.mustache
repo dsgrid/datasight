@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{hljs_css}}">
+<script src="{{hljs_cdn}}"></script>
+<script src="{{hljs_sql_cdn}}"></script>
+<script src="{{marked_cdn}}"></script>
+<script src="{{dompurify_cdn}}"></script>
+<script src="{{plotly_cdn}}"></script>
+{{#has_maps}}
+<link rel="stylesheet" href="{{maplibre_css}}">
+<script src="{{deck_cdn}}"></script>
+{{/has_maps}}
+<style>
+{{> export_session_styles}}
+  .exported-at { margin: -16px 0 20px; font-size: 0.85rem; color: #566; }
+  .card {
+    margin: 12px 0 20px; padding: 14px 16px; background: white;
+    border: 1px solid #e5e7eb; border-radius: 12px;
+  }
+  .card-name { font-size: 0.85rem; color: #566; margin-bottom: 8px; }
+  code.name {
+    font-family: 'JetBrains Mono', monospace; background: #e8f5f5;
+    border-radius: 4px; padding: 1px 6px; color: #0b6e6e;
+  }
+  .visual { width: 100%; height: 480px; margin-bottom: 8px; }
+  .note {
+    margin: 8px 0; padding: 8px 12px; border-radius: 8px; font-size: 0.85rem;
+    background: #fff8e6; color: #7a5200;
+  }
+  details.sql summary { cursor: pointer; font-size: 0.85rem; color: #315164; }
+  .editor textarea {
+    width: 100%; min-height: 56px; padding: 8px 10px; resize: vertical;
+    font-family: 'JetBrains Mono', monospace; font-size: 0.85rem;
+    border: 1px solid #cfd6dc; border-radius: 8px; margin-top: 8px;
+  }
+  .editor button.run {
+    margin-top: 6px; padding: 4px 14px; border: none; border-radius: 6px;
+    background: #0f8080; color: white; font: inherit; font-size: 0.85rem; cursor: pointer;
+  }
+  .editor button.explore {
+    margin-top: 8px; padding: 4px 12px; border: 1px solid #0f8080; border-radius: 6px;
+    background: white; color: #0f8080; font: inherit; font-size: 0.85rem; cursor: pointer;
+  }
+  .editor button.explore:disabled { opacity: 0.6; cursor: wait; }
+  .editor button.run:disabled { opacity: 0.6; cursor: wait; }
+  .error { color: #9b1c1c; font-size: 0.85rem; white-space: pre-wrap; margin: 6px 0; }
+  .error:empty { display: none; }
+  .result-table, .grid-scroll { max-height: 420px; overflow: auto; }
+  .result-table:has(.grid-scroll) { max-height: none; overflow: visible; }
+  .grid-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    margin: 10px 0 6px; font-size: 0.8rem; color: #566;
+  }
+  .grid-toolbar input {
+    padding: 4px 8px; border: 1px solid #cfd6dc; border-radius: 6px; font: inherit;
+  }
+  .grid-toolbar button {
+    padding: 3px 8px; border: 1px solid #cfd6dc; border-radius: 6px;
+    background: white; font: inherit; cursor: pointer;
+  }
+  .grid-toolbar button:disabled { opacity: 0.4; cursor: default; }
+  .grid-status { margin-left: auto; }
+  .grid-scroll th { position: sticky; top: 0; white-space: nowrap; }
+  .grid-scroll th button {
+    border: none; background: none; font: inherit; font-weight: 600; cursor: pointer;
+    color: inherit; padding: 0;
+  }
+  .grid-scroll td.null { color: #999; }
+</style>
+</head>
+<body>
+<h1>{{title}}</h1>
+<p class="exported-at">
+  Exported {{exported_at}}. Results come from re-running each query at that time,
+  so they may differ from the answers below. Queries run in your browser; the
+  first one downloads the query engine (about 7 MB).
+</p>
+{{#has_results}}
+<div class="card editor" id="console">
+  <div class="card-name">SQL console: query or join {{result_names}}</div>
+  <textarea spellcheck="false" aria-label="SQL console">SELECT * FROM result_1</textarea>
+  <button class="run">Run</button>
+  <div class="error" role="alert"></div>
+  <div class="table-result result-table" id="table-console"></div>
+</div>
+{{/has_results}}
+{{#turns}}
+<div class="msg user"><div class="msg-label">You</div><div class="msg-text">{{question}}</div></div>
+{{#intro}}
+<div class="msg assistant"><div class="msg-label">datasight</div><div class="msg-text markdown" data-md="{{{text}}}"></div></div>
+{{/intro}}
+{{#cards}}
+<div class="card">
+  {{#has_sql}}
+  <details class="sql"><summary>Original SQL</summary><div class="sql-block"><pre><code class="language-sql">{{sql}}</code></pre></div></details>
+  {{/has_sql}}
+  {{#notes}}<div class="note">{{.}}</div>{{/notes}}
+  {{#is_interactive}}
+  {{#has_visual}}<div class="visual" id="visual-{{id}}"></div>{{/has_visual}}
+  {{#results}}
+  <div class="card-name"><code class="name">{{name}}</code> · {{rows}} rows</div>
+  <div class="editor" id="editor-{{n}}">
+    <details class="sql">
+      <summary>Edit SQL</summary>
+      <textarea spellcheck="false" aria-label="SQL for {{name}}">SELECT * FROM {{name}}</textarea>
+      <button class="run">Run</button>
+    </details>
+    <button class="explore">Explore all rows</button>
+    <div class="error" role="alert"></div>
+  </div>
+  <div class="table-result result-table" id="table-{{n}}">{{{table_html}}}</div>
+  {{/results}}
+  {{/is_interactive}}
+  {{#has_static_chart}}
+  <div class="chart-result"><iframe sandbox="allow-scripts allow-same-origin" srcdoc="{{{static_chart}}}"></iframe></div>
+  {{/has_static_chart}}
+  {{#has_static_table}}
+  <div class="table-result result-table">{{{static_table}}}</div>
+  {{/has_static_table}}
+</div>
+{{/cards}}
+{{#final}}
+<div class="msg assistant"><div class="msg-label">datasight</div><div class="msg-text markdown" data-md="{{{text}}}"></div></div>
+{{/final}}
+{{#has_provenance}}
+{{#provenance}}
+{{> export_provenance}}
+{{/provenance}}
+{{/has_provenance}}
+{{/turns}}
+<div class="footer">Exported from datasight</div>
+{{#blobs}}
+<script type="application/octet-stream" id="{{name}}" data-encoding="base64">{{{data}}}</script>
+{{/blobs}}
+<script type="application/json" id="config">{{{config_json}}}</script>
+<script>
+  document.querySelectorAll('.markdown').forEach(function(el) {
+    el.innerHTML = DOMPurify.sanitize(marked.parse(el.getAttribute('data-md') || ''));
+  });
+  document.querySelectorAll('pre code').forEach(function(block) {
+    hljs.highlightElement(block);
+  });
+</script>
+{{#has_maps}}
+<script type="module">{{{map_renderer}}}</script>
+{{/has_maps}}
+<script type="module">{{{page_script}}}</script>
+</body>
+</html>

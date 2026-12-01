@@ -11,7 +11,7 @@
 
   let { open, excludeIndices, onCancel, onExported }: Props = $props();
 
-  type ExportFormat = "" | "html" | "py" | "bundle";
+  type ExportFormat = "" | "html" | "interactive" | "py" | "bundle";
   type BundleInclude = "html" | "sql" | "python" | "csv" | "charts" | "metadata";
 
   const bundleLabels: Record<BundleInclude, string> = {
@@ -24,6 +24,7 @@
   };
 
   let exporting = $state<ExportFormat>("");
+  let interactive = $state(false);
   let bundleIncludes = $state<Record<BundleInclude, boolean>>({
     html: true,
     sql: true,
@@ -143,14 +144,22 @@
       >
         {exporting === "py" ? "Exporting..." : "Export Python script"}
       </button>
+      <label
+        class="inline-flex items-center gap-1 text-[11px] text-text-secondary
+          cursor-pointer hover:text-text-primary"
+        title="Re-runs each query and embeds the full results, which viewers can query in the browser"
+      >
+        <input type="checkbox" bind:checked={interactive} disabled={exporting !== ""} />
+        <span>Interactive</span>
+      </label>
       <button
         class="px-3 py-1 text-xs rounded bg-teal text-white
           hover:opacity-90 transition-opacity cursor-pointer
           disabled:opacity-50"
         disabled={exporting !== ""}
-        onclick={() => handleExport("html")}
+        onclick={() => handleExport(interactive ? "interactive" : "html")}
       >
-        {exporting === "html" ? "Exporting..." : "Export HTML"}
+        {exporting === "html" || exporting === "interactive" ? "Exporting..." : "Export HTML"}
       </button>
       <button
         class="px-3 py-1 text-xs rounded bg-orange text-white

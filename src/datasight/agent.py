@@ -164,6 +164,36 @@ def apply_consistent_category_colors(spec: dict[str, Any]) -> dict[str, Any]:  #
     return spec
 
 
+def stable_category_colors(
+    df: pd.DataFrame, spec: dict[str, Any] | None = None, max_values: int = 500
+) -> dict[str, str]:
+    """Return the color of every category in a result's text columns.
+
+    Also covers the names and categories a resolved Plotly ``spec`` shows, which can
+    be literal, numeric or past ``max_values``. Lets an exported page color
+    re-queried charts without porting the color hash.
+    """
+    colors: dict[str, str] = {}
+    for trace in (spec or {}).get("data") or []:
+        shown = [trace.get("name")]
+        for key in ("x", "labels"):
+            if isinstance(trace.get(key), list) and trace.get("type") in ("bar", "pie"):
+                shown.extend(trace[key])
+        for value in shown:
+            if value not in (None, ""):
+                color = _stable_category_color(value)
+                colors[str(value)] = color
+                # JavaScript prints whole floats without ".0".
+                colors.setdefault(re.sub(r"^(-?\d+)\.0$", r"\1", str(value)), color)
+    for col in df.columns:
+        series = df[col]
+        if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_datetime64_any_dtype(series):
+            continue
+        for value in series.dropna().astype(str).unique()[:max_values]:
+            colors[value] = _stable_category_color(value)
+    return colors
+
+
 def coerce_dates(df: pd.DataFrame) -> pd.DataFrame:
     """Try to parse object columns that look like dates into datetime."""
     df = df.copy()
@@ -178,6 +208,13 @@ def coerce_dates(df: pd.DataFrame) -> pd.DataFrame:
         except (ValueError, TypeError):
             continue
     return df
+
+
+def _json_value(value: Any) -> Any:
+    """Convert values json.dumps rejects: PostgreSQL NUMERIC and list columns."""
+    if isinstance(value, Decimal):
+        return float(value) if value.is_finite() else None
+    return value.tolist() if isinstance(value, np.ndarray) else value
 
 
 def _series_to_json_list(series: pd.Series) -> list[Any]:
@@ -195,7 +232,7 @@ def _series_to_json_list(series: pd.Series) -> list[Any]:
         return out.tolist()
     out = series.astype(object)
     out[series.isna()] = None
-    return out.tolist()
+    return [_json_value(value) for value in out.tolist()]
 
 
 def _resolve_column_refs(val: Any, df: pd.DataFrame) -> Any:
@@ -504,7 +541,8 @@ def df_to_html_table(df: pd.DataFrame, max_rows: int = 200) -> str:
         html += "<tr>"
         for col in display_df.columns:
             val = row[col]
-            if pd.isna(val):
+            # pd.isna is elementwise on a list column's values
+            if pd.api.types.is_scalar(val) and pd.isna(val):
                 html += "<td class='null-val'>NULL</td>"
             else:
                 html += f"<td>{escape_html(str(val))}</td>"
