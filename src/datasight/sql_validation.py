@@ -134,6 +134,25 @@ def _validate_measure_aggregations(  # noqa: C901
     return errors
 
 
+def is_read_only_query(sql: str, dialect: str = "duckdb") -> bool:
+    """Return whether ``sql`` is exactly one query with no data-modifying part."""
+    if not HAS_SQLGLOT:
+        return False
+    read = dialect if dialect in ("duckdb", "postgres", "sqlite", "spark") else "duckdb"
+    try:
+        statements = [s for s in sqlglot.parse(sql, read=read) if s is not None]
+    except sqlglot.errors.SqlglotError:
+        return False
+    if len(statements) != 1 or not isinstance(statements[0], exp.Query):
+        return False
+    # PostgreSQL allows INSERT/UPDATE/DELETE inside a CTE, and SELECT ... INTO.
+    writes = (exp.DML, exp.DDL, exp.Command, exp.Into, exp.Delete, exp.Drop, exp.Alter)
+    return not any(
+        isinstance(node, writes) and not isinstance(node, exp.Query)
+        for node in statements[0].walk()
+    )
+
+
 def validate_sql(  # noqa: C901
     sql: str,
     schema: dict[str, set[str]],

@@ -4750,10 +4750,11 @@ async def clear_session(request: Request, state: AppState = Depends(get_state)):
 
 @app.post("/api/export/{session_id}")
 async def export_session(session_id: str, request: Request, state: AppState = Depends(get_state)):
-    """Export a conversation as HTML, Python, or a bundle zip."""
+    """Export a conversation as HTML (plain or interactive), Python, or a bundle zip."""
     from datasight.export import (
         export_session_bundle,
         export_session_html,
+        export_session_interactive,
         export_session_python,
         normalize_bundle_includes,
     )
@@ -4818,7 +4819,23 @@ async def export_session(session_id: str, request: Request, state: AppState = De
             },
         )
 
-    html = export_session_html(events, title=title, exclude_indices=exclude_set)
+    if fmt == "interactive":
+        if state.sql_runner is None:
+            return PlainTextResponse(content="SQL runner not initialized", status_code=400)
+        try:
+            html = await export_session_interactive(
+                events,
+                state.sql_runner.run_sql,
+                title=title,
+                exclude_indices=exclude_set,
+                schema_map=state.schema_map or None,
+                dialect=state.sql_dialect,
+                measure_rules=state.measure_rules or None,
+            )
+        except FileNotFoundError as exc:
+            return PlainTextResponse(content=str(exc), status_code=500)
+    else:
+        html = export_session_html(events, title=title, exclude_indices=exclude_set)
     return HTMLResponse(
         content=html,
         headers={

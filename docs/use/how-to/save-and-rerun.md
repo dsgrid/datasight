@@ -89,6 +89,42 @@ datasight export <session-id> -o my-analysis.html
 datasight export <session-id> --exclude 2,3
 ```
 
+## Export an interactive page
+
+An interactive export is a single HTML file whose results can be queried in the
+browser, without a datasight server. In export mode, check **Interactive**
+before clicking **Export HTML**, or run:
+
+```bash
+datasight export <session-id> --format interactive -o my-analysis.html
+```
+
+- Each result is a table named `result_1`, `result_2`, and so on, holding
+  **all** of its rows. A map has one table per layer.
+- **Explore all rows** turns a result into a table you can sort and filter over
+  every row.
+- **Edit SQL** under a result reruns your query and redraws its table and its
+  chart or map.
+- The **SQL console** at the top can query and join any of the results, for
+  example `SELECT fuel_type, SUM(net_generation_mwh) FROM result_2 GROUP BY 1`.
+
+Saved sessions keep only part of each result, so exporting **runs every query
+again**. The page shows the database as it was at export time, which is printed
+at the top, and can differ from the written answers. Only single, read-only
+`SELECT` queries are run again.
+
+A result stays static, with a note, if its query fails, if it has more than
+`--max-rows-per-result` rows (default 1,000,000), or if it would take the
+embedded data past `--max-embed-mb` (default 50).
+
+!!! warning
+    Everyone who receives the file gets every row of the embedded results, not
+    just the rows shown on the page.
+
+The file needs internet access. Nothing is uploaded, but the first query
+downloads DuckDB (about 7 MB) from cdn.jsdelivr.net and its Parquet extension
+from extensions.duckdb.org.
+
 ## Export a session as a Python script
 
 When you want a runnable, hand-editable record of an analysis — to

@@ -164,6 +164,21 @@ def apply_consistent_category_colors(spec: dict[str, Any]) -> dict[str, Any]:  #
     return spec
 
 
+def stable_category_colors(df: pd.DataFrame, max_values: int = 500) -> dict[str, str]:
+    """Return the color of every category in a result's text columns.
+
+    Lets an exported page color re-queried charts without porting the color hash.
+    """
+    colors: dict[str, str] = {}
+    for col in df.columns:
+        series = df[col]
+        if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_datetime64_any_dtype(series):
+            continue
+        for value in series.dropna().astype(str).unique()[:max_values]:
+            colors[value] = _stable_category_color(value)
+    return colors
+
+
 def coerce_dates(df: pd.DataFrame) -> pd.DataFrame:
     """Try to parse object columns that look like dates into datetime."""
     df = df.copy()
@@ -504,7 +519,8 @@ def df_to_html_table(df: pd.DataFrame, max_rows: int = 200) -> str:
         html += "<tr>"
         for col in display_df.columns:
             val = row[col]
-            if pd.isna(val):
+            # pd.isna is elementwise on a list column's values
+            if pd.api.types.is_scalar(val) and pd.isna(val):
                 html += "<td class='null-val'>NULL</td>"
             else:
                 html += f"<td>{escape_html(str(val))}</td>"

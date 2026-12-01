@@ -16,7 +16,11 @@ export default defineConfig({
     outDir: "dist/assets",
     emptyOutDir: false,
     lib: {
-      entry: { renderDeckMap: path.resolve(__dirname, "src/export/renderDeckMap.ts") },
+      // Entries must not share runtime imports: a shared chunk could not be inlined.
+      entry: {
+        renderDeckMap: path.resolve(__dirname, "src/export/renderDeckMap.ts"),
+        interactiveSession: path.resolve(__dirname, "src/export/interactiveSession.ts"),
+      },
       formats: ["es"],
       fileName: (_format, name) => `${name}.js`,
     },

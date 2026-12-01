@@ -65,7 +65,7 @@ def render_template(name: str, data: dict[str, Any]) -> str:
         If the template file does not exist.
     """
     template = _load_template(name)
-    return chevron.render(template, data)
+    return chevron.render(template, data, partials_path=str(_TEMPLATES_DIR))
 
 
 def inline_frontend_script(name: str) -> str:

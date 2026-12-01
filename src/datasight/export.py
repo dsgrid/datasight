@@ -7,6 +7,8 @@ Plotly charts into a single shareable HTML file.
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import csv
 from datetime import datetime, timezone
 from html import unescape
@@ -17,10 +19,33 @@ import re
 import zipfile
 from typing import Any
 
+import pandas as pd
+
 from datasight import __version__
-from datasight.chart import build_chart_html, is_deck_spec
+from datasight.agent import (
+    df_to_html_table,
+    execute_sql_with_validation,
+    resolve_map_layer,
+    resolve_plotly_spec,
+    stable_category_colors,
+)
+from datasight.chart import (
+    DECK_CDN,
+    MAPLIBRE_CDN,
+    MAPLIBRE_CSS,
+    build_chart_html,
+    is_deck_spec,
+    item_queries,
+)
 from datasight.events import EventType
-from datasight.templating import escape_html_attr, json_for_script, render_template
+from datasight.runner import RunSql
+from datasight.sql_validation import MeasureAggregationRule, is_read_only_query
+from datasight.templating import (
+    escape_html_attr,
+    inline_frontend_script,
+    json_for_script,
+    render_template,
+)
 
 PLOTLY_CDN = "https://cdn.plot.ly/plotly-2.35.2.min.js"
 MARKED_CDN = "https://cdn.jsdelivr.net/npm/marked/marked.min.js"
@@ -28,6 +53,9 @@ HLJS_CDN = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight
 HLJS_SQL_CDN = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/sql.min.js"
 HLJS_CSS = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css"
 DOMPURIFY_CDN = "https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"
+DUCKDB_WASM_CDN = "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm"
+DEFAULT_MAX_ROWS_PER_RESULT = 1_000_000
+DEFAULT_MAX_EMBED_MB = 50
 BUNDLE_MANIFEST_VERSION = 1
 BUNDLE_INCLUDE_CHOICES = ("html", "sql", "python", "csv", "charts", "metadata")
 
@@ -54,6 +82,22 @@ def _format_provenance_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]
             }
         )
     return formatted
+
+
+def _format_provenance(data: dict[str, Any]) -> dict[str, Any]:
+    """Format a provenance event for the export_provenance template."""
+    llm = data.get("llm") or {}
+    return {
+        "model": data.get("model", ""),
+        "dialect": data.get("dialect", ""),
+        "project_dir": data.get("project_dir", ""),
+        "api_calls": llm.get("api_calls"),
+        "input_tokens": llm.get("input_tokens"),
+        "output_tokens": llm.get("output_tokens"),
+        "estimated_cost": llm.get("estimated_cost"),
+        "warnings": data.get("warnings") or [],
+        "tools": _format_provenance_tools(data.get("tools") or []),
+    }
 
 
 def _group_events_into_blocks(  # noqa: C901
@@ -160,21 +204,7 @@ def _group_events_into_blocks(  # noqa: C901
 
             case EventType.PROVENANCE:
                 if not is_turn_excluded():
-                    llm = data.get("llm") or {}
-                    pending_events.append(
-                        {
-                            "is_provenance": True,
-                            "model": data.get("model", ""),
-                            "dialect": data.get("dialect", ""),
-                            "project_dir": data.get("project_dir", ""),
-                            "api_calls": llm.get("api_calls"),
-                            "input_tokens": llm.get("input_tokens"),
-                            "output_tokens": llm.get("output_tokens"),
-                            "estimated_cost": llm.get("estimated_cost"),
-                            "warnings": data.get("warnings") or [],
-                            "tools": _format_provenance_tools(data.get("tools") or []),
-                        }
-                    )
+                    pending_events.append({"is_provenance": True, **_format_provenance(data)})
 
     flush_pending()
     return blocks
@@ -276,6 +306,7 @@ def _group_events_into_turns(  # noqa: C901
             "intro_texts": list[str],  # assistant text blocks before tools
             "final_texts": list[str],  # assistant text blocks after tools
             "tool_calls": list[ToolCall],  # SQL / chart calls in order
+            "provenance": dict | None,
         }
 
     The agent can emit multiple ``ASSISTANT_MESSAGE`` events per phase (one per
@@ -291,6 +322,9 @@ def _group_events_into_turns(  # noqa: C901
             "plotly_spec": dict | None,
             "chart_title": str | None,
             "error": str | None,
+            "raw_sql": str | None,  # SQL as executed, not reformatted
+            "input": dict,  # tool input, with the unresolved chart spec
+            "table_html": str | None,
         }
     """
     turns: list[dict[str, Any]] = []
@@ -316,6 +350,7 @@ def _group_events_into_turns(  # noqa: C901
                     "intro_texts": [],
                     "final_texts": [],
                     "tool_calls": [],
+                    "provenance": None,
                 }
             pending_start = None
             pending_result = None
@@ -335,6 +370,8 @@ def _group_events_into_turns(  # noqa: C901
                     current["intro_texts"].append(text)
                 else:
                     current["final_texts"].append(text)
+            case EventType.PROVENANCE:
+                current["provenance"] = data
             case EventType.TOOL_START:
                 pending_start = data
                 pending_result = None
@@ -359,6 +396,10 @@ def _group_events_into_turns(  # noqa: C901
                         "plotly_spec": spec,
                         "chart_title": chart_title,
                         "error": data.get("error"),
+                        "raw_sql": data.get("sql")
+                        or ((pending_start or {}).get("input") or {}).get("sql"),
+                        "input": (pending_start or {}).get("input") or {},
+                        "table_html": (pending_result or {}).get("html") or None,
                     }
                 )
                 pending_start = None
@@ -1007,5 +1048,284 @@ def export_dashboard_html(
             "chart_specs_json": json_for_script(chart_specs),
             "has_filters": bool(filter_chips),
             "filter_chips": filter_chips,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Interactive session export (DuckDB WASM)
+# ---------------------------------------------------------------------------
+
+
+def _encode_parquet(df: pd.DataFrame) -> str:
+    buffer = BytesIO()
+    df.to_parquet(buffer, compression="zstd", index=False)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _input_chart_spec(call: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the unresolved chart spec the LLM wrote, with column names in it."""
+    spec = call["input"].get("plotly_spec")
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except json.JSONDecodeError:
+            return None
+    return spec if isinstance(spec, dict) else None
+
+
+def _resolve_call_spec(
+    call: dict[str, Any], spec: dict[str, Any], frames: list[pd.DataFrame]
+) -> dict[str, Any]:
+    """Resolve a chart or map spec against freshly queried rows."""
+    if is_deck_spec(spec):
+        layers = [layer for layer in spec.get("layers") or [] if isinstance(layer, dict)]
+        return {
+            **spec,
+            "layers": [resolve_map_layer(layer, df) for layer, df in zip(layers, frames)],
+        }
+    resolved = resolve_plotly_spec(spec, frames[0])
+    title = call["input"].get("title") or call.get("chart_title")
+    if title:
+        resolved["layout"] = {"title": title, **(resolved.get("layout") or {})}
+    return resolved
+
+
+class _InteractiveExporter:
+    """Re-runs a session's queries and collects the results to embed."""
+
+    def __init__(
+        self,
+        run_sql: RunSql,
+        *,
+        schema_map: dict[str, set[str]] | None,
+        dialect: str,
+        measure_rules: dict[tuple[str, str], MeasureAggregationRule] | None,
+        max_rows: int,
+        max_embed_mb: float,
+    ) -> None:
+        self._run_sql = run_sql
+        self._schema_map = schema_map
+        self._dialect = dialect
+        self._measure_rules = measure_rules
+        self._max_rows = max_rows
+        self._max_embed_mb = max_embed_mb
+        self._embedded_bytes = 0
+        self.blobs: list[dict[str, Any]] = []  # {"name", "data"} per embedded result
+        self.cards: list[dict[str, Any]] = []  # data for the page script
+
+    async def _query(self, sql: str) -> tuple[pd.DataFrame, str | None]:
+        """Run one query. Raises ValueError with the reason the card stays static."""
+        # Saved sessions can be imported from someone else, and not every database
+        # connection is read-only, so never re-run anything but a plain query.
+        if not is_read_only_query(sql, self._dialect):
+            msg = "Not re-run: only a single read-only SELECT query is re-run at export."
+            raise ValueError(msg)
+        result = await execute_sql_with_validation(
+            sql, self._run_sql, self._schema_map, self._dialect, self._measure_rules
+        )
+        error = result.validation_error or result.error
+        if error or result.df is None:
+            msg = f"The query failed at export: {error or 'no result'}"
+            raise ValueError(msg)
+        if len(result.df) > self._max_rows:
+            msg = (
+                f"Not interactive: the result has {len(result.df):,} rows; "
+                f"the limit is {self._max_rows:,}."
+            )
+            raise ValueError(msg)
+        warning = None
+        if result.truncated:
+            warning = f"Partial result: {result.truncation_reason or 'truncated by the client'}"
+        return result.df, warning
+
+    async def _embed(self, queries: list[str]) -> tuple[list[pd.DataFrame], list[str], list[str]]:
+        """Run and encode a card's queries. A card is embedded whole or not at all."""
+        frames: list[pd.DataFrame] = []
+        encoded: list[str] = []
+        warnings: list[str] = []
+        for sql in queries:
+            df, warning = await self._query(sql)
+            frames.append(df)
+            if warning:
+                warnings.append(warning)
+            try:
+                encoded.append(await asyncio.to_thread(_encode_parquet, df))
+            except Exception as exc:  # pyarrow raises many types for odd columns
+                msg = f"Not interactive: the result can't be stored as Parquet ({exc})."
+                raise ValueError(msg) from exc
+        size = sum(map(len, encoded))
+        if self._embedded_bytes + size > self._max_embed_mb * 1024 * 1024:
+            msg = (
+                f"Not interactive: the result needs {size / 1024 / 1024:.1f} MB, which would "
+                f"take the file past its {self._max_embed_mb:g} MB limit."
+            )
+            raise ValueError(msg)
+        self._embedded_bytes += size
+        return frames, encoded, warnings
+
+    async def card(self, call: dict[str, Any]) -> dict[str, Any]:
+        """Build the template context for one tool call."""
+        context: dict[str, Any] = {
+            "sql": call.get("sql") or "",
+            "has_sql": bool(call.get("sql")),
+            "is_interactive": False,
+            "has_static_chart": False,
+            "has_static_table": False,
+            "notes": [],
+        }
+        stored_spec = call.get("plotly_spec")
+        try:
+            if call.get("error"):
+                msg = f"This query failed when it was first run: {call['error']}"
+                raise ValueError(msg)
+            spec = _input_chart_spec(call) if isinstance(stored_spec, dict) else None
+            if isinstance(stored_spec, dict) and spec is None:
+                msg = "Not interactive: the chart's column mapping was not saved."
+                raise ValueError(msg)
+            queries = item_queries({"sql": call.get("raw_sql"), "plotly_spec": spec})
+            if not queries:
+                msg = "Not interactive: no SQL was saved with this result."
+                raise ValueError(msg)
+            frames, encoded, warnings = await self._embed(queries)
+        except ValueError as exc:
+            context["notes"] = [str(exc)]
+            if isinstance(stored_spec, dict):
+                context["has_static_chart"] = True
+                context["static_chart"] = escape_html_attr(
+                    build_chart_html(stored_spec, str(call.get("chart_title") or "Chart"))
+                )
+            elif call.get("table_html"):
+                context["has_static_table"] = True
+                context["static_table"] = call["table_html"]
+            return context
+
+        resolved = None
+        if spec is not None:
+            try:
+                resolved = await asyncio.to_thread(_resolve_call_spec, call, spec, frames)
+            except Exception as exc:  # the spec came from the LLM; keep the table
+                warnings.append(f"The chart could not be drawn from the current data: {exc}")
+
+        first = len(self.blobs) + 1
+        results = [
+            {"n": first + i, "name": f"result_{first + i}", "rows": f"{len(df):,}"}
+            for i, df in enumerate(frames)
+        ]
+        self.blobs.extend(
+            {"name": result["name"], "data": data} for result, data in zip(results, encoded)
+        )
+        self.cards.append(
+            {
+                "id": first,
+                "results": [result["n"] for result in results],
+                "input_spec": spec if resolved is not None else None,
+                "spec": resolved,
+                "colors": stable_category_colors(frames[0]),
+            }
+        )
+        context.update(
+            {
+                "is_interactive": True,
+                "id": first,
+                "has_visual": resolved is not None,
+                "notes": warnings,
+                "results": [
+                    {**result, "table_html": df_to_html_table(df)}
+                    for result, df in zip(results, frames)
+                ],
+            }
+        )
+        return context
+
+
+async def export_session_interactive(
+    events: list[dict[str, Any]],
+    run_sql: RunSql,
+    *,
+    title: str = "datasight session",
+    exclude_indices: set[int] | None = None,
+    schema_map: dict[str, set[str]] | None = None,
+    dialect: str = "duckdb",
+    measure_rules: dict[tuple[str, str], MeasureAggregationRule] | None = None,
+    max_rows: int = DEFAULT_MAX_ROWS_PER_RESULT,
+    max_embed_mb: float = DEFAULT_MAX_EMBED_MB,
+) -> str:
+    """Render a session as one HTML page whose results can be queried in the browser.
+
+    Stored events hold only the first rows of each result, so every query is run
+    again: the page shows the database as it is now. A result that can't be embedded
+    (over a limit, or its query fails) keeps its stored rendering, with a note.
+
+    Parameters
+    ----------
+    events:
+        Event log from a session.
+    run_sql:
+        Async function that executes SQL and returns a DataFrame.
+    max_rows:
+        Largest result, in rows, to embed.
+    max_embed_mb:
+        Total size of the embedded data, in MB, after which results stay static.
+
+    Returns
+    -------
+    A complete HTML string. Raises FileNotFoundError if the frontend is not built.
+    """
+    page_script = inline_frontend_script("interactiveSession.js")
+    if not page_script:
+        msg = "Frontend assets not found. Run scripts/build-frontend.sh first."
+        raise FileNotFoundError(msg)
+
+    exporter = _InteractiveExporter(
+        run_sql,
+        schema_map=schema_map,
+        dialect=dialect,
+        measure_rules=measure_rules,
+        max_rows=max_rows,
+        max_embed_mb=max_embed_mb,
+    )
+    turns = []
+    for turn in _group_events_into_turns(events, exclude_indices or set()):
+        turns.append(
+            {
+                "question": turn["question"],
+                "intro": [{"text": escape_html_attr(t)} for t in turn["intro_texts"]],
+                "cards": [await exporter.card(call) for call in turn["tool_calls"]],
+                "final": [{"text": escape_html_attr(t)} for t in turn["final_texts"]],
+                "has_provenance": turn["provenance"] is not None,
+                "provenance": _format_provenance(turn["provenance"] or {}),
+            }
+        )
+
+    config = {
+        "cards": exporter.cards,
+        "results": [blob["name"] for blob in exporter.blobs],
+        "duckdb_url": DUCKDB_WASM_CDN,
+        "maplibre_url": MAPLIBRE_CDN,
+    }
+    has_maps = any(is_deck_spec(card["spec"]) for card in exporter.cards)
+    return await asyncio.to_thread(
+        render_template,
+        "export_interactive",
+        {
+            "title": title,
+            "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "hljs_css": HLJS_CSS,
+            "hljs_cdn": HLJS_CDN,
+            "hljs_sql_cdn": HLJS_SQL_CDN,
+            "marked_cdn": MARKED_CDN,
+            "dompurify_cdn": DOMPURIFY_CDN,
+            "plotly_cdn": PLOTLY_CDN,
+            "deck_cdn": DECK_CDN,
+            "maplibre_css": MAPLIBRE_CSS,
+            "has_maps": has_maps,
+            "map_renderer": inline_frontend_script("renderDeckMap.js") if has_maps else "",
+            "page_script": page_script,
+            "turns": turns,
+            "has_results": bool(exporter.blobs),
+            "result_names": ", ".join(blob["name"] for blob in exporter.blobs),
+            "blobs": exporter.blobs,
+            "config_json": json_for_script(config),
         },
     )

@@ -1,5 +1,6 @@
 """CLI command module."""
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from datasight.cli_helpers import format_epilog
             datasight export abc123def -o my-analysis.html
             datasight export abc123def --format py -o my-analysis.py
             datasight export abc123def --format bundle -o analysis-bundle.zip
+            datasight export abc123def --format interactive -o analysis.html
             datasight export abc123def --exclude 2,3
         """
     )
@@ -38,9 +40,27 @@ from datasight.cli_helpers import format_epilog
 @click.option(
     "--format",
     "output_format",
-    type=click.Choice(["html", "py", "bundle"], case_sensitive=False),
+    type=click.Choice(["html", "interactive", "py", "bundle"], case_sensitive=False),
     default="html",
-    help="html (viewer), py (runnable script), or bundle (zip archive with artifacts).",
+    help=(
+        "html (viewer), interactive (viewer whose results can be queried in the browser; "
+        "re-runs the session's SQL), py (runnable script), or bundle (zip archive with "
+        "artifacts)."
+    ),
+)
+@click.option(
+    "--max-rows-per-result",
+    type=click.IntRange(min=1),
+    default=1_000_000,
+    show_default=True,
+    help="Interactive-only: larger results stay static.",
+)
+@click.option(
+    "--max-embed-mb",
+    type=click.FloatRange(min=0),
+    default=50,
+    show_default=True,
+    help="Interactive-only: total embedded data; results past it stay static.",
 )
 @click.option(
     "--include",
@@ -67,6 +87,8 @@ def export(  # noqa: C901
     session_id,
     output_path,
     output_format,
+    max_rows_per_result,
+    max_embed_mb,
     include_artifacts,
     project_dir,
     exclude,
@@ -205,6 +227,21 @@ def export(  # noqa: C901
         click.echo(f"Session exported to {output_path}")
         return
 
+    if fmt == "interactive":
+        html = _export_interactive(
+            events,
+            title=title,
+            project_dir=project_dir,
+            exclude_indices=exclude_indices,
+            max_rows=max_rows_per_result,
+            max_embed_mb=max_embed_mb,
+        )
+        if not output_path:
+            output_path = f"{session_id[:20]}.html"
+        Path(output_path).write_text(html, encoding="utf-8")
+        click.echo(f"Session exported to {output_path}")
+        return
+
     from datasight.export import export_session_html
 
     html = export_session_html(events, title=title, exclude_indices=exclude_indices)
@@ -214,3 +251,33 @@ def export(  # noqa: C901
 
     Path(output_path).write_text(html, encoding="utf-8")
     click.echo(f"Session exported to {output_path}")
+
+
+def _export_interactive(events, *, title, project_dir, exclude_indices, max_rows, max_embed_mb):
+    """Re-run a session's SQL against the project database and render the page."""
+    from datasight.config import create_sql_runner_from_settings
+    from datasight.export import export_session_interactive
+
+    settings, _ = cli.resolve_settings(project_dir)
+    db_path = cli.resolve_db_path(settings, project_dir)
+    if settings.database.mode in ("duckdb", "sqlite") and not Path(db_path).exists():
+        click.echo(f"Error: Database file not found: {db_path}", err=True)
+        sys.exit(1)
+    runner = create_sql_runner_from_settings(settings.database, project_dir)
+    try:
+        return asyncio.run(
+            export_session_interactive(
+                events,
+                runner.run_sql,
+                title=title,
+                exclude_indices=exclude_indices,
+                dialect=settings.database.sql_dialect,
+                max_rows=max_rows,
+                max_embed_mb=max_embed_mb,
+            )
+        )
+    except FileNotFoundError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
+    finally:
+        runner.close()

@@ -12,83 +12,7 @@
 <script src="{{marked_cdn}}"></script>
 <script src="{{dompurify_cdn}}"></script>
 <style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body {
-    font-family: 'Space Grotesk', system-ui, sans-serif;
-    background: #f8f9fa; color: #1a1a2e;
-    max-width: 900px; margin: 0 auto; padding: 32px 24px;
-    line-height: 1.6;
-  }
-  h1 {
-    font-size: 1.5rem; font-weight: 600; margin-bottom: 24px;
-    padding-bottom: 12px; border-bottom: 2px solid #15a8a8;
-    color: #15a8a8;
-  }
-  .msg { margin-bottom: 20px; }
-  .msg-label {
-    font-size: 0.75rem; font-weight: 600; text-transform: uppercase;
-    letter-spacing: 0.05em; margin-bottom: 4px; color: #666;
-  }
-  .msg.user .msg-label { color: #15a8a8; }
-  .msg.user .msg-text {
-    background: #e8f5f5; border-radius: 12px; padding: 12px 16px;
-    white-space: pre-wrap;
-  }
-  .msg.assistant .msg-text {
-    background: white; border: 1px solid #e5e7eb; border-radius: 12px;
-    padding: 12px 16px;
-  }
-  .msg.assistant .msg-text p { margin: 0.5em 0; }
-  .msg.assistant .msg-text p:first-child { margin-top: 0; }
-  .msg.assistant .msg-text p:last-child { margin-bottom: 0; }
-  .sql-block {
-    margin: 12px 0; background: #f1f3f5; border-radius: 8px;
-    overflow: hidden;
-  }
-  .sql-block pre { margin: 0; padding: 12px 16px; overflow-x: auto; }
-  .sql-block code { font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; }
-  .result { margin: 12px 0; }
-  .chart-result iframe {
-    width: 100%; height: 480px; border: 1px solid #e5e7eb;
-    border-radius: 8px; background: white;
-  }
-  .table-result { overflow-x: auto; }
-  .table-result table {
-    width: 100%; border-collapse: collapse; font-size: 0.85rem;
-  }
-  .table-result th {
-    background: #f1f3f5; padding: 8px 12px; text-align: left;
-    font-weight: 600; border-bottom: 2px solid #dee2e6;
-  }
-  .table-result td {
-    padding: 6px 12px; border-bottom: 1px solid #e5e7eb;
-  }
-  .table-result tr:hover td { background: #f8f9fa; }
-  .table-toolbar, .table-pagination { display: none; }
-  .provenance {
-    margin: 12px 0 20px; border: 1px solid #dbe3ea; border-radius: 8px;
-    background: #fff; overflow: hidden;
-  }
-  .provenance summary {
-    cursor: pointer; padding: 10px 14px; font-weight: 600; color: #31545c;
-    background: #f5f9fa;
-  }
-  .provenance-body { padding: 12px 14px; font-size: 0.85rem; }
-  .provenance dl {
-    display: grid; grid-template-columns: 140px 1fr; gap: 4px 12px;
-    margin-bottom: 12px;
-  }
-  .provenance dt { font-weight: 600; color: #566; }
-  .provenance dd { color: #1a1a2e; }
-  .provenance h2 {
-    font-size: 0.9rem; margin: 12px 0 6px; color: #31545c;
-  }
-  .provenance ul { margin: 0 0 12px 18px; }
-  .provenance .sql-block { margin-top: 8px; }
-  .footer {
-    margin-top: 40px; padding-top: 16px; border-top: 1px solid #dee2e6;
-    font-size: 0.8rem; color: #999; text-align: center;
-  }
+{{> export_session_styles}}
 </style>
 </head>
 <body>
@@ -110,43 +34,7 @@
 <div class="result table-result">{{{html}}}</div>
 {{/is_table}}
 {{#is_provenance}}
-<details class="provenance">
-  <summary>Run details</summary>
-  <div class="provenance-body">
-    <dl>
-      <dt>Model</dt><dd>{{model}}</dd>
-      <dt>SQL dialect</dt><dd>{{dialect}}</dd>
-      <dt>Project</dt><dd>{{project_dir}}</dd>
-      <dt>LLM calls</dt><dd>{{api_calls}}</dd>
-      <dt>Input tokens</dt><dd>{{input_tokens}}</dd>
-      <dt>Output tokens</dt><dd>{{output_tokens}}</dd>
-      <dt>Estimated cost</dt><dd>{{estimated_cost}}</dd>
-    </dl>
-    {{#warnings}}
-    <h2>Warnings</h2>
-    <ul><li>{{.}}</li></ul>
-    {{/warnings}}
-    {{#tools}}
-    <h2>{{tool}}</h2>
-    <dl>
-      <dt>Validation</dt><dd>{{validation_status}}</dd>
-      <dt>Execution</dt><dd>{{execution_status}}</dd>
-      <dt>Runtime</dt><dd>{{execution_time_ms}} ms</dd>
-      <dt>Rows</dt><dd>{{row_count}}</dd>
-      <dt>Columns</dt><dd>{{column_count}}</dd>
-      <dt>Result columns</dt><dd>{{columns}}</dd>
-      <dt>Error</dt><dd>{{error}}</dd>
-    </dl>
-    {{#validation_errors}}
-    <h2>Validation errors</h2>
-    <ul><li>{{.}}</li></ul>
-    {{/validation_errors}}
-    {{#sql}}
-    <div class="sql-block"><pre><code class="language-sql">{{sql}}</code></pre></div>
-    {{/sql}}
-    {{/tools}}
-  </div>
-</details>
+{{> export_provenance}}
 {{/is_provenance}}
 {{/blocks}}
 <div class="footer">Exported from datasight</div>
