@@ -29,14 +29,20 @@ from datasight.agent import (
     resolve_plotly_spec,
     stable_category_colors,
 )
-from datasight.chart import (
+from datasight.cdn import (
     DECK_CDN,
+    DOMPURIFY_CDN,
+    DUCKDB_WASM_CDN,
+    HLJS_CDN,
+    HLJS_CSS,
+    HLJS_SQL_CDN,
     MAPLIBRE_CDN,
     MAPLIBRE_CSS,
-    build_chart_html,
-    is_deck_spec,
-    item_queries,
+    MARKED_CDN,
+    PLOTLY_CDN,
+    cdn_tag,
 )
+from datasight.chart import build_chart_html, is_deck_spec, item_queries
 from datasight.events import EventType
 from datasight.runner import RunSql
 from datasight.sql_validation import MeasureAggregationRule, is_read_only_query
@@ -47,13 +53,6 @@ from datasight.templating import (
     render_template,
 )
 
-PLOTLY_CDN = "https://cdn.plot.ly/plotly-2.35.2.min.js"
-MARKED_CDN = "https://cdn.jsdelivr.net/npm/marked/marked.min.js"
-HLJS_CDN = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"
-HLJS_SQL_CDN = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/sql.min.js"
-HLJS_CSS = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css"
-DOMPURIFY_CDN = "https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"
-DUCKDB_WASM_CDN = "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm"
 DEFAULT_MAX_ROWS_PER_RESULT = 1_000_000
 DEFAULT_MAX_EMBED_MB = 50
 BUNDLE_MANIFEST_VERSION = 1
@@ -247,11 +246,11 @@ def export_session_html(
         "export_session",
         {
             "title": title,  # Let Mustache escape via {{title}}
-            "hljs_css": HLJS_CSS,
-            "hljs_cdn": HLJS_CDN,
-            "hljs_sql_cdn": HLJS_SQL_CDN,
-            "marked_cdn": MARKED_CDN,
-            "dompurify_cdn": DOMPURIFY_CDN,
+            "hljs_css_tag": cdn_tag(HLJS_CSS),
+            "hljs_tag": cdn_tag(HLJS_CDN),
+            "hljs_sql_tag": cdn_tag(HLJS_SQL_CDN),
+            "marked_tag": cdn_tag(MARKED_CDN),
+            "dompurify_tag": cdn_tag(DOMPURIFY_CDN),
             "blocks": blocks,
         },
     )
@@ -1057,9 +1056,9 @@ def export_dashboard_html(
             # Browser tab title can't be empty without looking broken — fall back to
             # a neutral label that doesn't editorialize about datasight.
             "html_title": title or "Dashboard",
-            "plotly_cdn": PLOTLY_CDN,
-            "marked_cdn": MARKED_CDN,
-            "dompurify_cdn": DOMPURIFY_CDN,
+            "plotly_tag": cdn_tag(PLOTLY_CDN),
+            "marked_tag": cdn_tag(MARKED_CDN),
+            "dompurify_tag": cdn_tag(DOMPURIFY_CDN),
             "columns": columns,
             "cards": cards,
             "chart_specs_json": json_for_script(chart_specs),
@@ -1342,14 +1341,14 @@ async def export_session_interactive(
         {
             "title": title,
             "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-            "hljs_css": HLJS_CSS,
-            "hljs_cdn": HLJS_CDN,
-            "hljs_sql_cdn": HLJS_SQL_CDN,
-            "marked_cdn": MARKED_CDN,
-            "dompurify_cdn": DOMPURIFY_CDN,
-            "plotly_cdn": PLOTLY_CDN,
-            "deck_cdn": DECK_CDN,
-            "maplibre_css": MAPLIBRE_CSS,
+            "hljs_css_tag": cdn_tag(HLJS_CSS),
+            "hljs_tag": cdn_tag(HLJS_CDN),
+            "hljs_sql_tag": cdn_tag(HLJS_SQL_CDN),
+            "marked_tag": cdn_tag(MARKED_CDN),
+            "dompurify_tag": cdn_tag(DOMPURIFY_CDN),
+            "plotly_tag": cdn_tag(PLOTLY_CDN),
+            "deck_tag": cdn_tag(DECK_CDN),
+            "maplibre_css_tag": cdn_tag(MAPLIBRE_CSS),
             "has_maps": has_maps,
             "map_renderer": inline_frontend_script("renderDeckMap.js") if has_maps else "",
             "page_script": page_script,
