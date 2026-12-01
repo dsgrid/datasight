@@ -135,7 +135,10 @@ def _validate_measure_aggregations(  # noqa: C901
 
 
 def is_read_only_query(sql: str, dialect: str = "duckdb") -> bool:
-    """Return whether ``sql`` is exactly one query with no data-modifying part."""
+    """Return whether ``sql`` is exactly one query with no data-modifying part.
+
+    A query can still call functions that write; see ``uncached_read_only``.
+    """
     if not HAS_SQLGLOT:
         return False
     read = dialect if dialect in ("duckdb", "postgres", "sqlite", "spark") else "duckdb"

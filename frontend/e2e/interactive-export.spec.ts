@@ -120,6 +120,10 @@ test("queries embedded results from file://", async ({ page }) => {
   await expect(page.locator("#editor-2 .error")).toContainText("no column");
   await expect(page.locator("#table-2 tbody td")).toHaveText(["12"]);
 
+  // Tables keep integers that a JavaScript number can't hold.
+  await run("#console", "SELECT 9007199254740993 AS big, 0.10::DECIMAL(18,2) AS price");
+  await expect(page.locator("#table-console tbody td")).toHaveText(["9007199254740993", "0.10"]);
+
   // The console joins results; errors show inline.
   await run("#console", "SELECT a.plant FROM result_1 a JOIN result_2 b ON a.i = b.mwh");
   await expect(page.locator("#table-console .grid-status")).toContainText("12 rows");

@@ -1204,7 +1204,10 @@ class _InteractiveExporter:
         if spec is not None:
             try:
                 resolved = await asyncio.to_thread(_resolve_call_spec, call, spec, frames)
+                # The page parses every card's data at once, so one bad value breaks all.
+                json.dumps([spec, resolved], allow_nan=False)
             except Exception as exc:  # the spec came from the LLM; keep the table
+                resolved = None
                 warnings.append(f"The chart could not be drawn from the current data: {exc}")
 
         first = len(self.blobs) + 1
@@ -1221,7 +1224,7 @@ class _InteractiveExporter:
                 "results": [result["n"] for result in results],
                 "input_spec": spec if resolved is not None else None,
                 "spec": resolved,
-                "colors": stable_category_colors(frames[0]),
+                "colors": stable_category_colors(frames[0], resolved),
             }
         )
         context.update(

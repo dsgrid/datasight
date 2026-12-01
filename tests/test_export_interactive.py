@@ -4,16 +4,17 @@ import base64
 import io
 import json
 import re
+from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
 import pytest
 from click.testing import CliRunner
 
-from datasight import templating
+from datasight import export, templating
 from datasight.agent import _stable_category_color, resolve_plotly_spec
 from datasight.export import export_session_interactive
-from datasight.runner import DuckDBRunner
+from datasight.runner import CachingSqlRunner, DuckDBRunner, uncached_read_only
 from datasight.sql_validation import is_read_only_query
 
 CASES = json.loads(
@@ -102,6 +103,48 @@ async def test_chart_is_resolved_from_fresh_rows(runner):
     assert card["spec"]["layout"]["title"] == "My chart"
     assert card["colors"]["misc"] == _stable_category_color("misc")
     assert "stale" not in html
+
+
+async def test_decimals_and_lists_are_drawn():
+    async def run_sql(sql):
+        return pd.DataFrame({"fuel": ["wind", "sun"], "mwh": [Decimal("1.5"), None]})
+
+    spec = {"data": [{"type": "bar", "x": "fuel", "y": "mwh"}]}
+    html = await export_session_interactive(turn("SELECT 1", spec=spec, stored_spec=spec), run_sql)
+    assert config(html)["cards"][0]["spec"]["data"][0]["y"] == [1.5, None]
+
+
+async def test_spec_that_is_not_json_keeps_the_table(runner):
+    spec = {"data": [{"type": "bar", "x": "x", "y": "y"}]}
+    sql = "SELECT 'a' AS x, 'nan'::DOUBLE AS n, ['nan'::DOUBLE] AS y"
+    html = await export_session_interactive(turn(sql, spec=spec, stored_spec=spec), runner.run_sql)
+    assert config(html)["cards"][0]["spec"] is None
+    assert list(blobs(html)) == ["result_1"]
+    assert "could not be drawn" in html
+
+
+async def test_colors_cover_literal_numeric_and_many_names(runner):
+    async def colors(sql, trace):
+        spec = {"data": [trace]}
+        html = await export_session_interactive(
+            turn(sql, spec=spec, stored_spec=spec), runner.run_sql
+        )
+        return config(html)["cards"][0]["colors"]
+
+    sql = "SELECT i, i::DOUBLE AS f, 'p' || i AS plant FROM range(600) t(i)"
+    literal = await colors(sql, {"type": "scatter", "name": "Generation", "x": "i", "y": "i"})
+    assert literal["Generation"] == _stable_category_color("Generation")
+    numeric = await colors(sql, {"type": "scatter", "name": "f", "x": "i", "y": "i"})
+    assert numeric["7"] == numeric["7.0"] == _stable_category_color("7.0")
+    many = await colors(sql, {"type": "bar", "x": "plant", "y": "i"})
+    assert many["p599"] == _stable_category_color("p599")
+
+
+async def test_export_runner_bypasses_the_cache(runner):
+    cached = CachingSqlRunner(runner)
+    async with uncached_read_only(cached) as export_runner:
+        assert export_runner is runner
+    assert len(await runner.run_sql("SELECT 1")) == 1  # still open
 
 
 async def test_map_layers_become_separate_results(runner):
@@ -258,7 +301,17 @@ def test_web_interactive_export(project_dir, monkeypatch):
             conversations = web_app._state.conversations
             assert conversations is not None
             conversations.get("s1")["events"] = turn("SELECT COUNT(*) AS n FROM orders")
+            real = export.export_session_interactive
+
+            async def spy(events, run_sql, **kwargs):
+                # Nothing may close the connection, and no cached rows are used.
+                assert web_app._state.state_lock.locked()
+                assert not isinstance(run_sql.__self__, CachingSqlRunner)
+                return await real(events, run_sql, **kwargs)
+
+            monkeypatch.setattr(export, "export_session_interactive", spy)
             response = client.post("/api/export/s1", json={"format": "interactive"})
+            assert not web_app._state.state_lock.locked()
     finally:
         web_app._state.clear_project()
     assert response.status_code == 200

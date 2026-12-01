@@ -256,7 +256,9 @@ def export(  # noqa: C901
 def _export_interactive(events, *, title, project_dir, exclude_indices, max_rows, max_embed_mb):
     """Re-run a session's SQL against the project database and render the page."""
     from datasight.config import create_sql_runner_from_settings
+    from datasight.exceptions import ConnectionError as DatasightConnectionError
     from datasight.export import export_session_interactive
+    from datasight.runner import uncached_read_only
 
     settings, _ = cli.resolve_settings(project_dir)
     db_path = cli.resolve_db_path(settings, project_dir)
@@ -264,19 +266,22 @@ def _export_interactive(events, *, title, project_dir, exclude_indices, max_rows
         click.echo(f"Error: Database file not found: {db_path}", err=True)
         sys.exit(1)
     runner = create_sql_runner_from_settings(settings.database, project_dir)
-    try:
-        return asyncio.run(
-            export_session_interactive(
+
+    async def run() -> str:
+        async with uncached_read_only(runner) as export_runner:
+            return await export_session_interactive(
                 events,
-                runner.run_sql,
+                export_runner.run_sql,
                 title=title,
                 exclude_indices=exclude_indices,
                 dialect=settings.database.sql_dialect,
                 max_rows=max_rows,
                 max_embed_mb=max_embed_mb,
             )
-        )
-    except FileNotFoundError as exc:
+
+    try:
+        return asyncio.run(run())
+    except (FileNotFoundError, DatasightConnectionError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
     finally:

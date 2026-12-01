@@ -95,7 +95,8 @@ from datasight.generate import (
     sample_enum_columns,
     sample_timestamp_columns,
 )
-from datasight.runner import CachingSqlRunner, SqlRunner
+from datasight.exceptions import ConnectionError as DatasightConnectionError
+from datasight.runner import CachingSqlRunner, SqlRunner, uncached_read_only
 from datasight.schema import filter_tables, format_schema_context, introspect_schema
 from datasight.schema_links import resolve_schema_description_links
 from datasight.settings import (
@@ -2246,6 +2247,12 @@ async def remove_project_from_recent(project_path: str):
 
 @app.post("/api/explore")
 async def explore_files(request: Request, state: AppState = Depends(get_state)):
+    """Create an ephemeral session from file paths, once no export is using the project."""
+    async with state.state_lock:
+        return await _explore_files(request, state)
+
+
+async def _explore_files(request: Request, state: AppState) -> dict[str, Any]:
     """Create an ephemeral session from file paths.
 
     Request body:
@@ -2437,7 +2444,15 @@ async def save_explore_as_project(request: Request, state: AppState = Depends(ge
 
 
 @app.post("/api/add-files")
-async def add_files_endpoint(request: Request, state: AppState = Depends(get_state)):  # noqa: C901
+async def add_files_endpoint(request: Request, state: AppState = Depends(get_state)):
+    """Add files/tables to the current session, once no export is using its database."""
+    async with state.state_lock:
+        return await _add_files(request, state)
+
+
+async def _add_files(  # noqa: C901
+    request: Request, state: AppState
+) -> dict[str, Any]:
     """Add files/tables to the current session (explore or project).
 
     Request body:
@@ -4820,19 +4835,24 @@ async def export_session(session_id: str, request: Request, state: AppState = De
         )
 
     if fmt == "interactive":
-        if state.sql_runner is None:
-            return PlainTextResponse(content="SQL runner not initialized", status_code=400)
         try:
-            html = await export_session_interactive(
-                events,
-                state.sql_runner.run_sql,
-                title=title,
-                exclude_indices=exclude_set,
-                schema_map=state.schema_map or None,
-                dialect=state.sql_dialect,
-                measure_rules=state.measure_rules or None,
-            )
-        except FileNotFoundError as exc:
+            # Keeps the project, and its database connection, until the export ends.
+            async with state.state_lock:
+                if state.sql_runner is None or state.conversations is None:
+                    return PlainTextResponse(content="SQL runner not initialized", status_code=400)
+                # The project may have changed while waiting for the lock.
+                data = state.conversations.get(session_id)
+                async with uncached_read_only(state.sql_runner) as runner:
+                    html = await export_session_interactive(
+                        list(data.get("events", [])),
+                        runner.run_sql,
+                        title=data.get("title", "datasight session"),
+                        exclude_indices=exclude_set,
+                        schema_map=state.schema_map or None,
+                        dialect=state.sql_dialect,
+                        measure_rules=state.measure_rules or None,
+                    )
+        except (FileNotFoundError, DatasightConnectionError) as exc:
             return PlainTextResponse(content=str(exc), status_code=500)
     else:
         html = export_session_html(events, title=title, exclude_indices=exclude_set)

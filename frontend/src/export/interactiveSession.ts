@@ -91,13 +91,18 @@ function quoteId(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
 
-/** A SELECT expression that returns the column as a plain JSON-like value. */
-function plainColumn(name: string, type: string): string {
+/**
+ * A SELECT expression that returns the column as a plain JSON-like value.
+ * Charts need numbers; tables show big integers and decimals exactly, as text.
+ */
+function plainColumn(name: string, type: string, use: "chart" | "table"): string {
   const id = quoteId(name);
   if (/^(TINYINT|SMALLINT|INTEGER|UTINYINT|USMALLINT|UINTEGER|FLOAT|DOUBLE|BOOLEAN|VARCHAR)$/.test(type)) {
     return id;
   }
-  if (/^(U?BIGINT|U?HUGEINT|DECIMAL\([^)]*\))$/.test(type)) return `${id}::DOUBLE AS ${id}`;
+  if (use === "chart" && /^(U?BIGINT|U?HUGEINT|DECIMAL\([^)]*\))$/.test(type)) {
+    return `${id}::DOUBLE AS ${id}`;
+  }
   // Same text as the server sends for dates.
   if (/^(DATE|TIMESTAMP(_S|_MS|_NS)?)$/.test(type)) {
     return `strftime(${id}::TIMESTAMP, '%Y-%m-%dT%H:%M:%S') AS ${id}`;
@@ -127,7 +132,7 @@ async function materialize(name: string, sql: string): Promise<Table> {
 }
 
 async function fetchColumns(table: Table): Promise<Columns> {
-  const select = table.columns.map((c) => plainColumn(c.name, c.type)).join(", ");
+  const select = table.columns.map((c) => plainColumn(c.name, c.type, "chart")).join(", ");
   const data = await rows(`SELECT ${select} FROM ${table.name}`);
   return Object.fromEntries(table.columns.map((c) => [c.name, data.map((r) => r[c.name] ?? null)]));
 }
@@ -177,7 +182,7 @@ async function showTable(container: HTMLElement, table: Table): Promise<void> {
       const order = sort
         ? ` ORDER BY ${quoteId(sort.column)} ${sort.descending ? "DESC" : "ASC"} NULLS LAST`
         : "";
-      const select = table.columns.map((c) => plainColumn(c.name, c.type)).join(", ");
+      const select = table.columns.map((c) => plainColumn(c.name, c.type, "table")).join(", ");
       // Sort the real values first: the plain ones may be text.
       const data = await rows(
         `SELECT ${select} FROM (SELECT * FROM ${table.name}${where}${order} LIMIT ${PAGE_SIZE} OFFSET ${offset})`,

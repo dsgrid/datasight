@@ -13,7 +13,8 @@ import sqlite3
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
 import duckdb
@@ -322,8 +323,21 @@ class PostgresRunner:
         url: str = "",
         sslmode: str = "prefer",
         query_timeout: float = DEFAULT_QUERY_TIMEOUT,
+        read_only: bool = False,
     ):
         import psycopg
+
+        self._connect_args: dict[str, Any] = {
+            "host": host,
+            "port": port,
+            "dbname": dbname,
+            "user": user,
+            "password": password,
+            "url": url,
+            "sslmode": sslmode,
+            "query_timeout": query_timeout,
+        }
+        self._read_only = read_only
 
         self._conn = None
         self._psycopg = psycopg
@@ -360,6 +374,13 @@ class PostgresRunner:
                 pass  # Ignore errors on close
             self._conn = None
 
+    def read_only_copy(self) -> "PostgresRunner":
+        """Open a second connection that runs every query in a read-only transaction."""
+        copy = PostgresRunner(**self._connect_args, read_only=True)
+        copy.mixed_case_identifiers = self.mixed_case_identifiers
+        copy.special_identifiers = self.special_identifiers
+        return copy
+
     def __enter__(self) -> "PostgresRunner":
         return self
 
@@ -386,16 +407,23 @@ class PostgresRunner:
 
             sql = quote_mixed_case_identifiers(sql, self.mixed_case_identifiers)
         try:
-            cursor = self._conn.execute(sql)  # ty: ignore[no-matching-overload]
-            rows = cursor.fetchall()
-            if not rows:
-                cols = [desc[0] for desc in cursor.description] if cursor.description else []
-                return pd.DataFrame(columns=cols)
-            cols = [desc[0] for desc in cursor.description]
-            return pd.DataFrame(rows, columns=cols)
+            if not self._read_only:
+                return self._fetch(sql)
+            # A transaction per query, not a session default: a SELECT can change
+            # the default with set_config() but not its own transaction's mode.
+            with self._conn.transaction(force_rollback=True):
+                self._conn.execute("SET TRANSACTION READ ONLY")
+                return self._fetch(sql)
         except self._psycopg.Error as e:
             logger.debug(f"PostgreSQL query error: {e}\nSQL: {sql[:500]}")
             raise QueryError(str(e)) from e
+
+    def _fetch(self, sql: str) -> pd.DataFrame:
+        assert self._conn is not None
+        cursor = self._conn.execute(sql)  # ty: ignore[no-matching-overload]
+        rows = cursor.fetchall()
+        cols = [desc[0] for desc in cursor.description] if cursor.description else []
+        return pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame(columns=cols)
 
     async def run_sql(self, sql: str) -> pd.DataFrame:
         """Execute SQL asynchronously with timeout."""
@@ -1095,3 +1123,23 @@ class CachingSqlRunner:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
+
+
+@asynccontextmanager
+async def uncached_read_only(runner: SqlRunner) -> AsyncIterator[SqlRunner]:
+    """Yield a runner for re-running queries from a session that may be imported.
+
+    It bypasses the result cache. PostgreSQL gets its own read-only connection,
+    because there a SELECT can call functions that write. DuckDB files are already
+    open read-only; Flight SQL and Spark permissions are up to the server.
+    """
+    if isinstance(runner, CachingSqlRunner):
+        runner = runner._inner
+    if not isinstance(runner, PostgresRunner):
+        yield runner
+        return
+    copy = await asyncio.to_thread(runner.read_only_copy)
+    try:
+        yield copy
+    finally:
+        copy.close()

@@ -164,12 +164,27 @@ def apply_consistent_category_colors(spec: dict[str, Any]) -> dict[str, Any]:  #
     return spec
 
 
-def stable_category_colors(df: pd.DataFrame, max_values: int = 500) -> dict[str, str]:
+def stable_category_colors(
+    df: pd.DataFrame, spec: dict[str, Any] | None = None, max_values: int = 500
+) -> dict[str, str]:
     """Return the color of every category in a result's text columns.
 
-    Lets an exported page color re-queried charts without porting the color hash.
+    Also covers the names and categories a resolved Plotly ``spec`` shows, which can
+    be literal, numeric or past ``max_values``. Lets an exported page color
+    re-queried charts without porting the color hash.
     """
     colors: dict[str, str] = {}
+    for trace in (spec or {}).get("data") or []:
+        shown = [trace.get("name")]
+        for key in ("x", "labels"):
+            if isinstance(trace.get(key), list) and trace.get("type") in ("bar", "pie"):
+                shown.extend(trace[key])
+        for value in shown:
+            if value not in (None, ""):
+                color = _stable_category_color(value)
+                colors[str(value)] = color
+                # JavaScript prints whole floats without ".0".
+                colors.setdefault(re.sub(r"^(-?\d+)\.0$", r"\1", str(value)), color)
     for col in df.columns:
         series = df[col]
         if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_datetime64_any_dtype(series):
@@ -195,6 +210,13 @@ def coerce_dates(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _json_value(value: Any) -> Any:
+    """Convert values json.dumps rejects: PostgreSQL NUMERIC and list columns."""
+    if isinstance(value, Decimal):
+        return float(value) if value.is_finite() else None
+    return value.tolist() if isinstance(value, np.ndarray) else value
+
+
 def _series_to_json_list(series: pd.Series) -> list[Any]:
     # Starlette's JSONResponse uses allow_nan=False, so NaN/NaT/Inf would crash
     # serialization. Convert them to None here. Boolean-indexed assignment on
@@ -210,7 +232,7 @@ def _series_to_json_list(series: pd.Series) -> list[Any]:
         return out.tolist()
     out = series.astype(object)
     out[series.isna()] = None
-    return out.tolist()
+    return [_json_value(value) for value in out.tolist()]
 
 
 def _resolve_column_refs(val: Any, df: pd.DataFrame) -> Any:

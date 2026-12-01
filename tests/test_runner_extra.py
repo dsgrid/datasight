@@ -12,11 +12,13 @@ import pytest
 
 from datasight.exceptions import ConnectionError, QueryError, QueryTimeoutError
 from datasight.runner import (
+    CachingSqlRunner,
     DuckDBRunner,
     EphemeralDuckDBRunner,
     FlightSqlRunner,
     PostgresRunner,
     SQLiteRunner,
+    uncached_read_only,
 )
 
 
@@ -249,6 +251,29 @@ async def test_postgres_runner_connect_with_url():
         df = await runner.run_sql("SELECT * FROM empty")
         assert len(df) == 0
         runner.close()
+
+
+@pytest.mark.asyncio
+async def test_postgres_read_only_copy():
+    fake = _make_fake_psycopg(rows=[(1, "a")])
+    with patch.dict(sys.modules, {"psycopg": fake}):
+        runner = PostgresRunner(host="h", dbname="d", password="p", query_timeout=5)
+        runner.special_identifiers = ["net generation"]
+        await runner.run_sql("SELECT 1")
+        fake._fake_conn.transaction.assert_not_called()
+
+        async with uncached_read_only(CachingSqlRunner(runner)) as copy:
+            assert isinstance(copy, PostgresRunner)
+            assert copy is not runner
+            assert copy.special_identifiers == ["net generation"]
+            assert copy._connect_args == runner._connect_args
+            fake._fake_conn.execute.reset_mock()
+            await copy.run_sql("SELECT 2")
+            fake._fake_conn.transaction.assert_called_once_with(force_rollback=True)
+            calls = [c.args[0] for c in fake._fake_conn.execute.call_args_list]
+            assert calls == ["SET TRANSACTION READ ONLY", "SELECT 2"]
+        assert copy._conn is None
+        assert runner._conn is not None
 
 
 @pytest.mark.asyncio
