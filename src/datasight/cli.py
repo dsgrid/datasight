@@ -1,9 +1,9 @@
 """Command-line interface for datasight."""
 
 import asyncio
+import itertools
 import json
 import os
-import re
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -11,7 +11,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 import rich_click as click
+import sqlglot
+import sqlglot.errors
 import yaml
+from sqlglot.tokens import TokenType
 from loguru import logger
 
 from datasight import __version__
@@ -926,6 +929,23 @@ def print_sql_queries(result) -> None:
         click.echo(sql.rstrip(";") + ";", err=True)
 
 
+def _calls_spatial_function(sql: str) -> bool:
+    """Return whether a DuckDB query calls an ``ST_`` function.
+
+    Works on tokens, which leave out comments and string literals.
+    """
+    try:
+        tokens = sqlglot.tokenize(sql, read="duckdb")
+    except sqlglot.errors.TokenError:
+        return False
+    return any(
+        name.text.upper().startswith("ST_")
+        and name.token_type == TokenType.VAR
+        and after.token_type == TokenType.L_PAREN
+        for name, after in itertools.pairwise(tokens)
+    )
+
+
 def build_sql_script(result, question: str, dialect: str) -> str:
     """Build an executable SQL script that materializes results to tables.
 
@@ -959,6 +979,7 @@ def build_sql_script(result, question: str, dialect: str) -> str:
         return "\n".join(lines)
 
     success_idx = 0
+    needs_spatial = False
     for _, tr in pairs:
         if tr.meta.get("error"):
             # Audit-only: failed attempts are preserved as comments but
@@ -981,6 +1002,7 @@ def build_sql_script(result, question: str, dialect: str) -> str:
             tool = tr.meta.get("tool", "")
             lines.append(f"-- Query {success_idx} (tool: {tool})")
             if dialect == "duckdb":
+                needs_spatial = needs_spatial or _calls_spatial_function(body)
                 lines.append(f"CREATE OR REPLACE TABLE {table} AS")
                 lines.append(f"{body};")
             else:
@@ -988,7 +1010,7 @@ def build_sql_script(result, question: str, dialect: str) -> str:
                 lines.append(f"CREATE TABLE {table} AS")
                 lines.append(f"{body};")
             lines.append("")
-    if dialect == "duckdb" and re.search(r"\bST_\w+\s*\(", "\n".join(lines), re.IGNORECASE):
+    if needs_spatial:
         lines[header_end:header_end] = ["INSTALL spatial;", "LOAD spatial;", ""]
     return "\n".join(lines)
 

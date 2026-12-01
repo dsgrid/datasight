@@ -227,14 +227,22 @@ async def test_sql_script_materializes_each_layer(run_map):
     [
         ("SELECT ST_AsGeoJSON(geom) AS geometry FROM t", "duckdb", True),
         ("SELECT ST_AsGeoJSON(geom) AS geometry FROM t", "postgres", False),
+        ("SELECT * FROM ST_Read('counties.shp')", "duckdb", True),
         ("SELECT * FROM t", "duckdb", False),
+        ("SELECT 'ST_AsGeoJSON(geom)' AS s FROM t", "duckdb", False),
+        ("SELECT 1 AS mwh -- not ST_AsGeoJSON(geom)", "duckdb", False),
+        ("SELECT st_code FROM t", "duckdb", False),
     ],
 )
 def test_sql_script_loads_spatial_before_first_query(sql, dialect, expected):
     from types import SimpleNamespace
 
     result = SimpleNamespace(meta={"tool": "run_sql", "sql": sql})
-    script = build_sql_script(SimpleNamespace(tool_results=[result]), "q", dialect)
+    failed = SimpleNamespace(
+        meta={"tool": "run_sql", "sql": "SELECT ST_X(g)", "error": "no ST_X(g)"}
+    )
+    question = "What does ST_AsGeoJSON(geom) return?"
+    script = build_sql_script(SimpleNamespace(tool_results=[failed, result]), question, dialect)
     assert ("LOAD spatial;" in script) is expected
     if expected:
         assert script.index("LOAD spatial;") < script.index("-- Query 1")
