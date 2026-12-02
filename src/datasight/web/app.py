@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 import pandas as pd
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import (
@@ -1567,6 +1567,9 @@ async def generate_chat_response(  # noqa: C901
                     user_question=message,
                     turn_id=turn_id,
                 )
+                # Record the result before yielding: if the client leaves
+                # during a yield below, the turn must not mark this tool as unrun.
+                event.results.append(result_text)
 
                 is_chart = plotly_spec is not None
                 if result_html or is_chart:
@@ -1610,8 +1613,6 @@ async def generate_chat_response(  # noqa: C901
                             )
                         )
                     await state.save_session(session_id)
-
-                event.results.append(result_text)
     except Exception as e:
         # Lets the turn record results for tool calls it was waiting on.
         await turn.aclose()
@@ -2002,15 +2003,18 @@ Be concise and helpful. Use markdown formatting.
             return
 
         try:
-            async for item in state.llm_client.stream_message(
-                model=state.model,
-                max_tokens=state.max_output_tokens,
-                system="You are a helpful data analyst. Provide clear, concise summaries.",
-                tools=[],
-                messages=[{"role": "user", "content": prompt}],
-            ):
-                if isinstance(item, str):
-                    yield f"event: token\ndata: {json.dumps({'text': item})}\n\n"
+            async with aclosing(
+                state.llm_client.stream_message(
+                    model=state.model,
+                    max_tokens=state.max_output_tokens,
+                    system="You are a helpful data analyst. Provide clear, concise summaries.",
+                    tools=[],
+                    messages=[{"role": "user", "content": prompt}],
+                )
+            ) as stream:
+                async for item in stream:
+                    if isinstance(item, str):
+                        yield f"event: token\ndata: {json.dumps({'text': item})}\n\n"
             yield "event: done\ndata: {}\n\n"
         except Exception as e:
             logger.exception("Summarize error")
@@ -2680,16 +2684,19 @@ async def generate_project(request: Request, state: AppState = Depends(get_state
             )
 
             full_text = ""
-            async for item in state.llm_client.stream_message(
-                model=state.model,
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_msg}],
-                tools=[],
-                max_tokens=state.max_output_tokens,
-            ):
-                if isinstance(item, str):
-                    full_text += item
-                    yield _sse("token", {"text": item})
+            async with aclosing(
+                state.llm_client.stream_message(
+                    model=state.model,
+                    system=system_prompt,
+                    messages=[{"role": "user", "content": user_msg}],
+                    tools=[],
+                    max_tokens=state.max_output_tokens,
+                )
+            ) as stream:
+                async for item in stream:
+                    if isinstance(item, str):
+                        full_text += item
+                        yield _sse("token", {"text": item})
 
             # Step 4: Parse and write files
             yield _sse("status", {"step": "writing", "message": "Writing project files..."})

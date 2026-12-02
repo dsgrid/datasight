@@ -596,23 +596,25 @@ class OllamaLLMClient:
                 stream=True,
                 stream_options={"include_usage": True},
             )
-            async for chunk in stream:
-                if chunk.usage:
-                    usage = chunk.usage
-                for choice in chunk.choices:
-                    delta = choice.delta
-                    if delta.content:
-                        text_parts.append(delta.content)
-                        yield delta.content
-                    for tc in delta.tool_calls or []:
-                        # Ollama sends each call whole and may omit the index.
-                        index = tc.index if tc.index is not None else len(calls)
-                        call = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
-                        call["id"] = tc.id or call["id"]
-                        if tc.function:
-                            call["name"] += tc.function.name or ""
-                            call["arguments"] += tc.function.arguments or ""
-                    finish = choice.finish_reason or finish
+            # Close the HTTP response even if the caller stops early.
+            async with stream:
+                async for chunk in stream:
+                    if chunk.usage:
+                        usage = chunk.usage
+                    for choice in chunk.choices:
+                        delta = choice.delta
+                        if delta.content:
+                            text_parts.append(delta.content)
+                            yield delta.content
+                        for tc in delta.tool_calls or []:
+                            # Ollama sends each call whole and may omit the index.
+                            index = tc.index if tc.index is not None else len(calls)
+                            call = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                            call["id"] = tc.id or call["id"]
+                            if tc.function:
+                                call["name"] += tc.function.name or ""
+                                call["arguments"] += tc.function.arguments or ""
+                        finish = choice.finish_reason or finish
         elapsed = time.monotonic() - t0
         if finish is None:
             msg = "Ollama stream ended before the model finished its response"
@@ -769,24 +771,26 @@ class OpenAILLMClient:
                 include=["reasoning.encrypted_content"],
                 stream=True,
             )
-            async for event in stream:
-                if (
-                    event.type == "response.output_text.delta"
-                    or event.type == "response.refusal.delta"
-                ):
-                    yield event.delta
-                elif event.type == "response.completed" or event.type == "response.incomplete":
-                    final = event.response
-                elif event.type == "response.failed":
-                    error = event.response.error
-                    detail = error.message if error else "unknown error"
-                    raise LLMResponseError(
-                        _augment_if_context_overflow(f"OpenAI API error: {detail}")
-                    )
-                elif event.type == "error":
-                    raise LLMResponseError(
-                        _augment_if_context_overflow(f"OpenAI API error: {event.message}")
-                    )
+            # Close the HTTP response even if the caller stops early.
+            async with stream:
+                async for event in stream:
+                    if (
+                        event.type == "response.output_text.delta"
+                        or event.type == "response.refusal.delta"
+                    ):
+                        yield event.delta
+                    elif event.type == "response.completed" or event.type == "response.incomplete":
+                        final = event.response
+                    elif event.type == "response.failed":
+                        error = event.response.error
+                        detail = error.message if error else "unknown error"
+                        raise LLMResponseError(
+                            _augment_if_context_overflow(f"OpenAI API error: {detail}")
+                        )
+                    elif event.type == "error":
+                        raise LLMResponseError(
+                            _augment_if_context_overflow(f"OpenAI API error: {event.message}")
+                        )
         if final is None:
             msg = "OpenAI stream ended without a response"
             raise LLMResponseError(msg)
