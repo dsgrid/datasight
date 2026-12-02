@@ -1355,15 +1355,19 @@ async def run_agent_turn(  # noqa: C901
                 return
             continue
 
-        if response.stop_reason == "max_tokens":
-            logger.warning(
-                f"LLM response truncated at max_tokens={max_tokens} "
-                f"(model={model}, api_calls={api_calls})"
-            )
-            notice = (
-                f"Response truncated: model hit the {max_tokens}-token output limit. "
-                "Try a narrower question or raise MAX_OUTPUT_TOKENS."
-            )
+        if response.stop_reason in ("max_tokens", "refusal"):
+            if response.stop_reason == "max_tokens":
+                logger.warning(
+                    f"LLM response truncated at max_tokens={max_tokens} "
+                    f"(model={model}, api_calls={api_calls})"
+                )
+                notice = (
+                    f"Response truncated: model hit the {max_tokens}-token output limit. "
+                    "Try a narrower question or raise MAX_OUTPUT_TOKENS."
+                )
+                shown = f"_{notice}_"
+            else:
+                notice = shown = "The model declined to answer this request."
             # Drop half-written tool calls (they would need results) and
             # reasoning, which OpenAI rejects without the item that followed.
             kept = [
@@ -1374,16 +1378,7 @@ async def run_agent_turn(  # noqa: C901
             messages.append(
                 {"role": "assistant", "content": [*kept, {"type": "text", "text": notice}]}
             )
-            yield end(streamed, notice=f"_{notice}_", reason="max_tokens")
-            return
-
-        if response.stop_reason == "refusal":
-            notice = "The model declined to answer this request."
-            kept = [b for b in content if b.get("type") not in REASONING_BLOCK_TYPES]
-            messages.append(
-                {"role": "assistant", "content": [*kept, {"type": "text", "text": notice}]}
-            )
-            yield end(streamed, notice=notice, reason="refusal")
+            yield end(streamed, notice=shown, reason=response.stop_reason)
             return
 
         messages.append({"role": "assistant", "content": content})

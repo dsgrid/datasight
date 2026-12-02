@@ -546,6 +546,28 @@ async def test_agent_turn_refusal_ends_with_notice():
     assert messages[-1]["role"] == "assistant"
 
 
+async def test_agent_turn_refusal_drops_tool_calls():
+    # e.g. an OpenAI content_filter cut-off after a function call started
+    llm = _ChunkedLLM(
+        [
+            (
+                [],
+                LLMResponse(
+                    content=[
+                        TextBlock(text="Let me"),
+                        ToolUseBlock(id="t1", name="run_sql", input={}),
+                    ],
+                    stop_reason="refusal",
+                ),
+            )
+        ]
+    )
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    events = await _events(llm, messages)
+    assert events[-1].reason == "refusal"
+    assert [b["type"] for b in messages[-1]["content"]] == ["text", "text"]
+
+
 def _response(text: str, thinking: dict[str, Any] | None = None) -> LLMResponse:
     content: list[Any] = [ThinkingBlock(raw=thinking)] if thinking else []
     return LLMResponse(content=[*content, TextBlock(text=text)], stop_reason="end_turn")
