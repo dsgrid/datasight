@@ -632,10 +632,49 @@ async def test_chat_completions_length_with_tool_calls_prefers_max_tokens():
     assert response.stop_reason == "max_tokens"
 
 
-async def test_ollama_does_not_retry():
-    server = _Server(_error(503, "model is loading"))
+@pytest.fixture
+def no_retry_delay(monkeypatch):
+    monkeypatch.setattr("datasight.llm.DEFAULT_RETRY_DELAY", 0)
+
+
+async def test_ollama_retries_busy_server(no_retry_delay):
+    server = _Server(_error(503, "server busy"), _chat_stream([({"content": "hi"}, "stop")]))
+    client = _attach(OllamaLLMClient(), server)
+    deltas, response = await _collect(client)
+    assert deltas == ["hi"]
+    assert response.stop_reason == "end_turn"
+    assert len(server.requests) == 2
+
+
+async def test_ollama_does_not_retry_client_errors(no_retry_delay):
+    server = _Server(_error(404, "model not found"))
     client = _attach(OllamaLLMClient(), server)
     with pytest.raises(LLMResponseError, match="Ollama API error"):
+        await _collect(client)
+    assert len(server.requests) == 1
+
+
+async def test_anthropic_retries_overloaded_error_mid_stream(no_retry_delay):
+    overloaded = _sse(
+        [("error", {"type": "error", "error": {"type": "overloaded_error", "message": "x"}})]
+    )
+    server = _Server(overloaded, _anthropic_stream([{"type": "text", "parts": ["ok"]}]))
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    deltas, response = await _collect(client)
+    assert deltas == ["ok"]
+    assert len(server.requests) == 2
+
+
+async def test_anthropic_does_not_retry_after_text_was_streamed(no_retry_delay):
+    body = _anthropic_stream([{"type": "text", "parts": ["partial"]}])
+    # Cut the stream after the first text delta, then send an overloaded error.
+    head = body[: body.index(b"content_block_stop") - len(b"event: ")]
+    error = _sse(
+        [("error", {"type": "error", "error": {"type": "overloaded_error", "message": "x"}})]
+    )
+    server = _Server(head + error)
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    with pytest.raises(LLMResponseError, match="overloaded"):
         await _collect(client)
     assert len(server.requests) == 1
 
@@ -811,8 +850,20 @@ async def test_openai_refusal_text_is_streamed():
         )
     )
     client = _attach(OpenAILLMClient(api_key="sk-test"), server)
-    deltas, _ = await _collect(client)
+    deltas, response = await _collect(client)
     assert "".join(deltas) == "I can't help with that."
+    assert response.stop_reason == "refusal"
+
+
+@pytest.mark.parametrize(
+    ("model", "included"),
+    [("gpt-5.5", True), ("o4-mini", True), ("gpt-4o-mini", False), ("gpt-5-chat-latest", False)],
+)
+async def test_openai_requests_encrypted_reasoning_only_for_reasoning_models(model, included):
+    server = _Server(_responses_stream([]))
+    client = _attach(OpenAILLMClient(api_key="sk-test"), server)
+    await _collect(client, model=model)
+    assert ("include" in server.body()) is included
 
 
 async def test_openai_auth_error_is_configuration_error():

@@ -18,14 +18,16 @@ provider SDKs, which back off and honor ``retry-after``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
 import anthropic
+import httpx
 import openai
 from anthropic.types import MessageParam, TextBlockParam, ToolUnionParam
 from loguru import logger
@@ -35,6 +37,7 @@ from openai.types.responses import Response
 from datasight.exceptions import (
     ConfigurationError,
     LLMConnectionError,
+    LLMError,
     LLMResponseError,
 )
 
@@ -43,6 +46,9 @@ DEFAULT_LLM_TIMEOUT: float = 120.0
 
 # Retries the SDKs make after a connection error, 429 or 5xx response.
 DEFAULT_MAX_RETRIES: int = 2
+
+# First backoff delay (seconds) for retries datasight makes itself; doubled each time.
+DEFAULT_RETRY_DELAY: float = 1.0
 
 
 # Phrases and error codes each provider uses for "your prompt blew through the
@@ -239,6 +245,54 @@ def _translate_errors(sdk: Any, label: str, key_hint: str) -> Iterator[None]:
         raise LLMConnectionError(msg) from e
     except sdk.APIStatusError as e:
         raise LLMResponseError(_augment_if_context_overflow(f"{label} API error: {e}")) from e
+    except httpx.TransportError as e:
+        # The SDKs wrap these on the initial request, but not once a stream
+        # has started.
+        msg = f"Connection to {label} API dropped: {e}"
+        raise LLMConnectionError(msg) from e
+
+
+async def _retry_before_output(
+    open_stream: Callable[[], AsyncGenerator[str | LLMResponse, None]],
+    should_retry: Callable[[BaseException | None], bool],
+) -> AsyncGenerator[str | LLMResponse, None]:
+    """Re-open a stream that failed before it yielded anything.
+
+    Once text has gone to the caller a retry would repeat it, so later
+    failures are raised. ``should_retry`` gets the SDK error behind the
+    translated one.
+    """
+    for attempt in range(DEFAULT_MAX_RETRIES + 1):
+        started = False
+        try:
+            async with aclosing(open_stream()) as stream:
+                async for item in stream:
+                    started = True
+                    yield item
+            return
+        except LLMError as e:
+            if started or attempt == DEFAULT_MAX_RETRIES or not should_retry(e.__cause__):
+                raise
+            delay = DEFAULT_RETRY_DELAY * 2**attempt
+            logger.warning(f"Retrying LLM call in {delay:.0f}s: {e}")
+            await asyncio.sleep(delay)
+
+
+def _anthropic_retryable(cause: BaseException | None) -> bool:
+    """Errors after the stream opened, which the SDK does not retry."""
+    if isinstance(cause, anthropic.APIStatusError) and cause.status_code == 200:
+        # An ``error`` event inside a 200 stream, such as ``overloaded_error``.
+        error = cause.body.get("error") if isinstance(cause.body, dict) else None
+        kind = error.get("type") if isinstance(error, dict) else None
+        return kind in ("overloaded_error", "api_error")
+    return isinstance(cause, httpx.TransportError)
+
+
+def _ollama_retryable(cause: BaseException | None) -> bool:
+    """A busy (503) or failing Ollama server; not timeouts or a server that isn't running."""
+    return isinstance(cause, openai.APIStatusError) and (
+        cause.status_code == 429 or cause.status_code >= 500
+    )
 
 
 async def _final_response(stream: AsyncIterator[str | LLMResponse]) -> LLMResponse:
@@ -321,7 +375,7 @@ class AnthropicLLMClient:
             max_retries=DEFAULT_MAX_RETRIES,
         )
 
-    async def stream_message(
+    def stream_message(
         self,
         *,
         model: str,
@@ -331,6 +385,22 @@ class AnthropicLLMClient:
         max_tokens: int,
     ) -> AsyncGenerator[str | LLMResponse, None]:
         """Stream a response from the Anthropic API."""
+        return _retry_before_output(
+            lambda: self._stream_once(
+                model=model, system=system, messages=messages, tools=tools, max_tokens=max_tokens
+            ),
+            _anthropic_retryable,
+        )
+
+    async def _stream_once(
+        self,
+        *,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        max_tokens: int,
+    ) -> AsyncGenerator[str | LLMResponse, None]:
         # Cache breakpoints: the last tool (covers every tool), the system
         # prompt, and the top-level ``cache_control``, which marks the end of
         # the conversation so each call in a multi-step turn reads the
@@ -557,14 +627,15 @@ class OllamaLLMClient:
         base_url: str = "http://localhost:11434/v1",
         timeout: float = DEFAULT_LLM_TIMEOUT,
     ):
-        # No retries. A timeout from a local model means "this model is slow
-        # on this prompt", and a connection error means the server isn't
+        # No SDK retries. A timeout from a local model means "this model is
+        # slow on this prompt", and a connection error means the server isn't
         # running; retrying makes the user wait longer for the same failure.
+        # A busy server (503) is retried in ``stream_message``.
         self._client = openai.AsyncOpenAI(
             base_url=base_url, api_key="ollama", timeout=timeout, max_retries=0
         )
 
-    async def stream_message(  # noqa: C901
+    def stream_message(
         self,
         *,
         model: str,
@@ -574,6 +645,22 @@ class OllamaLLMClient:
         max_tokens: int,
     ) -> AsyncGenerator[str | LLMResponse, None]:
         """Stream a response from Ollama."""
+        return _retry_before_output(
+            lambda: self._stream_once(
+                model=model, system=system, messages=messages, tools=tools, max_tokens=max_tokens
+            ),
+            _ollama_retryable,
+        )
+
+    async def _stream_once(  # noqa: C901
+        self,
+        *,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        max_tokens: int,
+    ) -> AsyncGenerator[str | LLMResponse, None]:
         text_parts: list[str] = []
         # Tool calls arrive in fragments keyed by index: id and name first,
         # then the JSON arguments in pieces.
@@ -768,7 +855,9 @@ class OpenAILLMClient:
                 # reasoning lets later calls in a turn pick up the model's
                 # earlier reasoning without it.
                 store=False,
-                include=["reasoning.encrypted_content"],
+                include=(
+                    ["reasoning.encrypted_content"] if _openai_reasons(model) else openai.omit
+                ),
                 stream=True,
             )
             # Close the HTTP response even if the caller stops early.
@@ -817,12 +906,23 @@ class OpenAILLMClient:
         await self._client.close()
 
 
+def _openai_reasons(model: str) -> bool:
+    """Whether an OpenAI model returns reasoning items.
+
+    Non-reasoning models reject ``include=["reasoning.encrypted_content"]``.
+    """
+    # ponytail: name heuristic; unknown models are assumed to reason.
+    return not model.startswith(("gpt-3", "gpt-4", "chatgpt")) and "-chat" not in model
+
+
 def _responses_response(response: Response, elapsed: float) -> LLMResponse:
     content: list[ContentBlock] = []
+    refused = False
     for item in response.output:
         if item.type == "reasoning":
             content.append(ThinkingBlock(raw=item.model_dump(exclude_none=True)))
         elif item.type == "message":
+            refused = refused or any(part.type == "refusal" for part in item.content)
             text = "".join(
                 part.text if part.type == "output_text" else part.refusal for part in item.content
             )
@@ -840,6 +940,8 @@ def _responses_response(response: Response, elapsed: float) -> LLMResponse:
         # Cut short: never report it as a normal finish or run its tool calls.
         filtered = details is not None and details.reason == "content_filter"
         stop: StopReason = "refusal" if filtered else "max_tokens"
+    elif refused:
+        stop = "refusal"
     elif any(isinstance(b, ToolUseBlock) for b in content):
         stop = "tool_use"
     else:

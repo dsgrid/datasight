@@ -489,6 +489,7 @@ async def test_agent_turn_max_tokens_drops_half_written_tool_calls():
                 ["Let me"],
                 LLMResponse(
                     content=[
+                        ThinkingBlock(raw={"type": "reasoning", "id": "rs_1"}),
                         TextBlock(text="Let me"),
                         ToolUseBlock(id="t1", name="run_sql", input={}),
                     ],
@@ -504,7 +505,8 @@ async def test_agent_turn_max_tokens_drops_half_written_tool_calls():
     assert end.reason == "max_tokens"
     assert end.text == "Let me"
     assert "50-token" in end.notice
-    # No tool_use without a tool_result in history.
+    # No tool_use without a tool_result, and no reasoning orphaned from its
+    # following item, in history.
     assert [b["type"] for b in messages[-1]["content"]] == ["text", "text"]
 
 

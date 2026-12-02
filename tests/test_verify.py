@@ -214,6 +214,21 @@ async def test_run_single_verification_passes_with_expectations(run_sql):
     assert result.execution_time_ms >= 0
 
 
+async def test_run_single_verification_reports_truncated_response(run_sql):
+    client = FakeLLMClient([LLMResponse(content=[], stop_reason="max_tokens")])
+    result = await run_single_verification(
+        question="How many orders?",
+        reference_sql="SELECT COUNT(*) FROM orders",
+        expectation=Expectation(),
+        llm_client=client,
+        model="test-model",
+        system_prompt="sys",
+        run_sql=run_sql,
+    )
+    assert result.error is not None
+    assert "output token limit" in result.error
+
+
 async def test_run_single_verification_fails_row_count(run_sql):
     client = FakeLLMClient([_tool_use("SELECT * FROM products"), _end()])
     result = await run_single_verification(

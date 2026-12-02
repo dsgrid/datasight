@@ -17,7 +17,13 @@ from typing import Any
 
 import pandas as pd
 
-from datasight.llm import LLMClient, TextBlock, ToolUseBlock, serialize_content
+from datasight.llm import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    LLMClient,
+    TextBlock,
+    ToolUseBlock,
+    serialize_content,
+)
 from datasight.prompts import VERIFY_TOOLS
 from datasight.runner import RunSql
 
@@ -174,12 +180,16 @@ async def run_single_verification(  # noqa: C901
         for iteration in range(max_iterations):
             response = await llm_client.create_message(
                 model=model,
-                max_tokens=4096,
+                max_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
                 system=system_prompt,
                 tools=VERIFY_TOOLS,
                 messages=messages,
             )
             result.llm_iterations = iteration + 1
+
+            if response.stop_reason == "max_tokens":
+                msg = "LLM response was cut off at the output token limit"
+                raise RuntimeError(msg)
 
             if response.stop_reason == "tool_use":
                 messages.append(

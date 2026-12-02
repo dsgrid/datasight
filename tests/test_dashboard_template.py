@@ -78,6 +78,24 @@ def test_collect_required_tables_finds_all_referenced(sample_dashboard):
     assert set(tables) == {"generation_fuel", "plants"}
 
 
+def test_collect_required_tables_skips_cte_names():
+    sql = "WITH c AS (SELECT * FROM plants) SELECT * FROM c JOIN generation_fuel g USING (id)"
+    assert set(dt.collect_required_tables([{"id": 1, "sql": sql}])) == {
+        "plants",
+        "generation_fuel",
+    }
+
+
+def test_collect_required_tables_keeps_table_shadowed_by_cte():
+    sql = "WITH plants AS (SELECT * FROM plants WHERE state = 'CO') SELECT * FROM plants"
+    assert dt.collect_required_tables([{"id": 1, "sql": sql}]) == ["plants"]
+
+
+def test_collect_required_tables_handles_pivot():
+    sql = "PIVOT generation_fuel ON energy_source_code USING sum(net_generation_mwh)"
+    assert dt.collect_required_tables([{"id": 1, "sql": sql}]) == ["generation_fuel"]
+
+
 def test_collect_required_tables_empty_for_items_without_sql():
     assert dt.collect_required_tables([{"id": 1, "type": "note"}]) == []
 

@@ -22,6 +22,7 @@ from datasight.schema import _quote_identifier
 try:
     import sqlglot
     from sqlglot import exp
+    from sqlglot.optimizer.scope import traverse_scope
 
     HAS_SQLGLOT = True
 except ImportError:
@@ -71,9 +72,24 @@ def collect_required_tables(items: list[dict[str, Any]]) -> list[str]:
                 parsed = sqlglot.parse_one(sql, read="duckdb")
             except Exception:
                 continue
+            # Scope resolution tells real tables from CTE references, even
+            # when a CTE shadows the table it reads. Statements with no
+            # scopes (PIVOT, DESCRIBE) fall back to skipping CTE names.
+            try:
+                scopes = traverse_scope(parsed)
+            except Exception:
+                scopes = []
+            real = {
+                id(src)
+                for scope in scopes
+                for src in scope.sources.values()
+                if isinstance(src, exp.Table)
+            }
+            ctes = {cte.alias_or_name for cte in parsed.find_all(exp.CTE)}
             for table in parsed.find_all(exp.Table):
                 name = table.name
-                if name and name not in seen:
+                is_real = id(table) in real if scopes else name not in ctes
+                if name and is_real and name not in seen:
                     seen[name] = None
     return list(seen.keys())
 
@@ -445,7 +461,7 @@ async def apply_template(  # noqa: C901
     resolved_sources: dict[str, Path] = {k: Path(v).resolve() for k, v in (sources or {}).items()}
     required = list(template.get("required_tables") or [])
     label_parts = [p.name for p in resolved_sources.values()] or [
-        template.get("name", "dashboard")
+        Path(base_db).name if base_db else template.get("name", "dashboard")
     ]
     label = ", ".join(label_parts)
 

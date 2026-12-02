@@ -28,6 +28,7 @@ from datasight.exceptions import LLMResponseError, QueryError, QueryTimeoutError
 from datasight.llm import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     LLMClient,
+    REASONING_BLOCK_TYPES,
     LLMResponse,
     TextBlock,
     ToolUseBlock,
@@ -1363,8 +1364,13 @@ async def run_agent_turn(  # noqa: C901
                 f"Response truncated: model hit the {max_tokens}-token output limit. "
                 "Try a narrower question or raise MAX_OUTPUT_TOKENS."
             )
-            # Drop half-written tool calls: they would need results.
-            kept = [b for b in content if b.get("type") != "tool_use"]
+            # Drop half-written tool calls (they would need results) and
+            # reasoning, which OpenAI rejects without the item that followed.
+            kept = [
+                b
+                for b in content
+                if b.get("type") != "tool_use" and b.get("type") not in REASONING_BLOCK_TYPES
+            ]
             messages.append(
                 {"role": "assistant", "content": [*kept, {"type": "text", "text": notice}]}
             )
@@ -1373,8 +1379,9 @@ async def run_agent_turn(  # noqa: C901
 
         if response.stop_reason == "refusal":
             notice = "The model declined to answer this request."
+            kept = [b for b in content if b.get("type") not in REASONING_BLOCK_TYPES]
             messages.append(
-                {"role": "assistant", "content": [*content, {"type": "text", "text": notice}]}
+                {"role": "assistant", "content": [*kept, {"type": "text", "text": notice}]}
             )
             yield end(streamed, notice=notice, reason="refusal")
             return

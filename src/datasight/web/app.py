@@ -20,6 +20,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+import anyio
 import pandas as pd
 from contextlib import aclosing, asynccontextmanager
 
@@ -1628,9 +1629,11 @@ async def generate_chat_response(  # noqa: C901
     except BaseException:
         # Cancelled, or this generator was closed because the client left.
         # Close the turn so pending tool calls get results, then save the
-        # finished history before the session lock is released.
-        await turn.aclose()
-        await state.save_session(session_id)
+        # finished history before the session lock is released. Shielded:
+        # in a cancelled scope every await here would be cancelled too.
+        with anyio.CancelScope(shield=True):
+            await turn.aclose()
+            await state.save_session(session_id)
         raise
 
     if turn_end is None:
