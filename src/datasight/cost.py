@@ -13,20 +13,35 @@ from typing import Any
 from loguru import logger
 
 
-# Input/output price per million tokens, USD.
-MODEL_PRICING: dict[str, tuple[float, float]] = {
+# Price per million tokens, USD: (input, output, cache read). Anthropic bills
+# cache writes at 1.25x input; OpenAI caches automatically and reports no
+# writes. Prices as of 2026-12-02 from https://platform.claude.com/docs/en/about-claude/pricing
+# and https://developers.openai.com/api/docs/pricing.
+# ponytail: one rate card per model; prompts over 100K tokens on Claude Haiku 5.5
+# and over 272K on OpenAI's flagship models are billed higher than estimated.
+MODEL_PRICING: dict[str, tuple[float, float, float]] = {
     # Anthropic
-    "claude-sonnet-4-6": (3.0, 15.0),
-    "claude-haiku-4-5-20251001": (0.80, 4.0),
-    "claude-opus-4-7": (15.0, 75.0),
+    "claude-fable-5-2": (8.0, 40.0, 0.20),
+    "claude-opus-5-5": (4.0, 20.0, 0.20),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.10),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01),
+    "claude-sonnet-4-6": (3.0, 15.0, 0.30),
+    "claude-haiku-4-5": (1.0, 5.0, 0.10),
+    "claude-haiku-4-5-20251001": (1.0, 5.0, 0.10),
     # OpenAI
-    "gpt-4o": (2.50, 10.0),
-    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-6.2-astra": (8.0, 40.0, 0.40),
+    "gpt-6.2-sol": (2.0, 10.0, 0.10),
+    "gpt-6.1-terra": (1.0, 5.0, 0.05),
+    "gpt-6-luna": (0.10, 0.50, 0.01),
+    "gpt-5.4-mini": (0.75, 4.50, 0.075),
+    "gpt-4.1": (2.0, 8.0, 0.50),
+    "gpt-4.1-mini": (0.40, 1.60, 0.10),
+    "gpt-4o": (2.50, 10.0, 1.25),
+    "gpt-4o-mini": (0.15, 0.60, 0.075),
 }
 
-# Providers that bill per token and are covered by ``MODEL_PRICING``. Other
-# providers (GitHub Models quota-based free tier, local Ollama) should not
-# produce a dollar estimate.
+# Providers that bill per token and are covered by ``MODEL_PRICING``. Local
+# Ollama models cost nothing per token, so they get no dollar estimate.
 _PROVIDERS_WITH_PRICING = {"anthropic", "openai"}
 
 
@@ -44,10 +59,8 @@ def build_cost_data(
     """Build a cost/token summary dict for a single turn.
 
     When ``provider`` is supplied and is not in :data:`_PROVIDERS_WITH_PRICING`
-    (e.g. ``"github"`` or ``"ollama"``), ``estimated_cost`` is left as
-    ``None`` even if the model name happens to be in ``MODEL_PRICING`` —
-    GitHub Models reuses OpenAI model names but is billed by quota, not
-    per-token, so pricing them against OpenAI rates is misleading.
+    (e.g. ``"ollama"``), ``estimated_cost`` is left as ``None`` even if the
+    model name happens to be in ``MODEL_PRICING``.
 
     When ``elapsed_seconds`` is supplied and positive, ``elapsed_seconds``,
     ``output_tokens_per_sec`` and ``total_tokens_per_sec`` are added to the
@@ -70,16 +83,14 @@ def build_cost_data(
     if provider is None or provider in _PROVIDERS_WITH_PRICING:
         pricing = MODEL_PRICING.get(model)
         if pricing:
-            input_cost = input_tokens * pricing[0] / 1_000_000
-            output_cost = output_tokens * pricing[1] / 1_000_000
-            # Anthropic prompt-cache writes are billed at 1.25x input price and
-            # cache reads at 0.1x input price for the ephemeral cache used here.
-            cache_creation_cost = cache_creation_input_tokens * pricing[0] * 1.25 / 1_000_000
-            cache_read_cost = cache_read_input_tokens * pricing[0] * 0.1 / 1_000_000
-            data["estimated_cost"] = round(
-                input_cost + output_cost + cache_creation_cost + cache_read_cost,
-                6,
-            )
+            input_price, output_price, cache_read_price = pricing
+            cost = (
+                input_tokens * input_price
+                + output_tokens * output_price
+                + cache_creation_input_tokens * input_price * 1.25
+                + cache_read_input_tokens * cache_read_price
+            ) / 1_000_000
+            data["estimated_cost"] = round(cost, 6)
     return data
 
 

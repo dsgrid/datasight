@@ -10,13 +10,12 @@ page helps you pick one without reading every provider's pricing page.
 
 | Your situation | Start with |
 |---|---|
-| Trying datasight for the first time, non-sensitive data | **Anthropic Claude Haiku** or **OpenAI GPT-4o-mini** |
-| Want zero cost, don't mind rate limits | **GitHub Models** (free tier, recommended over Ollama for most users) |
-| Already have an OpenAI key | **OpenAI** (`gpt-4o-mini` or `gpt-4.1-mini`) |
+| Trying datasight for the first time, non-sensitive data | **Anthropic Claude Haiku 5.5** or **OpenAI GPT-6 Luna** |
+| Already have an OpenAI key | **OpenAI** (`gpt-6-luna` or `gpt-6.1-terra`) |
 | Data is sensitive and must not leave your network | **Local Ollama** (laptop or HPC GPU node) |
 | Data is sensitive but you have a secure hosted endpoint | **Anthropic on Bedrock** or **Azure OpenAI** (custom `base_url`) |
-| Writing SQL for a well-documented schema | **Haiku** / **GPT-4o-mini** is usually enough |
-| Complex multi-step analytical questions, poor results from the cheap tier | Step up to **Sonnet** or **GPT-4o** |
+| Writing SQL for a well-documented schema | **Haiku** / **GPT-6 Luna** is usually enough |
+| Complex multi-step analytical questions, poor results from the cheap tier | Step up to **Sonnet 5.5** or **GPT-6.2 Sol** |
 
 When in doubt, start with Haiku. datasight's main job — turning a question
 into SQL against a documented schema — is not a frontier-model task, and
@@ -54,19 +53,14 @@ treat them accordingly.
 For the hosted options, rough order of magnitude (check current pricing —
 these move):
 
-- **GitHub Models** — free for a generous monthly quota, rate-limited.
-  Great for evaluation and light use. Provides access to GPT, Llama, and
-  other open models through a single GitHub token. **Note:** the free
-  tier caps requests at 8,000 tokens, which is easy to exceed on databases
-  with many tables or wide tables. If you hit context-length errors, see
-  [Limit schema sent to the LLM](../../project-setup/how-to/schema-config.md).
-- **Cheap hosted tier** (Anthropic Haiku, OpenAI GPT-4o-mini / GPT-4.1-mini)
-  — typical datasight sessions cost a fraction of a penny.
-- **Mid hosted tier** (Anthropic Sonnet, OpenAI GPT-4o) — roughly 5× the
-  cheap tier. Noticeably better at ambiguous questions and multi-step
-  reasoning.
-- **Top hosted tier** (Anthropic Opus, OpenAI's largest model) — roughly
-  5× the mid tier. **Rarely needed for datasight's workload.** If the
+- **Cheap hosted tier** (Claude Haiku 5.5, OpenAI GPT-6 Luna, both $0.10
+  per million input tokens and $0.50 per million output tokens as of
+  December 2026) — typical datasight sessions cost a fraction of a penny.
+- **Mid hosted tier** (Claude Sonnet 5.5, OpenAI GPT-6.2 Sol, both $2 / $10)
+  — roughly 20× the cheap tier. Noticeably better at ambiguous questions
+  and multi-step reasoning.
+- **Top hosted tier** (Claude Opus 5.5 at $4 / $20, OpenAI GPT-6.2 Astra at
+  $8 / $40) — roughly 2–4× the mid tier. **Rarely needed for datasight's workload.** If the
   mid tier is struggling on your schema, better schema descriptions and
   example queries usually help more than jumping a tier.
 
@@ -197,11 +191,10 @@ domain socket).
 
 ### When hosted beats local
 
-A hosted cheap-tier call (Haiku or GPT-4o-mini) often produces better
-SQL than a locally-run 8B model, at a fraction of a cent. GitHub Models
-offers a free tier that handles the full datasight feature set —
-including visualizations — better than most local models. Don't reach
-for local models just to avoid hosted costs — reach for them when data
+A hosted cheap-tier call (Haiku or GPT-6 Luna) often produces better
+SQL than a locally-run 8B model, at a fraction of a cent, and handles
+the full datasight feature set — including visualizations — better than
+most local models. Don't reach for local models just to avoid hosted costs — reach for them when data
 sensitivity or offline use requires it.
 
 ## Factor 4: where the LLM call originates
@@ -236,10 +229,6 @@ ANTHROPIC_API_KEY=sk-ant-...
 # OpenAI
 LLM_PROVIDER=openai
 OPENAI_API_KEY=sk-...
-
-# GitHub Models
-LLM_PROVIDER=github
-GITHUB_TOKEN=ghp-...
 
 # Ollama (local — use for cost/data-security reasons)
 LLM_PROVIDER=ollama

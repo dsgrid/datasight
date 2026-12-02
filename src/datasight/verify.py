@@ -364,7 +364,8 @@ async def analyze_ambiguity(
     """Analyze a single question for ambiguity."""
     response = await llm_client.create_message(
         model=model,
-        max_tokens=500,
+        # Room for thinking: current Claude models think by default.
+        max_tokens=4096,
         system=AMBIGUITY_PROMPT + "\n\n" + schema_context,
         tools=[],
         messages=[{"role": "user", "content": f"Question: {question}"}],

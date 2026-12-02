@@ -22,14 +22,13 @@ works too.
     ```
 
 Both options include support for DuckDB, SQLite, PostgreSQL, and all AI providers
-(Anthropic, OpenAI, GitHub Models, Ollama) — no extra packages needed.
+(Anthropic, OpenAI, Ollama) — no extra packages needed.
 
 ## Configure an AI provider
 
 datasight needs an AI provider to translate your questions into SQL. **If you're
 choosing for the first time, start with Anthropic** — it's the default, the models are
-good, and you can get a key in about two minutes. GitHub Models is a free alternative
-if you have a GitHub account.
+good, and you can get a key in about two minutes.
 
 Run `datasight config init` to create a shared credentials file that every project on
 this machine will pick up automatically:
@@ -58,40 +57,17 @@ Alternatively, paste the key directly into a project's `.env` file instead.
     !!! note "Anthropic accounts require a payment method"
         New accounts come with trial credit, but you'll need to add a payment method
         before that runs out. If you'd rather skip billing entirely, see
-        **GitHub Models** below — it's free with just a GitHub account.
+        **Ollama** below — it runs models on your own hardware.
 
 === "OpenAI"
 
     ```bash
     LLM_PROVIDER=openai
     OPENAI_API_KEY=sk-...
-    OPENAI_MODEL=gpt-4o-mini
+    OPENAI_MODEL=gpt-6-luna
     ```
 
     For Azure OpenAI or a corporate gateway, also set `OPENAI_BASE_URL`.
-
-=== "GitHub Models (free tier)"
-
-    GitHub Models provides free access to GPT and other models using your GitHub
-    account — no billing setup required.
-
-    ```bash
-    LLM_PROVIDER=github
-    GITHUB_TOKEN=ghp_...
-    GITHUB_MODELS_MODEL=gpt-4o
-    ```
-
-    To get a `GITHUB_TOKEN`:
-
-    - **GitHub CLI (quickest):** run `gh auth token` and paste the output.
-    - **Personal access token:** go to GitHub → Settings → Developer settings →
-      Personal access tokens → Fine-grained tokens → Generate new token. Grant the
-      **Models: read** account permission. Classic tokens do not work.
-
-    !!! note "Free tier context limit"
-        GitHub Models caps requests at 8,000 tokens. Databases with more than ~20
-        tables can exceed this. If you hit "request too large" errors, see
-        [Limit schema sent to the LLM](../../project-setup/how-to/schema-config.md).
 
 === "Ollama (local, no API key)"
 

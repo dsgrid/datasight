@@ -8,6 +8,7 @@ import duckdb
 import pandas as pd
 import pytest
 
+from tests._llm_fakes import StreamFromCreate
 from datasight.llm import LLMResponse, TextBlock, ToolUseBlock, Usage
 from datasight.verify import (
     AmbiguityResult,
@@ -28,7 +29,7 @@ from datasight.verify import (
 # ---------------------------------------------------------------------------
 
 
-class FakeLLMClient:
+class FakeLLMClient(StreamFromCreate):
     """Scripted LLM that returns pre-programmed responses in sequence."""
 
     def __init__(self, responses: list[LLMResponse]):
@@ -370,7 +371,7 @@ async def test_run_single_verification_tool_error_recovers(run_sql):
 async def test_run_single_verification_outer_exception(monkeypatch):
     """An exception raised by the LLM client itself populates result.error."""
 
-    class Boom:
+    class Boom(StreamFromCreate):
         async def create_message(self, **kwargs):
             msg = "kaboom"
             raise RuntimeError(msg)

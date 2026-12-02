@@ -10,7 +10,7 @@
   const PROVIDER_LABELS: Record<string, string> = {
     anthropic: "Anthropic",
     ollama: "Ollama",
-    github: "GitHub Models",
+    openai: "OpenAI",
   };
 
   const llmLabel = $derived.by(() => {

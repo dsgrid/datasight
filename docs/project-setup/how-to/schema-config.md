@@ -5,8 +5,8 @@ LLM's system prompt — every table, every column, every data type. On small
 projects this is fine. On a database with hundreds of tables or tables with
 hundreds of columns, it becomes a problem:
 
-- The prompt blows past the model's context window (especially on free
-  tiers — see the GitHub Models warning below).
+- The prompt blows past the model's context window (especially on small
+  local models — see the warning below).
 - Even when it fits, large prompts are slower and more expensive per turn.
 - The LLM has a harder time picking the right table when 130 irrelevant ones
   are competing for attention.
@@ -145,29 +145,28 @@ your project directory.
 | Database has < 20 small tables | You don't need `schema.yaml`. |
 | Database has 50+ tables, but only a handful are relevant | List just those tables. |
 | A few tables have 50+ columns each | Add column filters for those tables. |
-| Using GitHub Models or another ~8k-token-limited backend | You almost certainly need this. See the warning below. |
+| Using a small local model with an 8K–32K-token context | You almost certainly need this. See the warning below. |
 | Prompt works but responses are slow or hallucinate tables | Try narrowing first — often a bigger quality win than a better model. |
 
-!!! warning "GitHub Models and the 8,000-token limit"
+!!! warning "Small context windows"
 
-    The free GitHub Models tier caps input+output tokens at **8,000 per
-    request**. The default datasight system prompt (instructions + tools +
-    conversation history) already takes 1,500–2,500 tokens before your
-    schema is added. That leaves roughly **5,500 tokens for schema +
-    question + SQL + results**.
+    Many local Ollama models have a context window of 8,000–32,000 tokens
+    (check the specific model). The default datasight system prompt
+    (instructions + tools + conversation history) already takes
+    1,500–2,500 tokens before your schema is added, and the rest has to
+    hold the schema, question, SQL and results.
 
     A table with 40 columns and reasonable names uses ~200–400 schema
-    tokens. **Twenty such tables are enough to break GitHub Models, with no
-    room left for the actual conversation.** 131 tables will fail every
-    time.
+    tokens. **On an 8K-token model, twenty such tables leave no room for
+    the actual conversation.** 131 tables will fail every time.
 
     If you see errors like `maximum context length exceeded` or
-    `request too large for gpt-4o-mini on tier free`, you have two options:
+    `request too large`, you have two options:
 
     1. **Use `schema.yaml` to limit the schema** (this page).
-    2. **Switch to a backend with a larger context window** — OpenAI
-       (128k), Anthropic (200k), or a local Ollama model (typically
-       8k–32k, check the specific model). See [Choosing an LLM](../../use/concepts/choosing-an-llm.md).
+    2. **Switch to a backend with a larger context window** — current
+       Anthropic and OpenAI models accept around 1M tokens. See
+       [Choosing an LLM](../../use/concepts/choosing-an-llm.md).
 
     Option 1 often improves answer quality regardless of model, so try it
     first.

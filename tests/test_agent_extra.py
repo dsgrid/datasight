@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
 from dataclasses import dataclass
 import json
 from typing import Any
@@ -9,6 +11,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
+from tests._llm_fakes import StreamFromCreate
 from datasight.agent import (
     _format_sql,
     coerce_dates,
@@ -16,10 +19,14 @@ from datasight.agent import (
     execute_tool,
     extract_suggestions,
     resolve_plotly_spec,
+    TextDelta,
+    ToolCalls,
+    TurnEnd,
     run_agent_loop,
+    run_agent_turn,
     split_traces_by_group,
 )
-from datasight.llm import LLMResponse, TextBlock, ToolUseBlock, Usage
+from datasight.llm import LLMResponse, TextBlock, ThinkingBlock, ToolUseBlock, Usage
 from datasight.runner import DuckDBRunner
 
 
@@ -211,7 +218,7 @@ async def test_execute_tool_visualize_chart_build_error(test_duckdb_path):
 
 
 @dataclass
-class _FakeLLMClient:
+class _FakeLLMClient(StreamFromCreate):
     """Fake LLM client: returns a scripted sequence of responses."""
 
     responses: list[LLMResponse]
@@ -299,8 +306,8 @@ async def test_run_agent_loop_cost_budget_counts_cache_tokens(test_duckdb_path):
     fake = _FakeLLMClient(
         responses=[
             LLMResponse(
-                content=[TextBlock(text="expensive")],
-                stop_reason="end_turn",
+                content=[ToolUseBlock(id="t1", name="run_sql", input={"sql": "SELECT 1"})],
+                stop_reason="tool_use",
                 usage=Usage(
                     input_tokens=0,
                     output_tokens=0,
@@ -318,7 +325,9 @@ async def test_run_agent_loop_cost_budget_counts_cache_tokens(test_duckdb_path):
         max_cost_usd=1.0,
     )
     runner.close()
+    # The budget stops the turn before the requested tool runs.
     assert "exceeded" in result.text
+    assert result.tool_results == []
     assert result.total_cache_creation_input_tokens == 1_000_000
 
 
@@ -369,3 +378,197 @@ async def test_execute_sql_with_validation_rejects_empty_sql(bad_sql):
     assert "empty" in result.error.lower()
     assert result.df is None
     assert result.validation_status == "not_run"
+
+
+# ---------------------------------------------------------------------------
+# run_agent_turn: streaming, history, early stops
+# ---------------------------------------------------------------------------
+
+
+class _ChunkedLLM:
+    """Streams each scripted response's text in the given chunks."""
+
+    def __init__(self, scripted: list[tuple[list[str], LLMResponse]]) -> None:
+        self.scripted = scripted
+        self.sent: list[list[dict[str, Any]]] = []
+
+    async def stream_message(self, **kwargs: Any):
+        self.sent.append(copy.deepcopy(kwargs["messages"]))
+        chunks, response = self.scripted.pop(0)
+        for chunk in chunks:
+            yield chunk
+        yield response
+
+    async def create_message(self, **kwargs: Any) -> LLMResponse:
+        raise NotImplementedError
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def _events(llm: Any, messages: list[dict[str, Any]], **kwargs: Any) -> list[Any]:
+    events = []
+    async for event in run_agent_turn(
+        llm_client=llm, model="m", system_prompt="p", messages=messages, tools=[], **kwargs
+    ):
+        if isinstance(event, ToolCalls):
+            event.results.extend("42" for _ in event.calls)
+        events.append(event)
+    return events
+
+
+async def test_agent_turn_never_streams_the_suggestions_section():
+    text = 'Coal fell 5%.\n---\n["By state?", "By month?"]'
+    llm = _ChunkedLLM(
+        [(["Coal fell 5%.\n-", '--\n["By st', 'ate?", "By month?"]'], _response(text))]
+    )
+    events = await _events(llm, [{"role": "user", "content": "q"}])
+
+    streamed = "".join(e.text for e in events if isinstance(e, TextDelta))
+    end = events[-1]
+    assert streamed == "Coal fell 5%."
+    assert isinstance(end, TurnEnd)
+    assert end.text == "Coal fell 5%."
+    assert end.suggestions == ["By state?", "By month?"]
+
+
+async def test_agent_turn_flushes_text_that_only_looks_like_the_marker():
+    text = "Generation by fuel:\n---\nno suggestions here"
+    llm = _ChunkedLLM([([text], _response(text))])
+    events = await _events(llm, [{"role": "user", "content": "q"}])
+    assert "".join(e.text for e in events if isinstance(e, TextDelta)) == text
+
+
+async def test_agent_turn_history_is_append_only_with_thinking_blocks():
+    """Each response goes into history exactly as returned, thinking blocks
+    included, so the next call replays them unchanged."""
+    thinking = {"type": "thinking", "thinking": "", "signature": "sig"}
+    final = 'Done.\n---\n["Next?"]'
+    llm = _ChunkedLLM(
+        [
+            (
+                [],
+                LLMResponse(
+                    content=[
+                        ThinkingBlock(raw=thinking),
+                        ToolUseBlock(id="t1", name="run_sql", input={"sql": "S"}),
+                    ],
+                    stop_reason="tool_use",
+                ),
+            ),
+            ([final], _response(final, thinking=thinking)),
+        ]
+    )
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    await _events(llm, messages)
+
+    assert messages[1] == {
+        "role": "assistant",
+        "content": [
+            thinking,
+            {"type": "tool_use", "id": "t1", "name": "run_sql", "input": {"sql": "S"}},
+        ],
+    }
+    assert messages[2] == {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "42"}],
+    }
+    # The final answer is stored whole: suggestions are only stripped for display.
+    assert messages[3] == {
+        "role": "assistant",
+        "content": [thinking, {"type": "text", "text": final}],
+    }
+    # The second call saw the first call's thinking block unchanged.
+    assert llm.sent[1][1]["content"][0] == thinking
+
+
+async def test_agent_turn_max_tokens_drops_half_written_tool_calls():
+    llm = _ChunkedLLM(
+        [
+            (
+                ["Let me"],
+                LLMResponse(
+                    content=[
+                        TextBlock(text="Let me"),
+                        ToolUseBlock(id="t1", name="run_sql", input={}),
+                    ],
+                    stop_reason="max_tokens",
+                ),
+            )
+        ]
+    )
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    events = await _events(llm, messages, max_tokens=50)
+
+    end = events[-1]
+    assert end.reason == "max_tokens"
+    assert end.text == "Let me"
+    assert "50-token" in end.notice
+    # No tool_use without a tool_result in history.
+    assert [b["type"] for b in messages[-1]["content"]] == ["text", "text"]
+
+
+async def test_agent_turn_cancel_records_results_then_stops():
+    llm = _ChunkedLLM(
+        [
+            (
+                [],
+                LLMResponse(
+                    content=[ToolUseBlock(id="t1", name="run_sql", input={"sql": "S"})],
+                    stop_reason="tool_use",
+                ),
+            )
+        ]
+    )
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    events = []
+    async for event in run_agent_turn(
+        llm_client=llm, model="m", system_prompt="p", messages=messages, tools=[]
+    ):
+        if isinstance(event, ToolCalls):
+            event.cancelled = True
+        events.append(event)
+
+    assert not any(isinstance(e, TurnEnd) for e in events)
+    assert messages[-1]["content"] == [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "Tool was not run."}
+    ]
+
+
+async def test_agent_turn_refusal_ends_with_notice():
+    llm = _ChunkedLLM([([], LLMResponse(content=[], stop_reason="refusal"))])
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    events = await _events(llm, messages)
+    assert events[-1].reason == "refusal"
+    assert "declined" in events[-1].notice
+    assert messages[-1]["role"] == "assistant"
+
+
+def _response(text: str, thinking: dict[str, Any] | None = None) -> LLMResponse:
+    content: list[Any] = [ThinkingBlock(raw=thinking)] if thinking else []
+    return LLMResponse(content=[*content, TextBlock(text=text)], stop_reason="end_turn")
+
+
+async def test_agent_turn_records_results_when_consumer_raises():
+    llm = _ChunkedLLM(
+        [
+            (
+                [],
+                LLMResponse(
+                    content=[ToolUseBlock(id="t1", name="run_sql", input={"sql": "S"})],
+                    stop_reason="tool_use",
+                ),
+            )
+        ]
+    )
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    turn = run_agent_turn(
+        llm_client=llm, model="m", system_prompt="p", messages=messages, tools=[]
+    )
+    with pytest.raises(RuntimeError):
+        async with contextlib.aclosing(turn):
+            async for event in turn:
+                if isinstance(event, ToolCalls):
+                    msg = "tool crashed"
+                    raise RuntimeError(msg)
+    assert messages[-1]["content"][0]["tool_use_id"] == "t1"

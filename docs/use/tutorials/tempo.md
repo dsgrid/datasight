@@ -63,7 +63,7 @@ Edit `.env` and add your Anthropic key:
 ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-Using GitHub Models or Ollama instead? See
+Using OpenAI or Ollama instead? See
 [Set up a project](../../project-setup/tutorials/set-up-project.md#configure) for alternative
 configurations.
 

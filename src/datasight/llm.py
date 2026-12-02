@@ -2,34 +2,35 @@
 LLM client abstraction for datasight.
 
 Provides a common async interface for interacting with different LLM providers
-(Anthropic, OpenAI, GitHub Models, Ollama) with tool-use support.
+(Anthropic, OpenAI, Ollama) with tool-use support.
 
-Streaming note
---------------
-The ``LLMClient`` Protocol only defines non-streaming ``create_message``.
-All callers — including the web UI's SSE path in ``datasight.web.app`` —
-drive the agent loop through ``create_message`` and emit SSE events around
-whole responses. Adding true token-level streaming would require
-per-backend streaming adapters added to the Protocol; until then,
-``create_message`` is the contract every provider implements.
+Every client implements ``stream_message``, which yields text deltas as the
+model writes them and ends with one ``LLMResponse``; ``create_message``
+drains that stream for callers that only want the final response.
+
+Conversation history is kept in Anthropic's message format. Reasoning
+blocks (Anthropic thinking blocks, OpenAI reasoning items) are stored as the
+provider returned them and sent back only to that provider.
+
+Retries of connection errors, 429s and 5xx responses are left to the
+provider SDKs, which back off and honor ``retry-after``.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
 import anthropic
+import openai
 from anthropic.types import MessageParam, TextBlockParam, ToolUnionParam
 from loguru import logger
-from openai.types.chat import (
-    ChatCompletionMessageFunctionToolCall,
-    ChatCompletionMessageParam,
-    ChatCompletionToolUnionParam,
-)
+from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolUnionParam
+from openai.types.responses import Response
 
 from datasight.exceptions import (
     ConfigurationError,
@@ -40,11 +41,8 @@ from datasight.exceptions import (
 # Default timeout for LLM API calls (seconds).
 DEFAULT_LLM_TIMEOUT: float = 120.0
 
-# Retry configuration for transient LLM failures. ``DEFAULT_MAX_ATTEMPTS``
-# is the total call budget (one initial call + up to N-1 retries), not the
-# number of retries after the first failure.
-DEFAULT_MAX_ATTEMPTS: int = 3
-DEFAULT_RETRY_BASE_DELAY: float = 1.0  # seconds, doubled each retry
+# Retries the SDKs make after a connection error, 429 or 5xx response.
+DEFAULT_MAX_RETRIES: int = 2
 
 
 # Phrases and error codes each provider uses for "your prompt blew through the
@@ -118,14 +116,27 @@ class ToolUseBlock:
 
 
 @dataclass
+class ThinkingBlock:
+    """Model reasoning that must go back, unchanged, to the provider that wrote it.
+
+    ``raw`` is the provider's own block: an Anthropic ``thinking`` or
+    ``redacted_thinking`` block, or an OpenAI Responses ``reasoning`` item.
+    Current Claude models reject a tool-use turn whose thinking blocks were
+    dropped or edited, and OpenAI reasoning models continue from their earlier
+    reasoning when the item comes back.
+    """
+
+    raw: dict[str, Any]
+
+
+@dataclass
 class Usage:
     """Token usage statistics from an LLM response.
 
-    ``elapsed_seconds`` is wall-clock time for the API call, measured
-    client-side. It is the only available timing signal for providers whose
-    response payloads omit native timing fields (Ollama's OpenAI-compatible
-    endpoint, for example). Includes prefill + decode + network; callers
-    that want a clean decode rate should probe the model directly.
+    ``input_tokens`` excludes cached tokens, which are counted in the two
+    ``cache_*`` fields (Anthropic's convention; OpenAI's totals are split to
+    match). ``elapsed_seconds`` is wall-clock time for the API call, measured
+    client-side: prefill + decode + network.
     """
 
     input_tokens: int = 0
@@ -135,44 +146,32 @@ class Usage:
     elapsed_seconds: float = 0.0
 
 
-@dataclass
-class CallStats:
-    """Per-call LLM client telemetry that isn't token usage."""
-
-    retries_performed: int = 0
-
-
 # Stop reasons surfaced to callers. Backends normalize provider-specific
 # values into this set. ``max_tokens`` means the model hit the output budget
-# mid-answer and the response is almost certainly truncated.
-StopReason = str  # one of: "end_turn", "tool_use", "max_tokens"
+# mid-answer and the response is almost certainly truncated. ``refusal``
+# means the provider's safety classifier declined the request.
+StopReason = str  # one of: "end_turn", "tool_use", "max_tokens", "refusal"
+
+ContentBlock = TextBlock | ToolUseBlock | ThinkingBlock
 
 
 @dataclass
 class LLMResponse:
     """Response from an LLM API call."""
 
-    content: list[TextBlock | ToolUseBlock]
+    content: list[ContentBlock]
     stop_reason: StopReason
     usage: Usage = field(default_factory=Usage)
-    call_stats: CallStats = field(default_factory=CallStats)
 
 
-ContentBlock = TextBlock | ToolUseBlock
+# Content-block types that hold model reasoning, by provider.
+_ANTHROPIC_REASONING_TYPES = frozenset({"thinking", "redacted_thinking"})
+_OPENAI_REASONING_TYPES = frozenset({"reasoning"})
+REASONING_BLOCK_TYPES = _ANTHROPIC_REASONING_TYPES | _OPENAI_REASONING_TYPES
 
 
 def serialize_content(content: list[ContentBlock]) -> list[dict[str, Any]]:
-    """Serialize content blocks to Anthropic-style dicts for message history.
-
-    Parameters
-    ----------
-    content:
-        List of TextBlock or ToolUseBlock instances.
-
-    Returns
-    -------
-    List of serialized content block dictionaries.
-    """
+    """Serialize content blocks to Anthropic-style dicts for message history."""
     serialized: list[dict[str, Any]] = []
     for block in content:
         if isinstance(block, TextBlock):
@@ -186,11 +185,93 @@ def serialize_content(content: list[ContentBlock]) -> list[dict[str, Any]]:
                     "input": block.input,
                 }
             )
+        else:
+            serialized.append(dict(block.raw))
     return serialized
+
+
+def drop_blocks(messages: list[dict[str, Any]], types: frozenset[str]) -> list[dict[str, Any]]:
+    """Return ``messages`` without content blocks of the given ``types``.
+
+    Messages that hold none of them are passed through as the same objects.
+    """
+
+    def keep(block: Any) -> bool:
+        return not (isinstance(block, dict) and block.get("type") in types)
+
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg["content"]
+        if isinstance(content, list) and not all(keep(b) for b in content):
+            msg = {**msg, "content": [b for b in content if keep(b)]}
+        out.append(msg)
+    return out
+
+
+def _parse_tool_args(raw: str | None) -> dict[str, Any]:
+    """Parse a JSON tool-argument string; anything unparseable becomes ``{}``."""
+    try:
+        args = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        logger.warning(f"Failed to parse tool arguments: {raw}")
+        return {}
+    return args if isinstance(args, dict) else {}
+
+
+@contextmanager
+def _translate_errors(sdk: Any, label: str, key_hint: str) -> Iterator[None]:
+    """Map an SDK's exceptions onto datasight's.
+
+    ``sdk`` is the ``anthropic`` or ``openai`` module; both expose the same
+    exception names. The SDKs have already retried connection errors, 429s and
+    5xx responses by the time one of these reaches us.
+    """
+    try:
+        yield
+    except sdk.AuthenticationError as e:
+        msg = f"{label} authentication failed — check {key_hint}: {e}"
+        raise ConfigurationError(msg) from e
+    except sdk.APITimeoutError as e:
+        msg = f"{label} request timed out: {e}. Raise LLM_TIMEOUT or try a smaller model."
+        raise LLMConnectionError(msg) from e
+    except sdk.APIConnectionError as e:
+        msg = f"Failed to connect to {label} API: {e}"
+        raise LLMConnectionError(msg) from e
+    except sdk.APIStatusError as e:
+        raise LLMResponseError(_augment_if_context_overflow(f"{label} API error: {e}")) from e
+
+
+async def _final_response(stream: AsyncIterator[str | LLMResponse]) -> LLMResponse:
+    """Drain a ``stream_message`` iterator and return its ``LLMResponse``."""
+    response: LLMResponse | None = None
+    async for item in stream:
+        if isinstance(item, LLMResponse):
+            response = item
+    if response is None:
+        msg = "LLM stream ended without a response"
+        raise LLMResponseError(msg)
+    return response
 
 
 class LLMClient(Protocol):
     """Protocol for LLM backends."""
+
+    def stream_message(
+        self,
+        *,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        max_tokens: int,
+    ) -> AsyncIterator[str | LLMResponse]:
+        """Stream a response: text deltas (``str``) as they arrive, then one ``LLMResponse``.
+
+        ``messages`` is the conversation history in Anthropic's format and
+        ``tools`` are Anthropic-style tool definitions; each backend converts
+        them for its own API.
+        """
+        ...
 
     async def create_message(
         self,
@@ -201,25 +282,7 @@ class LLMClient(Protocol):
         tools: list[dict[str, Any]],
         max_tokens: int,
     ) -> LLMResponse:
-        """Create a message with the LLM.
-
-        Parameters
-        ----------
-        model:
-            Model name to use.
-        system:
-            System prompt.
-        messages:
-            Conversation history.
-        tools:
-            Available tool definitions.
-        max_tokens:
-            Maximum tokens in response.
-
-        Returns
-        -------
-        LLMResponse with content blocks and usage statistics.
-        """
+        """Return the complete response (``stream_message`` without the deltas)."""
         ...
 
     async def aclose(self) -> None:
@@ -239,7 +302,7 @@ class LLMClient(Protocol):
 
 
 class AnthropicLLMClient:
-    """LLM client backed by the Anthropic API."""
+    """LLM client backed by the Anthropic Messages API."""
 
     def __init__(
         self,
@@ -247,30 +310,59 @@ class AnthropicLLMClient:
         base_url: str | None = None,
         timeout: float = DEFAULT_LLM_TIMEOUT,
     ):
-        """Initialize the Anthropic client.
+        self._client = anthropic.AsyncAnthropic(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout,
+            max_retries=DEFAULT_MAX_RETRIES,
+        )
 
-        Parameters
-        ----------
-        api_key:
-            Anthropic API key.
-        base_url:
-            Optional custom base URL for the API.
-        timeout:
-            Request timeout in seconds.
-        """
-        kwargs: dict[str, Any] = {
-            "api_key": api_key,
-            "timeout": timeout,
-        }
-        if base_url:
-            kwargs["base_url"] = base_url
-        # ``AsyncAnthropic.__init__`` does argument validation but no network
-        # IO, so there is no transient failure to guard against here. Any
-        # ``AnthropicError`` raised would be a config problem (e.g. bad
-        # api_key shape) and propagates directly to the caller.
-        self._client = anthropic.AsyncAnthropic(**kwargs)
+    async def stream_message(
+        self,
+        *,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        max_tokens: int,
+    ) -> AsyncIterator[str | LLMResponse]:
+        """Stream a response from the Anthropic API."""
+        # Cache breakpoints: the last tool (covers every tool), the system
+        # prompt, and the top-level ``cache_control``, which marks the end of
+        # the conversation so each call in a multi-step turn reads the
+        # previous calls from cache.
+        #
+        # Tool ORDER is load-bearing: the prompt cache keys off the exact
+        # serialized prefix, so callers must pass tools in a stable order.
+        # Shallow-copy each tool dict so stamping cache_control doesn't
+        # mutate the caller's list.
+        cached_tools: list[dict[str, Any]] = [dict(t) for t in tools]
+        if cached_tools:
+            cached_tools[-1]["cache_control"] = {"type": "ephemeral"}
+        # No ``temperature``: current Claude models reject any non-default value.
+        t0 = time.monotonic()
+        with _translate_errors(anthropic, "Anthropic", "ANTHROPIC_API_KEY"):
+            async with self._client.messages.stream(
+                model=model,
+                max_tokens=max_tokens,
+                system=[
+                    cast(
+                        TextBlockParam,
+                        {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}},
+                    )
+                ],
+                tools=cast("list[ToolUnionParam]", cached_tools),
+                messages=cast(
+                    "list[MessageParam]", drop_blocks(messages, _OPENAI_REASONING_TYPES)
+                ),
+                cache_control={"type": "ephemeral"},
+            ) as stream:
+                async for text in stream.text_stream:
+                    yield text
+                message = await stream.get_final_message()
+        yield _anthropic_response(message, time.monotonic() - t0)
 
-    async def create_message(  # noqa: C901
+    async def create_message(
         self,
         *,
         model: str,
@@ -279,141 +371,11 @@ class AnthropicLLMClient:
         tools: list[dict[str, Any]],
         max_tokens: int,
     ) -> LLMResponse:
-        """Create a message using the Anthropic API with retries."""
-        # Mark the last tool with cache_control so the full tools array is
-        # cached alongside the system prompt. A single breakpoint at the end
-        # covers everything before it in order (tools + system).
-        #
-        # Tool ORDER is load-bearing: Anthropic's prompt cache keys off the
-        # exact serialized prefix, so callers must pass tools in a stable
-        # order across turns or we silently lose the cache hit. Shallow-copy
-        # each tool dict so stamping cache_control here doesn't mutate the
-        # caller's list; we only add a top-level key, so sharing nested
-        # structures like input_schema is safe.
-        cached_tools: list[dict[str, Any]] = [dict(t) for t in tools]
-        if cached_tools:
-            cached_tools[-1]["cache_control"] = {"type": "ephemeral"}
-        anthropic_tools = cast("list[ToolUnionParam]", cached_tools)
-        anthropic_messages = cast("list[MessageParam]", messages)
-        anthropic_system = [
-            cast(
-                TextBlockParam,
-                {
-                    "type": "text",
-                    "text": system,
-                    "cache_control": {"type": "ephemeral"},
-                },
+        """Return the complete response from the Anthropic API."""
+        return await _final_response(
+            self.stream_message(
+                model=model, system=system, messages=messages, tools=tools, max_tokens=max_tokens
             )
-        ]
-
-        response = None
-        retries = 0
-        elapsed_seconds = 0.0
-        for attempt in range(DEFAULT_MAX_ATTEMPTS):
-            is_last = attempt == DEFAULT_MAX_ATTEMPTS - 1
-            try:
-                # Wall-clock the actual API call; this is the only timing
-                # signal available across all providers since their response
-                # payloads don't expose per-call timing uniformly.
-                _t0 = time.monotonic()
-                response = await self._client.messages.create(
-                    model=model,
-                    max_tokens=max_tokens,
-                    temperature=0,
-                    system=anthropic_system,
-                    tools=anthropic_tools,
-                    messages=anthropic_messages,
-                )
-                elapsed_seconds = time.monotonic() - _t0
-                break
-            except anthropic.AuthenticationError as e:
-                # Auth failures are a configuration problem, not a transient
-                # API error — retrying won't fix a missing/invalid key.
-                logger.exception("Anthropic authentication error")
-                msg = f"Anthropic authentication failed — check ANTHROPIC_API_KEY: {e}"
-                raise ConfigurationError(msg) from e
-            except anthropic.APIConnectionError as e:
-                if is_last:
-                    logger.exception("Anthropic connection error (final attempt)")
-                    msg = f"Failed to connect to Anthropic API: {e}"
-                    raise LLMConnectionError(msg) from e
-                retries += 1
-                delay = DEFAULT_RETRY_BASE_DELAY * (2**attempt)
-                logger.warning(
-                    f"Anthropic connection error "
-                    f"(attempt {attempt + 1}/{DEFAULT_MAX_ATTEMPTS}), "
-                    f"retrying in {delay:.1f}s: {e}"
-                )
-                await asyncio.sleep(delay)
-            except anthropic.RateLimitError as e:
-                if is_last:
-                    logger.exception("Anthropic rate limit error (final attempt)")
-                    msg = f"Anthropic rate limit exceeded: {e}"
-                    raise LLMResponseError(msg) from e
-                retries += 1
-                delay = DEFAULT_RETRY_BASE_DELAY * (2**attempt)
-                logger.warning(
-                    f"Anthropic rate limit "
-                    f"(attempt {attempt + 1}/{DEFAULT_MAX_ATTEMPTS}), "
-                    f"retrying in {delay:.1f}s"
-                )
-                await asyncio.sleep(delay)
-            except anthropic.InternalServerError as e:
-                if is_last:
-                    logger.exception("Anthropic 5xx error (final attempt)")
-                    msg = f"Anthropic API error: {e}"
-                    raise LLMResponseError(msg) from e
-                retries += 1
-                delay = DEFAULT_RETRY_BASE_DELAY * (2**attempt)
-                logger.warning(
-                    f"Anthropic server error "
-                    f"(attempt {attempt + 1}/{DEFAULT_MAX_ATTEMPTS}), "
-                    f"retrying in {delay:.1f}s: {e}"
-                )
-                await asyncio.sleep(delay)
-            except anthropic.APIStatusError as e:
-                logger.exception("Anthropic API error")
-                raise LLMResponseError(
-                    _augment_if_context_overflow(f"Anthropic API error: {e}")
-                ) from e
-
-        if response is None:
-            msg = "Anthropic client exhausted retries without returning a response"
-            raise LLMResponseError(msg)
-
-        content: list[ContentBlock] = []
-        for block in response.content:
-            if isinstance(block, anthropic.types.TextBlock):
-                content.append(TextBlock(text=block.text))
-            elif isinstance(block, anthropic.types.ToolUseBlock):
-                content.append(
-                    ToolUseBlock(
-                        id=block.id,
-                        name=block.name,
-                        input=block.input,
-                    )
-                )
-
-        match response.stop_reason:
-            case "tool_use":
-                stop: StopReason = "tool_use"
-            case "max_tokens":
-                stop = "max_tokens"
-            case _:
-                stop = "end_turn"
-        usage = Usage(
-            input_tokens=response.usage.input_tokens,
-            output_tokens=response.usage.output_tokens,
-            cache_creation_input_tokens=getattr(response.usage, "cache_creation_input_tokens", 0)
-            or 0,
-            cache_read_input_tokens=getattr(response.usage, "cache_read_input_tokens", 0) or 0,
-            elapsed_seconds=elapsed_seconds,
-        )
-        return LLMResponse(
-            content=content,
-            stop_reason=stop,
-            usage=usage,
-            call_stats=CallStats(retries_performed=retries),
         )
 
     async def aclose(self) -> None:
@@ -421,8 +383,37 @@ class AnthropicLLMClient:
         await self._client.close()
 
 
+def _anthropic_response(message: anthropic.types.Message, elapsed: float) -> LLMResponse:
+    content: list[ContentBlock] = []
+    for block in message.content:
+        if block.type == "text":
+            content.append(TextBlock(text=block.text))
+        elif block.type == "tool_use":
+            content.append(ToolUseBlock(id=block.id, name=block.name, input=dict(block.input)))
+        elif block.type in _ANTHROPIC_REASONING_TYPES:
+            content.append(ThinkingBlock(raw=block.model_dump(exclude_none=True)))
+
+    stop: StopReason = (
+        message.stop_reason
+        if message.stop_reason in ("tool_use", "max_tokens", "refusal")
+        else "end_turn"
+    )
+    usage = message.usage
+    return LLMResponse(
+        content=content,
+        stop_reason=stop,
+        usage=Usage(
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cache_creation_input_tokens=usage.cache_creation_input_tokens or 0,
+            cache_read_input_tokens=usage.cache_read_input_tokens or 0,
+            elapsed_seconds=elapsed,
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
-# Ollama (OpenAI-compatible) implementation
+# Ollama implementation (OpenAI Chat Completions)
 # ---------------------------------------------------------------------------
 
 
@@ -430,10 +421,10 @@ def _stringify_tool_result_content(raw: Any) -> str:
     """Coerce an Anthropic-style ``tool_result.content`` payload to a string.
 
     Anthropic allows ``tool_result.content`` to be either a string or a list
-    of content blocks (text, image, etc.). The OpenAI chat ``tool`` message
-    only accepts a string, so list-shaped payloads are flattened: text
-    blocks are concatenated, and anything else is JSON-serialized so we
-    don't silently drop information downstream.
+    of content blocks (text, image, etc.). OpenAI tool outputs only accept a
+    string, so list-shaped payloads are flattened: text blocks are
+    concatenated, and anything else is JSON-serialized so we don't silently
+    drop information downstream.
     """
     if raw is None:
         return ""
@@ -470,7 +461,11 @@ def _convert_tools_to_openai(tools: list[dict[str, Any]]) -> list[dict[str, Any]
 def _convert_messages_to_openai(  # noqa: C901
     system: str, messages: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Convert Anthropic message format to OpenAI chat format."""
+    """Convert Anthropic message format to OpenAI chat format.
+
+    Reasoning blocks are dropped: they only mean something to the provider
+    that wrote them.
+    """
     out: list[dict[str, Any]] = [{"role": "system", "content": system}]
 
     for msg in messages:
@@ -533,7 +528,7 @@ def _convert_messages_to_openai(  # noqa: C901
                             },
                         }
                     )
-                else:
+                elif block_type not in REASONING_BLOCK_TYPES:
                     logger.debug(
                         f"Skipping unexpected assistant content block type: {block_type!r}"
                     )
@@ -550,49 +545,101 @@ def _convert_messages_to_openai(  # noqa: C901
     return out
 
 
-class _OpenAICompatibleClient:
-    """Base class for LLM clients using OpenAI-compatible APIs."""
-
-    # Subclasses set this to ``False`` to treat ``APITimeoutError`` as a
-    # fatal ``LLMConnectionError`` instead of retrying it. Default keeps the
-    # historical retry-on-timeout behavior for hosted backends (OpenAI,
-    # GitHub Models) where a timeout usually means a transient network
-    # hiccup. See ``OllamaLLMClient`` for the opposite trade-off.
-    _retry_on_timeout: bool = True
+class OllamaLLMClient:
+    """LLM client backed by Ollama's OpenAI-compatible Chat Completions API."""
 
     def __init__(
-        self, base_url: str, api_key: str = "ollama", timeout: float = DEFAULT_LLM_TIMEOUT
+        self,
+        base_url: str = "http://localhost:11434/v1",
+        timeout: float = DEFAULT_LLM_TIMEOUT,
     ):
-        """Initialize the OpenAI-compatible client.
+        # No retries. A timeout from a local model means "this model is slow
+        # on this prompt", and a connection error means the server isn't
+        # running; retrying makes the user wait longer for the same failure.
+        self._client = openai.AsyncOpenAI(
+            base_url=base_url, api_key="ollama", timeout=timeout, max_retries=0
+        )
 
-        Parameters
-        ----------
-        base_url:
-            Base URL for the API.
-        api_key:
-            API key (defaults to "ollama" for local Ollama).
-        timeout:
-            Request timeout in seconds.
-        """
-        try:
-            import openai
-            from openai import AsyncOpenAI
-        except ImportError as e:
-            msg = (
-                "The 'openai' package is required for this provider. "
-                "Install it with: pip install openai"
+    async def stream_message(  # noqa: C901
+        self,
+        *,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        max_tokens: int,
+    ) -> AsyncIterator[str | LLMResponse]:
+        """Stream a response from Ollama."""
+        text_parts: list[str] = []
+        # Tool calls arrive in fragments keyed by index: id and name first,
+        # then the JSON arguments in pieces.
+        calls: dict[int, dict[str, str]] = {}
+        finish: str | None = None
+        usage = None
+        t0 = time.monotonic()
+        with _translate_errors(openai, "Ollama", "the API key for this provider"):
+            stream = await self._client.chat.completions.create(
+                model=model,
+                messages=cast(
+                    "list[ChatCompletionMessageParam]",
+                    _convert_messages_to_openai(system, messages),
+                ),
+                tools=cast("list[ChatCompletionToolUnionParam]", _convert_tools_to_openai(tools))
+                if tools
+                else openai.omit,
+                max_tokens=max_tokens,
+                temperature=0,
+                stream=True,
+                stream_options={"include_usage": True},
             )
-            raise ImportError(msg) from e
-        # Stash typed exception classes so the retry loop can catch them
-        # without repeating the lazy import on every attempt.
-        self._openai = openai
-        try:
-            self._client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout)
-        except openai.OpenAIError as e:
-            msg = f"Failed to initialize OpenAI client: {e}"
-            raise LLMConnectionError(msg) from e
+            async for chunk in stream:
+                if chunk.usage:
+                    usage = chunk.usage
+                for choice in chunk.choices:
+                    delta = choice.delta
+                    if delta.content:
+                        text_parts.append(delta.content)
+                        yield delta.content
+                    for tc in delta.tool_calls or []:
+                        # Ollama sends each call whole and may omit the index.
+                        index = tc.index if tc.index is not None else len(calls)
+                        call = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                        call["id"] = tc.id or call["id"]
+                        if tc.function:
+                            call["name"] += tc.function.name or ""
+                            call["arguments"] += tc.function.arguments or ""
+                    finish = choice.finish_reason or finish
+        elapsed = time.monotonic() - t0
 
-    async def create_message(  # noqa: C901
+        content: list[ContentBlock] = []
+        if text_parts:
+            content.append(TextBlock(text="".join(text_parts)))
+        for call in calls.values():
+            content.append(
+                ToolUseBlock(
+                    id=call["id"], name=call["name"], input=_parse_tool_args(call["arguments"])
+                )
+            )
+        # ``finish_reason == "length"`` outranks ``tool_use``: a truncated
+        # tool call has half its arguments, so surface max_tokens and let the
+        # agent show the truncation notice instead of running a broken call.
+        if finish == "length":
+            stop: StopReason = "max_tokens"
+        elif calls:
+            stop = "tool_use"
+        else:
+            stop = "end_turn"
+        yield LLMResponse(
+            content=content,
+            stop_reason=stop,
+            usage=Usage(
+                input_tokens=usage.prompt_tokens if usage else 0,
+                output_tokens=usage.completion_tokens if usage else 0,
+                elapsed_seconds=elapsed,
+            ),
+        )
+
+    async def create_message(
         self,
         *,
         model: str,
@@ -601,167 +648,11 @@ class _OpenAICompatibleClient:
         tools: list[dict[str, Any]],
         max_tokens: int,
     ) -> LLMResponse:
-        """Create a message using the OpenAI-compatible API with retries."""
-        openai_messages = cast(
-            "list[ChatCompletionMessageParam]",
-            _convert_messages_to_openai(system, messages),
-        )
-        openai_tools = cast(
-            "list[ChatCompletionToolUnionParam]",
-            _convert_tools_to_openai(tools),
-        )
-
-        oa = self._openai
-
-        response = None
-        retries = 0
-        elapsed_seconds = 0.0
-        for attempt in range(DEFAULT_MAX_ATTEMPTS):
-            is_last = attempt == DEFAULT_MAX_ATTEMPTS - 1
-            try:
-                _t0 = time.monotonic()
-                if openai_tools:
-                    response = await self._client.chat.completions.create(
-                        model=model,
-                        messages=openai_messages,
-                        tools=openai_tools,
-                        max_tokens=max_tokens,
-                        temperature=0,
-                    )
-                else:
-                    response = await self._client.chat.completions.create(
-                        model=model,
-                        messages=openai_messages,
-                        max_tokens=max_tokens,
-                        temperature=0,
-                    )
-                elapsed_seconds = time.monotonic() - _t0
-                break
-            except oa.AuthenticationError as e:
-                # Auth failures are a configuration problem — don't retry.
-                # AuthenticationError is a subclass of APIStatusError so this
-                # branch must come before the generic status-error branch.
-                logger.exception("OpenAI-compatible authentication error")
-                msg = f"Authentication failed — check the API key for this provider: {e}"
-                raise ConfigurationError(msg) from e
-            except oa.APITimeoutError as e:
-                # ``APITimeoutError`` is a subclass of ``APIConnectionError``,
-                # so this specific branch must come first when subclasses
-                # disable timeout retries (e.g. Ollama, where a local model
-                # that's slow on this call will also be slow on the retry).
-                if is_last or not self._retry_on_timeout:
-                    logger.exception("OpenAI-compatible API timeout (final attempt)")
-                    msg = f"API request timed out: {e}"
-                    raise LLMConnectionError(msg) from e
-                retries += 1
-                delay = DEFAULT_RETRY_BASE_DELAY * (2**attempt)
-                logger.warning(
-                    f"OpenAI-compatible API timeout "
-                    f"(attempt {attempt + 1}/{DEFAULT_MAX_ATTEMPTS}), "
-                    f"retrying in {delay:.1f}s: {e}"
-                )
-                await asyncio.sleep(delay)
-            except oa.APIConnectionError as e:
-                if is_last:
-                    logger.exception("OpenAI-compatible connection error (final attempt)")
-                    msg = f"API request failed: {e}"
-                    raise LLMConnectionError(msg) from e
-                retries += 1
-                delay = DEFAULT_RETRY_BASE_DELAY * (2**attempt)
-                logger.warning(
-                    f"OpenAI-compatible connection error "
-                    f"(attempt {attempt + 1}/{DEFAULT_MAX_ATTEMPTS}), "
-                    f"retrying in {delay:.1f}s: {e}"
-                )
-                await asyncio.sleep(delay)
-            except oa.RateLimitError as e:
-                if is_last:
-                    logger.exception("OpenAI-compatible rate limit (final attempt)")
-                    msg = f"API rate limit exceeded: {e}"
-                    raise LLMResponseError(msg) from e
-                retries += 1
-                delay = DEFAULT_RETRY_BASE_DELAY * (2**attempt)
-                logger.warning(
-                    f"OpenAI-compatible rate limit "
-                    f"(attempt {attempt + 1}/{DEFAULT_MAX_ATTEMPTS}), "
-                    f"retrying in {delay:.1f}s"
-                )
-                await asyncio.sleep(delay)
-            except oa.InternalServerError as e:
-                if is_last:
-                    logger.exception("OpenAI-compatible 5xx error (final attempt)")
-                    msg = f"API server error: {e}"
-                    raise LLMResponseError(msg) from e
-                retries += 1
-                delay = DEFAULT_RETRY_BASE_DELAY * (2**attempt)
-                logger.warning(
-                    f"OpenAI-compatible server error "
-                    f"(attempt {attempt + 1}/{DEFAULT_MAX_ATTEMPTS}), "
-                    f"retrying in {delay:.1f}s: {e}"
-                )
-                await asyncio.sleep(delay)
-            except oa.APIStatusError as e:
-                logger.exception("OpenAI-compatible API error")
-                raise LLMResponseError(_augment_if_context_overflow(f"API error: {e}")) from e
-
-        if response is None:
-            msg = "OpenAI-compatible client exhausted retries without returning a response"
-            raise LLMResponseError(msg)
-
-        choice = response.choices[0]
-        content: list[ContentBlock] = []
-
-        if choice.message.content:
-            content.append(TextBlock(text=choice.message.content))
-
-        tool_calls = choice.message.tool_calls or []
-        for tc in tool_calls:
-            tool_call_type = getattr(tc, "type", "function")
-            if isinstance(tool_call_type, str) and tool_call_type != "function":
-                logger.warning(f"Skipping unsupported OpenAI tool call type: {tool_call_type}")
-                continue
-            function_call = cast(ChatCompletionMessageFunctionToolCall, tc)
-            try:
-                args = json.loads(function_call.function.arguments)
-            except (json.JSONDecodeError, TypeError):
-                logger.warning(
-                    f"Failed to parse tool arguments: {function_call.function.arguments}"
-                )
-                args = {}
-            content.append(
-                ToolUseBlock(
-                    id=function_call.id,
-                    name=function_call.function.name,
-                    input=args,
-                )
+        """Return the complete response from Ollama."""
+        return await _final_response(
+            self.stream_message(
+                model=model, system=system, messages=messages, tools=tools, max_tokens=max_tokens
             )
-
-        finish = getattr(choice, "finish_reason", None)
-        # ``finish_reason == "length"`` outranks ``tool_use`` here: a
-        # truncated tool_call payload is worse than a plain text cutoff
-        # (unparseable JSON / half an argument), so surface max_tokens so
-        # the agent can show the truncation notice instead of running a
-        # broken tool call.
-        if finish == "length":
-            stop: StopReason = "max_tokens"
-        elif tool_calls:
-            stop = "tool_use"
-        else:
-            stop = "end_turn"
-        # ``cache_creation_input_tokens`` / ``cache_read_input_tokens`` are
-        # left at the ``Usage`` defaults (0) — OpenAI-compatible APIs don't
-        # report prompt-cache metadata the way Anthropic does, so there's
-        # nothing to populate here.
-        usage = Usage(
-            input_tokens=response.usage.prompt_tokens if response.usage else 0,
-            output_tokens=response.usage.completion_tokens if response.usage else 0,
-            elapsed_seconds=elapsed_seconds,
-        )
-        return LLMResponse(
-            content=content,
-            stop_reason=stop,
-            usage=usage,
-            call_stats=CallStats(retries_performed=retries),
         )
 
     async def aclose(self) -> None:
@@ -769,74 +660,71 @@ class _OpenAICompatibleClient:
         await self._client.close()
 
 
-class OllamaLLMClient(_OpenAICompatibleClient):
-    """LLM client backed by Ollama's OpenAI-compatible API."""
-
-    # Local inference timeouts almost always mean "this model is slow on
-    # this prompt," not "transient network blip." Retrying with exponential
-    # backoff compounds the wait (e.g. 120s + 1s + 120s + 2s + 120s across
-    # three attempts) before the caller sees the failure. Better to fail
-    # fast and let the user pick a smaller model or raise ``LLM_TIMEOUT``.
-    _retry_on_timeout = False
-
-    def __init__(
-        self,
-        base_url: str = "http://localhost:11434/v1",
-        timeout: float = DEFAULT_LLM_TIMEOUT,
-    ):
-        """Initialize the Ollama client.
-
-        Parameters
-        ----------
-        base_url:
-            Ollama API base URL.
-        timeout:
-            Request timeout in seconds.
-        """
-        super().__init__(base_url=base_url, api_key="ollama", timeout=timeout)
-
-
 # ---------------------------------------------------------------------------
-# GitHub Models implementation
-# ---------------------------------------------------------------------------
-
-# Current GitHub Models inference endpoint. The older
-# ``models.inference.ai.azure.com`` host still works but is being phased out.
-GITHUB_MODELS_BASE_URL = "https://models.github.ai/inference"
-
-
-class GitHubModelsLLMClient(_OpenAICompatibleClient):
-    """LLM client backed by GitHub Models (OpenAI-compatible)."""
-
-    def __init__(
-        self,
-        api_key: str,
-        base_url: str = GITHUB_MODELS_BASE_URL,
-        timeout: float = DEFAULT_LLM_TIMEOUT,
-    ):
-        """Initialize the GitHub Models client.
-
-        Parameters
-        ----------
-        api_key:
-            GitHub token for authentication.
-        base_url:
-            API base URL.
-        timeout:
-            Request timeout in seconds.
-        """
-        super().__init__(base_url=base_url, api_key=api_key, timeout=timeout)
-
-
-# ---------------------------------------------------------------------------
-# OpenAI implementation
+# OpenAI Responses implementation
 # ---------------------------------------------------------------------------
 
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 
-class OpenAILLMClient(_OpenAICompatibleClient):
-    """LLM client backed by the OpenAI API."""
+def _convert_tools_to_responses(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert Anthropic-style tool definitions to Responses function tools."""
+    return [
+        {
+            "type": "function",
+            "name": tool["name"],
+            "description": tool.get("description", ""),
+            "parameters": tool.get("input_schema", {}),
+            # The Responses API defaults to strict schemas, which need every
+            # property required; only tools written for it opt in.
+            "strict": bool(tool.get("strict", False)),
+        }
+        for tool in tools
+    ]
+
+
+def _convert_messages_to_responses(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert Anthropic message format to Responses API input items."""
+    items: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg["role"]
+        content = msg["content"]
+        if isinstance(content, str):
+            items.append({"role": role, "content": content})
+            continue
+        for block in content:
+            block_type = block.get("type") if isinstance(block, dict) else None
+            if block_type == "text":
+                items.append({"role": role, "content": block["text"]})
+            elif block_type == "tool_use":
+                items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": block["id"],
+                        "name": block["name"],
+                        "arguments": json.dumps(block["input"]),
+                    }
+                )
+            elif block_type == "tool_result":
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": block["tool_use_id"],
+                        "output": _stringify_tool_result_content(block.get("content")),
+                    }
+                )
+            elif block_type in _OPENAI_REASONING_TYPES:
+                items.append(block)
+    return items
+
+
+class OpenAILLMClient:
+    """LLM client backed by the OpenAI Responses API.
+
+    Since GPT-5.4, Chat Completions accepts function tools only with
+    ``reasoning_effort="none"``, and some current models reject that value,
+    so the agent's tools need the Responses API.
+    """
 
     def __init__(
         self,
@@ -844,19 +732,115 @@ class OpenAILLMClient(_OpenAICompatibleClient):
         base_url: str = OPENAI_BASE_URL,
         timeout: float = DEFAULT_LLM_TIMEOUT,
     ):
-        """Initialize the OpenAI client.
+        self._client = openai.AsyncOpenAI(
+            base_url=base_url, api_key=api_key, timeout=timeout, max_retries=DEFAULT_MAX_RETRIES
+        )
 
-        Parameters
-        ----------
-        api_key:
-            OpenAI API key.
-        base_url:
-            API base URL. Override for OpenAI-compatible gateways (Azure
-            OpenAI, corporate proxies).
-        timeout:
-            Request timeout in seconds.
-        """
-        super().__init__(base_url=base_url, api_key=api_key, timeout=timeout)
+    async def stream_message(
+        self,
+        *,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        max_tokens: int,
+    ) -> AsyncIterator[str | LLMResponse]:
+        """Stream a response from the Responses API."""
+        final = None
+        t0 = time.monotonic()
+        with _translate_errors(openai, "OpenAI", "OPENAI_API_KEY"):
+            stream = await self._client.responses.create(
+                model=model,
+                instructions=system,
+                input=cast(Any, _convert_messages_to_responses(messages)),
+                tools=cast(Any, _convert_tools_to_responses(tools)) if tools else openai.omit,
+                max_output_tokens=max_tokens,
+                # Keep conversations out of OpenAI's storage. The encrypted
+                # reasoning lets later calls in a turn pick up the model's
+                # earlier reasoning without it.
+                store=False,
+                include=["reasoning.encrypted_content"],
+                stream=True,
+            )
+            async for event in stream:
+                if event.type == "response.output_text.delta":
+                    yield event.delta
+                elif event.type == "response.completed" or event.type == "response.incomplete":
+                    final = event.response
+                elif event.type == "response.failed":
+                    error = event.response.error
+                    detail = error.message if error else "unknown error"
+                    raise LLMResponseError(
+                        _augment_if_context_overflow(f"OpenAI API error: {detail}")
+                    )
+                elif event.type == "error":
+                    raise LLMResponseError(
+                        _augment_if_context_overflow(f"OpenAI API error: {event.message}")
+                    )
+        if final is None:
+            msg = "OpenAI stream ended without a response"
+            raise LLMResponseError(msg)
+        yield _responses_response(final, time.monotonic() - t0)
+
+    async def create_message(
+        self,
+        *,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        max_tokens: int,
+    ) -> LLMResponse:
+        """Return the complete response from the Responses API."""
+        return await _final_response(
+            self.stream_message(
+                model=model, system=system, messages=messages, tools=tools, max_tokens=max_tokens
+            )
+        )
+
+    async def aclose(self) -> None:
+        """Close the SDK's httpx connection pool."""
+        await self._client.close()
+
+
+def _responses_response(response: Response, elapsed: float) -> LLMResponse:
+    content: list[ContentBlock] = []
+    for item in response.output:
+        if item.type == "reasoning":
+            content.append(ThinkingBlock(raw=item.model_dump(exclude_none=True)))
+        elif item.type == "message":
+            text = "".join(
+                part.text if part.type == "output_text" else part.refusal for part in item.content
+            )
+            if text:
+                content.append(TextBlock(text=text))
+        elif item.type == "function_call":
+            content.append(
+                ToolUseBlock(
+                    id=item.call_id, name=item.name, input=_parse_tool_args(item.arguments)
+                )
+            )
+
+    details = response.incomplete_details
+    if response.status == "incomplete" and details and details.reason == "max_output_tokens":
+        stop: StopReason = "max_tokens"
+    elif any(isinstance(b, ToolUseBlock) for b in content):
+        stop = "tool_use"
+    else:
+        stop = "end_turn"
+
+    usage = response.usage
+    cached = usage.input_tokens_details.cached_tokens if usage else 0
+    return LLMResponse(
+        content=content,
+        stop_reason=stop,
+        usage=Usage(
+            input_tokens=(usage.input_tokens - cached) if usage else 0,
+            output_tokens=usage.output_tokens if usage else 0,
+            cache_read_input_tokens=cached,
+            elapsed_seconds=elapsed,
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -893,11 +877,6 @@ _PROVIDERS: dict[str, _ProviderSpec] = {
         default_base_url=OPENAI_BASE_URL,
         api_key_env="OPENAI_API_KEY",
     ),
-    "github": _ProviderSpec(
-        label="GitHub Models",
-        default_base_url=GITHUB_MODELS_BASE_URL,
-        api_key_env="GITHUB_TOKEN",
-    ),
     "ollama": _ProviderSpec(
         label="Ollama",
         default_base_url="http://localhost:11434/v1",
@@ -911,27 +890,10 @@ _PROVIDERS: dict[str, _ProviderSpec] = {
 SUPPORTED_PROVIDERS: frozenset[str] = frozenset(_PROVIDERS)
 
 
-# Per-provider default for the documentation-generation path. Reasoning
-# models (qwen3, etc. via Ollama; Anthropic extended-thinking models) burn
-# thousands of tokens on hidden ``<think>`` content before emitting any
-# visible output, so a 4K budget is too tight in practice. GitHub Models
-# caps output around 8K across most hosted models, so its budget stays
-# below that ceiling. Other providers get more headroom. The unknown-
-# provider fallback matches GitHub's lower limit so we don't blow up on
-# providers we haven't characterized yet.
-_DEFAULT_OUTPUT_TOKENS_BY_PROVIDER: dict[str, int] = {
-    "anthropic": 16384,
-    "openai": 16384,
-    "github": 8000,
-    "ollama": 16384,
-}
-_FALLBACK_DEFAULT_OUTPUT_TOKENS = 8000
-
-
-def default_max_output_tokens(provider: str) -> int:
-    """Return a sensible default ``max_tokens`` for one-shot LLM calls
-    (currently the documentation-generation path) given the provider."""
-    return _DEFAULT_OUTPUT_TOKENS_BY_PROVIDER.get(provider, _FALLBACK_DEFAULT_OUTPUT_TOKENS)
+# Default output-token budget per call. Thinking and reasoning count against
+# it (current Claude and OpenAI models, qwen3 via Ollama), so it needs far more
+# room than the visible answer.
+DEFAULT_MAX_OUTPUT_TOKENS: int = 16384
 
 
 def create_llm_client(
@@ -947,7 +909,7 @@ def create_llm_client(
     Parameters
     ----------
     provider:
-        Provider name: "anthropic", "openai", "ollama", or "github".
+        Provider name: "anthropic", "openai", or "ollama".
     api_key:
         API key for the provider. Required for all providers except Ollama.
     base_url:
@@ -996,9 +958,6 @@ def create_llm_client(
             # url is non-None: Ollama has a default_base_url.
             assert url is not None
             return OllamaLLMClient(base_url=url, timeout=timeout)
-        case "github":
-            assert url is not None
-            return GitHubModelsLLMClient(api_key=api_key, base_url=url, timeout=timeout)
         case "openai":
             assert url is not None
             return OpenAILLMClient(api_key=api_key, base_url=url, timeout=timeout)

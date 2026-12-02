@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 from click.testing import CliRunner
 
+from tests._llm_fakes import StreamFromCreate
 from datasight.cli import cli
 from datasight.cost import build_cost_data
 from datasight.llm import LLMResponse, TextBlock, ToolUseBlock, Usage
@@ -2180,7 +2181,7 @@ def test_run_ask_pipeline_uses_measure_semantics_for_energy_power_weighted_and_c
             executed_sql.append(sql)
             return pd.DataFrame([{"value": 1}])
 
-    class SemanticAwareFakeClient:
+    class SemanticAwareFakeClient(StreamFromCreate):
         async def create_message(self, *, system, messages, **kwargs):  # noqa: ARG002, C901
             last_message = messages[-1]["content"]
             if isinstance(last_message, str):
@@ -2336,7 +2337,7 @@ def test_run_agent_loop_regenerates_sql_after_measure_validation_failure():
 
     executed_sql: list[str] = []
 
-    class FakeClient:
+    class FakeClient(StreamFromCreate):
         async def create_message(self, *, messages, **kwargs):  # noqa: ARG002
             last_message = messages[-1]["content"]
             if isinstance(last_message, str):

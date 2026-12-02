@@ -29,7 +29,7 @@ prompt into the chat workflow.
 ### LLM configuration
 
 Shown only if no LLM provider is detected from environment variables.
-Select a provider (Anthropic, Ollama, or GitHub Models), enter your API
+Select a provider (Anthropic, OpenAI, or Ollama), enter your API
 key and model, and click **Connect**. Disappears once connected. Can also
 be reached any time from the **Settings** panel (gear icon in the header).
 

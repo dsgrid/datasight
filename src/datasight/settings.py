@@ -82,9 +82,6 @@ _PROJECT_ENV_VARS = [
     "ANTHROPIC_BASE_URL",
     "OLLAMA_BASE_URL",
     "OLLAMA_MODEL",
-    "GITHUB_TOKEN",
-    "GITHUB_MODELS_MODEL",
-    "GITHUB_MODELS_BASE_URL",
     "OPENAI_API_KEY",
     "OPENAI_MODEL",
     "OPENAI_BASE_URL",
@@ -169,7 +166,7 @@ def restore_original_env() -> None:
 # runtime validation below is driven by ``SUPPORTED_PROVIDERS``; this Literal
 # exists only for static typing and must be updated by hand when a provider
 # is added or removed (Python can't derive Literals from a runtime set).
-LLMProvider = Literal["anthropic", "ollama", "github", "openai"]
+LLMProvider = Literal["anthropic", "ollama", "openai"]
 DBMode = Literal["duckdb", "sqlite", "postgres", "flightsql", "spark"]
 
 # Mapping from database mode to SQL dialect for query generation
@@ -190,21 +187,16 @@ class LLMSettings:
 
     # Anthropic settings
     anthropic_api_key: str = ""
-    anthropic_model: str = "claude-haiku-4-5-20251001"
+    anthropic_model: str = "claude-haiku-5-5"
     anthropic_base_url: str | None = None
 
     # Ollama settings
     ollama_base_url: str = "http://localhost:11434/v1"
     ollama_model: str = "qwen2.5:7b"
 
-    # GitHub Models settings
-    github_token: str = ""
-    github_models_model: str = "gpt-4o"
-    github_models_base_url: str = "https://models.github.ai/inference"
-
     # OpenAI settings
     openai_api_key: str = ""
-    openai_model: str = "gpt-4o-mini"
+    openai_model: str = "gpt-6-luna"
     openai_base_url: str = "https://api.openai.com/v1"
 
     # Per-request HTTP timeout (seconds).
@@ -216,8 +208,6 @@ class LLMSettings:
         match self.provider:
             case "ollama":
                 return self.ollama_model
-            case "github":
-                return self.github_models_model
             case "openai":
                 return self.openai_model
             case _:
@@ -229,8 +219,6 @@ class LLMSettings:
         match self.provider:
             case "ollama":
                 return "ollama"
-            case "github":
-                return self.github_token
             case "openai":
                 return self.openai_api_key
             case _:
@@ -242,8 +230,6 @@ class LLMSettings:
         match self.provider:
             case "ollama":
                 return self.ollama_base_url
-            case "github":
-                return self.github_models_base_url
             case "openai":
                 return self.openai_base_url
             case _:
@@ -298,7 +284,8 @@ class AppSettings:
     response_cache_max: int = 100
     sql_cache_max_bytes: int = 1 << 30  # 1 GiB; 0 disables
     max_cost_usd_per_turn: float | None = 1.0  # None disables the per-turn LLM cost budget
-    max_output_tokens: int = 4096  # Output-token budget per LLM call
+    # Output-token budget per LLM call; None means the provider's default.
+    max_output_tokens: int | None = None
 
 
 @dataclass
@@ -338,6 +325,12 @@ class Settings:
         from datasight.llm import SUPPORTED_PROVIDERS
 
         llm_provider_raw = os.environ.get("LLM_PROVIDER", "anthropic")
+        if llm_provider_raw == "github":
+            msg = (
+                "LLM_PROVIDER=github is no longer supported: datasight dropped "
+                "GitHub Models. Set LLM_PROVIDER to anthropic, openai, or ollama."
+            )
+            raise ConfigurationError(msg)
         if llm_provider_raw not in SUPPORTED_PROVIDERS:
             valid_providers = ", ".join(sorted(SUPPORTED_PROVIDERS))
             msg = f"Invalid LLM_PROVIDER: {llm_provider_raw!r}. Valid providers: {valid_providers}"
@@ -366,17 +359,12 @@ class Settings:
             llm=LLMSettings(
                 provider=llm_provider,
                 anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
-                anthropic_model=os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
+                anthropic_model=os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5"),
                 anthropic_base_url=os.environ.get("ANTHROPIC_BASE_URL"),
                 ollama_base_url=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
                 ollama_model=os.environ.get("OLLAMA_MODEL", "qwen2.5:7b"),
-                github_token=os.environ.get("GITHUB_TOKEN", ""),
-                github_models_model=os.environ.get("GITHUB_MODELS_MODEL", "gpt-4o"),
-                github_models_base_url=os.environ.get(
-                    "GITHUB_MODELS_BASE_URL", "https://models.github.ai/inference"
-                ),
                 openai_api_key=os.environ.get("OPENAI_API_KEY", ""),
-                openai_model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+                openai_model=os.environ.get("OPENAI_MODEL", "gpt-6-luna"),
                 openai_base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
                 timeout=_safe_float(os.environ.get("LLM_TIMEOUT", ""), 120.0),
             ),
@@ -414,7 +402,7 @@ class Settings:
                 max_cost_usd_per_turn=_safe_optional_float(
                     os.environ.get("MAX_COST_USD_PER_TURN", ""), 1.0
                 ),
-                max_output_tokens=_safe_int(os.environ.get("MAX_OUTPUT_TOKENS", ""), 4096),
+                max_output_tokens=_safe_int(os.environ.get("MAX_OUTPUT_TOKENS", ""), 0) or None,
             ),
         )
 
@@ -425,8 +413,6 @@ class Settings:
         # Check LLM API key
         if self.llm.provider == "anthropic" and not self.llm.anthropic_api_key:
             errors.append("ANTHROPIC_API_KEY is not set")
-        elif self.llm.provider == "github" and not self.llm.github_token:
-            errors.append("GITHUB_TOKEN is not set")
         elif self.llm.provider == "openai" and not self.llm.openai_api_key:
             errors.append("OPENAI_API_KEY is not set")
 

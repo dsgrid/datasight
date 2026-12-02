@@ -105,10 +105,9 @@ from datasight.cli_helpers import format_epilog
     type=int,
     default=None,
     help=(
-        "Output token budget for the documentation LLM call. Defaults to "
-        "a per-provider safe value. Reasoning models that hide <think> "
-        "tokens may need a larger value (subject to provider limits — "
-        "GitHub Models caps output around 8K)."
+        "Output token budget for the documentation LLM call (default: "
+        "16384). Reasoning models that hide <think> tokens may need a "
+        "larger value."
     ),
 )
 def generate(  # noqa: C901
@@ -406,13 +405,9 @@ def generate(  # noqa: C901
                 tables, sql_dialect, samples_text, timestamps_text=timestamps_text
             )
 
-            from datasight.llm import TextBlock, default_max_output_tokens
+            from datasight.llm import DEFAULT_MAX_OUTPUT_TOKENS, TextBlock
 
-            budget = (
-                max_tokens
-                if max_tokens is not None
-                else default_max_output_tokens(settings.llm.provider)
-            )
+            budget = max_tokens if max_tokens is not None else DEFAULT_MAX_OUTPUT_TOKENS
             response = await llm_client.create_message(
                 model=resolved_model,
                 system=system_prompt,

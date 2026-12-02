@@ -14,7 +14,7 @@ queries, and generates interactive Plotly visualizations.
 Supports **DuckDB**, **PostgreSQL**, **SQLite**, and **Flight SQL** databases.
 Also queries local **CSV**, **Parquet**, and **Excel** (.xlsx) files directly —
 no database setup required. Supports **Anthropic Claude** (default),
-**GitHub Models** (open source), and **Ollama** (local) as LLM backends.
+**OpenAI**, and **Ollama** (local) as LLM backends.
 
 ## Quick start
 
@@ -88,11 +88,11 @@ datasight ask --file questions.txt --output-dir batch-output
 
 datasight pairs a FastAPI backend with a Svelte 5 + TypeScript + Tailwind CSS
 frontend built with Vite. It supports multiple LLM backends — Anthropic
-(default), OpenAI, GitHub Models, and Ollama — selectable via `LLM_PROVIDER` in `.env`.
+(default), OpenAI, and Ollama — selectable via `LLM_PROVIDER` in `.env`.
 
 ```
 datasight run / datasight ask / datasight profile / datasight quality
-  → LLM provider (Anthropic / OpenAI / GitHub Models / Ollama)
+  → LLM provider (Anthropic / OpenAI / Ollama)
     → DuckDB / PostgreSQL / SQLite / Flight SQL (or CSV/Parquet via DuckDB views)
     → Plotly charts and deck.gl maps
   → Web UI (SSE streaming) or CLI output

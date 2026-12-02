@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import datasight.web.app as web_app
+from tests._llm_fakes import StreamFromCreate
 from datasight.llm import LLMResponse, TextBlock, ToolUseBlock, Usage
 
 from tests._env_helpers import scrub_datasight_env
@@ -56,7 +57,7 @@ def isolated_web_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 # ---------------------------------------------------------------------------
 
 
-class StubLLMClient:
+class StubLLMClient(StreamFromCreate):
     """Minimal LLM client that returns a canned final response."""
 
     def __init__(self, responses: list[LLMResponse] | None = None) -> None:
@@ -436,7 +437,7 @@ def test_chat_cache_hit_on_second_identical_question(
 
 
 def test_chat_llm_error_emits_error_event(isolated_web_state: None, project_dir: str) -> None:
-    class BadLLM:
+    class BadLLM(StreamFromCreate):
         async def create_message(self, **kwargs):  # noqa: ARG002
             from datasight.exceptions import LLMError
 
@@ -939,7 +940,7 @@ def test_update_llm_settings_triggers_reinit(isolated_web_state: None) -> None:
     assert body["provider"] == "anthropic"
 
 
-def test_update_llm_settings_ollama_and_github(isolated_web_state: None) -> None:
+def test_update_llm_settings_ollama_and_unknown_provider(isolated_web_state: None) -> None:
     with TestClient(web_app.app) as client:
         ollama = client.post(
             "/api/settings/llm",
@@ -948,9 +949,9 @@ def test_update_llm_settings_ollama_and_github(isolated_web_state: None) -> None
         github = client.post(
             "/api/settings/llm",
             json={"provider": "github", "api_key": "gh", "model": "gpt-4o"},
-        ).json()
+        )
     assert ollama["provider"] == "ollama"
-    assert github["provider"] == "github"
+    assert github.status_code == 400
 
 
 # ---------------------------------------------------------------------------

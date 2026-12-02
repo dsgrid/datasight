@@ -259,7 +259,7 @@ def test_generate_default_max_tokens_matches_provider(tmp_path, parquet_file, st
     """Without --max-tokens, the per-provider default is used. The
     Anthropic stub_llm fixture configures provider=anthropic via the
     ANTHROPIC_API_KEY env var, so we expect the anthropic default."""
-    from datasight.llm import default_max_output_tokens
+    from datasight.llm import DEFAULT_MAX_OUTPUT_TOKENS
 
     runner = CliRunner()
     result = runner.invoke(
@@ -267,7 +267,7 @@ def test_generate_default_max_tokens_matches_provider(tmp_path, parquet_file, st
         ["generate", str(parquet_file), "--project-dir", str(tmp_path)],
     )
     assert result.exit_code == 0, result.output
-    assert stub_llm.calls[0]["max_tokens"] == default_max_output_tokens("anthropic")
+    assert stub_llm.calls[0]["max_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
 
 
 def test_generate_creates_db_and_updates_env(tmp_path, parquet_file, stub_llm):

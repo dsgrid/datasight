@@ -81,8 +81,8 @@ Fuel code meanings come from the EIA's
 - Set `SCHEMA_INCLUDE_MAX_BYTES=0` to skip resolution entirely. The
   directives stay in the prompt as plain markdown links, which is the
   escape hatch when a linked page pushes the system prompt past a
-  small-context model's token limit (common on the free GitHub Models
-  tier).
+  small-context model's token limit (common with small local Ollama
+  models).
 - Only public hosts are fetched. URLs pointing at `localhost`, private
   IP ranges, or `.internal`/`.local` hostnames are blocked to mitigate
   SSRF from a malicious project file. Set

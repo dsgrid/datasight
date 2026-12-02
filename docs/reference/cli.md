@@ -323,7 +323,7 @@ datasight generate [OPTIONS] [FILES]...
 | `--db-path` | Output DuckDB path to create from CSV/Parquet/Excel or mixed file inputs (default: database.duckdb). Do not use this with a single existing DuckDB or SQLite database; those are referenced directly. |
 | `--import-mode` | When FILES are CSV/Parquet inputs, choose whether datasight creates source-backed views or materialized DuckDB tables. 'auto' preserves the existing cheap behavior and keeps CSV/Parquet source-backed; use 'table' to opt into materialization. Excel workbooks are always materialized as tables. Default: `auto`. |
 | `--compact-schema` | Write schema.yaml with table names only. Default adds an empty 'excluded_columns: []' placeholder per table so you can fill in glob patterns for columns to hide. |
-| `--max-tokens` | Output token budget for the documentation LLM call. Defaults to a per-provider safe value. Reasoning models that hide <think> tokens may need a larger value (subject to provider limits — GitHub Models caps output around 8K). |
+| `--max-tokens` | Output token budget for the documentation LLM call (default: 16384). Reasoning models that hide <think> tokens may need a larger value. |
 
 ### `datasight run`
 
@@ -338,7 +338,7 @@ Examples:
 ```
 datasight run
 datasight run --project-dir eia-demo
-datasight run --port 9000 --model gpt-4o
+datasight run --port 9000 --model claude-opus-5-5
 datasight run --unix-socket /tmp/datasight.sock
 ```
 
@@ -449,7 +449,7 @@ Examples:
 datasight verify
 datasight verify --static-only
 datasight verify --queries verification.yaml
-datasight verify --model gpt-4o
+datasight verify --model claude-opus-5-5
 ```
 
 Add expected results to queries.yaml entries:

@@ -13,6 +13,7 @@ import re
 import time
 from decimal import Decimal
 from hashlib import blake2b
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,8 +23,15 @@ from loguru import logger
 
 from datasight.chart import build_chart_html
 from datasight.cost import build_cost_data
-from datasight.exceptions import QueryError, QueryTimeoutError
-from datasight.llm import LLMClient, TextBlock, ToolUseBlock, serialize_content
+from datasight.exceptions import LLMResponseError, QueryError, QueryTimeoutError
+from datasight.llm import (
+    LLMClient,
+    LLMResponse,
+    TextBlock,
+    ToolUseBlock,
+    Usage,
+    serialize_content,
+)
 from datasight.prompts import WEB_TOOLS
 from datasight.query_log import QueryLogger
 from datasight.runner import RunSql
@@ -1149,6 +1157,233 @@ async def execute_tool(
 
 
 @dataclass
+class TextDelta:
+    """A piece of the model's text, streamed as it is written."""
+
+    text: str
+
+
+@dataclass
+class ToolCalls:
+    """The model asked for tools.
+
+    The consumer runs ``calls`` and appends one result string per call to
+    ``results`` before asking for the next event. Setting ``cancelled`` ends
+    the turn after those results are recorded, which keeps the history valid:
+    every tool call must be followed by its result.
+    """
+
+    text: str  # Text the model wrote before the calls (already streamed)
+    calls: list[ToolUseBlock]
+    results: list[str] = field(default_factory=list)
+    cancelled: bool = False
+
+
+@dataclass
+class TurnEnd:
+    """The turn is over. Always the last event unless the turn was cancelled."""
+
+    # Text to show for the final response, without the suggestions section.
+    # Everything in it has already been streamed as ``TextDelta``s.
+    text: str
+    # Text to show after ``text`` that was not streamed: why the turn stopped
+    # early. ``None`` when the model finished normally.
+    notice: str | None = None
+    suggestions: list[str] = field(default_factory=list)
+    reason: str = "end_turn"  # end_turn, max_tokens, refusal, budget, max_iterations
+    usage: Usage = field(default_factory=Usage)
+    api_calls: int = 0
+
+
+AgentEvent = TextDelta | ToolCalls | TurnEnd
+
+DEFAULT_MAX_TOKENS: int = 4096
+
+# Start of the suggestions section (``\n---\n`` + JSON array). Streamed text is
+# held back from this marker on, so suggestions never flash up in the answer.
+_SUGGESTIONS_MARKER = "\n---"
+
+
+def strip_suggestions(text: str) -> tuple[str, list[str]]:
+    """Split a final response into display text and follow-up suggestions."""
+    suggestions = extract_suggestions(text)
+    if suggestions:
+        text = re.split(r"\n---\s*\n", text, maxsplit=1)[0].rstrip()
+    return text, suggestions
+
+
+async def run_agent_turn(  # noqa: C901
+    *,
+    llm_client: LLMClient,
+    model: str,
+    system_prompt: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    max_iterations: int = 15,
+    max_cost_usd: float | None = None,
+    provider: str = "anthropic",
+    trim: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+) -> AsyncGenerator[AgentEvent, None]:
+    """Run one user turn of the agent loop, yielding events as they happen.
+
+    The caller appends the user's message to ``messages`` first. This
+    function appends every model response and tool-result message to
+    ``messages`` exactly as sent, so the history stays append-only: current
+    Claude models reject thinking blocks whose earlier context was edited.
+
+    ``trim`` maps the full history to the part sent to the model.
+    ``max_cost_usd`` stops the turn before running more tools once the
+    estimated cost passes it (only for providers in ``cost.MODEL_PRICING``).
+    """
+    totals = Usage()
+    api_calls = 0
+
+    def end(text: str, **kwargs: Any) -> TurnEnd:
+        return TurnEnd(text=text, usage=totals, api_calls=api_calls, **kwargs)
+
+    for _ in range(max_iterations):
+        # Stream text, holding back from the suggestions marker on.
+        streamed = ""
+        buffer = ""
+        response = None
+        async for item in llm_client.stream_message(
+            model=model,
+            system=system_prompt,
+            messages=trim(messages) if trim else messages,
+            tools=tools,
+            max_tokens=max_tokens,
+        ):
+            if isinstance(item, LLMResponse):
+                response = item
+                continue
+            buffer += item
+            marker = buffer.find(_SUGGESTIONS_MARKER)
+            # Without the marker, hold back a tail that could be its start.
+            limit = marker if marker >= 0 else max(len(buffer) - len(_SUGGESTIONS_MARKER), 0)
+            if limit > len(streamed):
+                yield TextDelta(buffer[len(streamed) : limit])
+                streamed = buffer[:limit]
+        if response is None:
+            msg = "LLM stream ended without a response"
+            raise LLMResponseError(msg)
+
+        api_calls += 1
+        for name in (
+            "input_tokens",
+            "output_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "elapsed_seconds",
+        ):
+            setattr(totals, name, getattr(totals, name) + getattr(response.usage, name))
+        logger.info(
+            f"[tokens] call={api_calls} "
+            f"input={response.usage.input_tokens} output={response.usage.output_tokens} "
+            f"cache_create={response.usage.cache_creation_input_tokens} "
+            f"cache_read={response.usage.cache_read_input_tokens}"
+        )
+
+        text = "".join(b.text for b in response.content if isinstance(b, TextBlock))
+        display, suggestions = (
+            strip_suggestions(text) if response.stop_reason == "end_turn" else (text, [])
+        )
+        if display.startswith(streamed) and len(display) > len(streamed):
+            yield TextDelta(display[len(streamed) :])
+            streamed = display
+        content = serialize_content(response.content)
+
+        if response.stop_reason == "tool_use":
+            if max_cost_usd is not None:
+                running_cost = build_cost_data(
+                    model,
+                    api_calls,
+                    totals.input_tokens,
+                    totals.output_tokens,
+                    cache_creation_input_tokens=totals.cache_creation_input_tokens,
+                    cache_read_input_tokens=totals.cache_read_input_tokens,
+                    provider=provider,
+                )["estimated_cost"]
+                if running_cost is not None and running_cost > max_cost_usd:
+                    logger.warning(
+                        f"Agent cost budget exceeded: ${running_cost:.4f} > "
+                        f"${max_cost_usd:.2f} (api_calls={api_calls})"
+                    )
+                    # The tool calls are not recorded: they will never get results.
+                    yield end(
+                        streamed,
+                        notice=(
+                            f"Stopped: estimated cost ${running_cost:.2f} exceeded the "
+                            f"${max_cost_usd:.2f} budget for this question. Try a more "
+                            "specific question or raise the budget."
+                        ),
+                        reason="budget",
+                    )
+                    return
+
+            messages.append({"role": "assistant", "content": content})
+            calls = ToolCalls(
+                text=text,
+                calls=[b for b in response.content if isinstance(b, ToolUseBlock)],
+            )
+            try:
+                yield calls
+            finally:
+                # Record results even if the consumer stopped or raised, so
+                # the history never ends in tool calls without results.
+                results = calls.results + ["Tool was not run."] * (
+                    len(calls.calls) - len(calls.results)
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": call.id, "content": result}
+                            for call, result in zip(calls.calls, results, strict=False)
+                        ],
+                    }
+                )
+            if calls.cancelled:
+                return
+            continue
+
+        if response.stop_reason == "max_tokens":
+            logger.warning(
+                f"LLM response truncated at max_tokens={max_tokens} "
+                f"(model={model}, api_calls={api_calls})"
+            )
+            notice = (
+                f"Response truncated: model hit the {max_tokens}-token output limit. "
+                "Try a narrower question or raise MAX_OUTPUT_TOKENS."
+            )
+            # Drop half-written tool calls: they would need results.
+            kept = [b for b in content if b.get("type") != "tool_use"]
+            messages.append(
+                {"role": "assistant", "content": [*kept, {"type": "text", "text": notice}]}
+            )
+            yield end(streamed, notice=f"_{notice}_", reason="max_tokens")
+            return
+
+        if response.stop_reason == "refusal":
+            notice = "The model declined to answer this request."
+            messages.append(
+                {"role": "assistant", "content": [*content, {"type": "text", "text": notice}]}
+            )
+            yield end(streamed, notice=notice, reason="refusal")
+            return
+
+        messages.append({"role": "assistant", "content": content})
+        yield end(display, suggestions=suggestions)
+        return
+
+    yield end(
+        "",
+        notice="Reached maximum number of tool calls. Please try a simpler question.",
+        reason="max_iterations",
+    )
+
+
+@dataclass
 class AgentResult:
     """Final result of running the agent loop."""
 
@@ -1161,14 +1396,10 @@ class AgentResult:
     total_cache_read_input_tokens: int = 0
     total_elapsed_seconds: float = 0.0
     api_calls: int = 0
-    retries_performed: int = 0
     truncated: bool = False
 
 
-DEFAULT_MAX_TOKENS: int = 4096
-
-
-async def run_agent_loop(  # noqa: C901
+async def run_agent_loop(
     *,
     question: str,
     llm_client: LLMClient,
@@ -1188,151 +1419,33 @@ async def run_agent_loop(  # noqa: C901
     provider: str = "anthropic",
     max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> AgentResult:
-    """Run the LLM agent loop to completion.
+    """Answer ``question`` to completion, for CLI / headless use.
 
-    This is a non-streaming version suitable for CLI / headless use.
-    The web app uses its own streaming variant but shares the same
-    ``execute_tool`` function.
-
-    Parameters
-    ----------
-    question:
-        User's question to answer.
-    llm_client:
-        LLM client for making API calls.
-    model:
-        Model name to use.
-    system_prompt:
-        System prompt with schema context.
-    run_sql:
-        Async function that executes SQL.
-    schema_map:
-        Optional schema map for validation.
-    dialect:
-        SQL dialect.
-    query_logger:
-        Optional query logger.
-    session_id:
-        Session ID for logging.
-    messages:
-        Optional existing message history.
-    tools:
-        Optional tool definitions (defaults to WEB_TOOLS).
-    max_iterations:
-        Maximum number of LLM calls.
-    max_cost_usd:
-        Maximum estimated LLM cost (USD) before the loop aborts. Set to
-        ``None`` to disable the budget check. Only applied for providers
-        with pricing in ``cost.MODEL_PRICING``.
-    provider:
-        Provider name (``"anthropic"``, ``"openai"``, ``"github"``,
-        ``"ollama"``). Used to decide whether cost estimation applies —
-        GitHub Models has no per-token cost.
-    max_tokens:
-        Output-token budget per LLM call. Defaults to ``DEFAULT_MAX_TOKENS``.
-
-    Returns
-    -------
-    AgentResult with final response and collected tool results.
+    Runs :func:`run_agent_turn` and executes each tool call with
+    :func:`execute_tool`. ``messages`` is an optional existing history, which
+    this appends to; ``tools`` defaults to ``WEB_TOOLS``.
     """
     if messages is None:
         messages = []
     messages.append({"role": "user", "content": question})
 
-    if tools is None:
-        tools = WEB_TOOLS
-
-    collected_tool_results: list[ToolResult] = []
-    total_input_tokens = 0
-    total_output_tokens = 0
-    total_cache_creation_input_tokens = 0
-    total_cache_read_input_tokens = 0
-    total_elapsed_seconds = 0.0
-    api_calls = 0
-    retries_performed = 0
-
-    for _ in range(max_iterations):
-        response = await llm_client.create_message(
-            model=model,
-            max_tokens=max_tokens,
-            system=system_prompt,
-            tools=tools,
-            messages=messages,
-        )
-        api_calls += 1
-        total_input_tokens += response.usage.input_tokens
-        total_output_tokens += response.usage.output_tokens
-        total_cache_creation_input_tokens += response.usage.cache_creation_input_tokens
-        total_cache_read_input_tokens += response.usage.cache_read_input_tokens
-        total_elapsed_seconds += response.usage.elapsed_seconds
-        retries_performed += response.call_stats.retries_performed
-
-        if max_cost_usd is not None:
-            running_cost = build_cost_data(
-                model,
-                api_calls,
-                total_input_tokens,
-                total_output_tokens,
-                cache_creation_input_tokens=total_cache_creation_input_tokens,
-                cache_read_input_tokens=total_cache_read_input_tokens,
-                provider=provider,
-            )["estimated_cost"]
-            if running_cost is not None and running_cost > max_cost_usd:
-                logger.warning(
-                    f"Agent cost budget exceeded: ${running_cost:.4f} > ${max_cost_usd:.2f} "
-                    f"(api_calls={api_calls})"
-                )
-                return AgentResult(
-                    text=(
-                        f"Stopped: estimated cost ${running_cost:.2f} exceeded the "
-                        f"${max_cost_usd:.2f} budget for this question. Try a more "
-                        "specific question or raise the budget."
-                    ),
-                    tool_results=collected_tool_results,
-                    total_input_tokens=total_input_tokens,
-                    total_output_tokens=total_output_tokens,
-                    total_cache_creation_input_tokens=total_cache_creation_input_tokens,
-                    total_cache_read_input_tokens=total_cache_read_input_tokens,
-                    total_elapsed_seconds=total_elapsed_seconds,
-                    api_calls=api_calls,
-                    retries_performed=retries_performed,
-                )
-
-        if response.stop_reason == "max_tokens":
-            logger.warning(
-                f"LLM response truncated at max_tokens={max_tokens} "
-                f"(model={model}, api_calls={api_calls})"
-            )
-            text = "".join(b.text for b in response.content if isinstance(b, TextBlock))
-            notice = (
-                f"\n\n_Response truncated: model hit the {max_tokens}-token "
-                "output limit. Try a narrower question or raise max_tokens._"
-            )
-            return AgentResult(
-                text=(text + notice) if text else notice.lstrip(),
-                tool_results=collected_tool_results,
-                total_input_tokens=total_input_tokens,
-                total_output_tokens=total_output_tokens,
-                total_cache_creation_input_tokens=total_cache_creation_input_tokens,
-                total_cache_read_input_tokens=total_cache_read_input_tokens,
-                total_elapsed_seconds=total_elapsed_seconds,
-                api_calls=api_calls,
-                retries_performed=retries_performed,
-                truncated=True,
-            )
-
-        if response.stop_reason == "tool_use":
-            messages.append({"role": "assistant", "content": serialize_content(response.content)})
-
-            tool_results_for_llm = []
-            for block in response.content:
-                if not isinstance(block, ToolUseBlock):
-                    continue
-
-                tool_input = dict(block.input)
+    collected: list[ToolResult] = []
+    async for event in run_agent_turn(
+        llm_client=llm_client,
+        model=model,
+        system_prompt=system_prompt,
+        messages=messages,
+        tools=WEB_TOOLS if tools is None else tools,
+        max_tokens=max_tokens,
+        max_iterations=max_iterations,
+        max_cost_usd=max_cost_usd,
+        provider=provider,
+    ):
+        if isinstance(event, ToolCalls):
+            for call in event.calls:
                 result = await execute_tool(
-                    block.name,
-                    tool_input,
+                    call.name,
+                    dict(call.input),
                     run_sql=run_sql,
                     schema_map=schema_map,
                     dialect=dialect,
@@ -1342,45 +1455,23 @@ async def run_agent_loop(  # noqa: C901
                     user_question=question,
                     turn_id=turn_id,
                 )
-                collected_tool_results.append(result)
-                tool_results_for_llm.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": result.result_text,
-                    }
-                )
-
-            messages.append({"role": "user", "content": tool_results_for_llm})
-            continue
-
-        # Final text response
-        text = "".join(b.text for b in response.content if isinstance(b, TextBlock))
-        suggestions = extract_suggestions(text)
-        if suggestions:
-            text = re.split(r"\n---\s*\n", text, maxsplit=1)[0].rstrip()
-
-        return AgentResult(
-            text=text,
-            suggestions=suggestions,
-            tool_results=collected_tool_results,
-            total_input_tokens=total_input_tokens,
-            total_output_tokens=total_output_tokens,
-            total_cache_creation_input_tokens=total_cache_creation_input_tokens,
-            total_cache_read_input_tokens=total_cache_read_input_tokens,
-            total_elapsed_seconds=total_elapsed_seconds,
-            api_calls=api_calls,
-            retries_performed=retries_performed,
-        )
-
-    return AgentResult(
-        text="Reached maximum number of tool calls. Please try a simpler question.",
-        tool_results=collected_tool_results,
-        total_input_tokens=total_input_tokens,
-        total_output_tokens=total_output_tokens,
-        total_cache_creation_input_tokens=total_cache_creation_input_tokens,
-        total_cache_read_input_tokens=total_cache_read_input_tokens,
-        total_elapsed_seconds=total_elapsed_seconds,
-        api_calls=api_calls,
-        retries_performed=retries_performed,
-    )
+                collected.append(result)
+                event.results.append(result.result_text)
+        elif isinstance(event, TurnEnd):
+            text = event.text
+            if event.notice:
+                text = f"{text}\n\n{event.notice}" if text else event.notice
+            return AgentResult(
+                text=text,
+                suggestions=event.suggestions,
+                tool_results=collected,
+                total_input_tokens=event.usage.input_tokens,
+                total_output_tokens=event.usage.output_tokens,
+                total_cache_creation_input_tokens=event.usage.cache_creation_input_tokens,
+                total_cache_read_input_tokens=event.usage.cache_read_input_tokens,
+                total_elapsed_seconds=event.usage.elapsed_seconds,
+                api_calls=event.api_calls,
+                truncated=event.reason == "max_tokens",
+            )
+    msg = "Agent turn ended without a result"
+    raise RuntimeError(msg)

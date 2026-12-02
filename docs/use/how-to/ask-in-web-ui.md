@@ -127,8 +127,8 @@ exported dashboards include it as well.
 ### "Maximum context length exceeded" or "request too large"
 
 Your database schema is too large for the LLM's context window. This
-commonly happens on the free GitHub Models tier (capped at 8,000 tokens)
-when the database has more than ~20 tables. Ask your project developer to
+commonly happens with small local models (for example, `qwen2.5:7b` has a
+32K-token context) when the database has many tables. Ask your project developer to
 [limit the schema sent to the LLM](../../project-setup/how-to/schema-config.md)
 via a `schema.yaml` file, or switch to a provider with a larger context
 window (OpenAI, Anthropic, or a local Ollama model).

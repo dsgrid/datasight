@@ -10,10 +10,9 @@
   let { onConnected, compact = false }: Props = $props();
 
   const MODEL_DEFAULTS: Record<string, string> = {
-    anthropic: "claude-haiku-4-5-20251001",
+    anthropic: "claude-haiku-5-5",
     ollama: "qwen2.5:7b",
-    github: "gpt-4o",
-    openai: "gpt-4o-mini",
+    openai: "gpt-6-luna",
   };
 
   let provider = $state(settingsStore.llmConfig?.provider || "anthropic");
@@ -45,9 +44,7 @@
     prevProvider = provider;
   });
 
-  let showApiKey = $derived(
-    provider === "anthropic" || provider === "github" || provider === "openai",
-  );
+  let showApiKey = $derived(provider === "anthropic" || provider === "openai");
   let showBaseUrl = $derived(provider === "ollama" || provider === "openai");
 
   async function handleConnect() {
@@ -88,7 +85,6 @@
       <option value="anthropic">Anthropic</option>
       <option value="openai">OpenAI</option>
       <option value="ollama">Ollama</option>
-      <option value="github">GitHub Models</option>
     </select>
   </label>
 
