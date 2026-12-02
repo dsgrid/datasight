@@ -1624,6 +1624,13 @@ async def generate_chat_response(  # noqa: C901
         yield f"event: token\ndata: {json.dumps({'text': f'Error: {e}'})}\n\n"
         yield "event: done\ndata: {}\n\n"
         return
+    except BaseException:
+        # Cancelled, or this generator was closed because the client left.
+        # Close the turn so pending tool calls get results, then save the
+        # finished history before the session lock is released.
+        await turn.aclose()
+        await state.save_session(session_id)
+        raise
 
     if turn_end is None:
         # Cancelled: the client is gone, so there is no one to send the rest to.
@@ -4385,7 +4392,7 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
     api_key = body.get("api_key", "")
     model = body.get("model", "")
     base_url = body.get("base_url", "")
-    if provider not in SUPPORTED_PROVIDERS:
+    if not isinstance(provider, str) or provider not in SUPPORTED_PROVIDERS:
         valid = ", ".join(sorted(SUPPORTED_PROVIDERS))
         raise HTTPException(
             status_code=400, detail=f"Unknown LLM provider {provider!r}. Choose one of: {valid}."

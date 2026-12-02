@@ -950,8 +950,10 @@ def test_update_llm_settings_ollama_and_unknown_provider(isolated_web_state: Non
             "/api/settings/llm",
             json={"provider": "github", "api_key": "gh", "model": "gpt-4o"},
         )
+        not_a_string = client.post("/api/settings/llm", json={"provider": {}})
     assert ollama["provider"] == "ollama"
     assert github.status_code == 400
+    assert not_a_string.status_code == 400
 
 
 # ---------------------------------------------------------------------------

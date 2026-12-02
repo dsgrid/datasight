@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
@@ -264,8 +264,12 @@ class LLMClient(Protocol):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         max_tokens: int,
-    ) -> AsyncIterator[str | LLMResponse]:
+    ) -> AsyncGenerator[str | LLMResponse, None]:
         """Stream a response: text deltas (``str``) as they arrive, then one ``LLMResponse``.
+
+        A caller that may stop early must close the generator (for example
+        with ``contextlib.aclosing``) so the provider's HTTP stream is
+        released promptly.
 
         ``messages`` is the conversation history in Anthropic's format and
         ``tools`` are Anthropic-style tool definitions; each backend converts
@@ -325,7 +329,7 @@ class AnthropicLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         max_tokens: int,
-    ) -> AsyncIterator[str | LLMResponse]:
+    ) -> AsyncGenerator[str | LLMResponse, None]:
         """Stream a response from the Anthropic API."""
         # Cache breakpoints: the last tool (covers every tool), the system
         # prompt, and the top-level ``cache_control``, which marks the end of
@@ -568,7 +572,7 @@ class OllamaLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         max_tokens: int,
-    ) -> AsyncIterator[str | LLMResponse]:
+    ) -> AsyncGenerator[str | LLMResponse, None]:
         """Stream a response from Ollama."""
         text_parts: list[str] = []
         # Tool calls arrive in fragments keyed by index: id and name first,
@@ -610,6 +614,9 @@ class OllamaLLMClient:
                             call["arguments"] += tc.function.arguments or ""
                     finish = choice.finish_reason or finish
         elapsed = time.monotonic() - t0
+        if finish is None:
+            msg = "Ollama stream ended before the model finished its response"
+            raise LLMResponseError(msg)
 
         content: list[ContentBlock] = []
         if text_parts:
@@ -744,7 +751,7 @@ class OpenAILLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         max_tokens: int,
-    ) -> AsyncIterator[str | LLMResponse]:
+    ) -> AsyncGenerator[str | LLMResponse, None]:
         """Stream a response from the Responses API."""
         final = None
         t0 = time.monotonic()
@@ -763,7 +770,10 @@ class OpenAILLMClient:
                 stream=True,
             )
             async for event in stream:
-                if event.type == "response.output_text.delta":
+                if (
+                    event.type == "response.output_text.delta"
+                    or event.type == "response.refusal.delta"
+                ):
                     yield event.delta
                 elif event.type == "response.completed" or event.type == "response.incomplete":
                     final = event.response

@@ -640,6 +640,13 @@ async def test_ollama_does_not_retry():
     assert len(server.requests) == 1
 
 
+async def test_ollama_stream_without_finish_reason_is_an_error():
+    server = _Server(_chat_stream([({"content": "partial"}, None)]))
+    client = _attach(OllamaLLMClient(), server)
+    with pytest.raises(LLMResponseError, match="ended before"):
+        await _collect(client)
+
+
 async def test_ollama_context_overflow_error_adds_hint():
     server = _Server(_error(400, "maximum context length is 32768 tokens"))
     client = _attach(OllamaLLMClient(), server)
@@ -657,13 +664,14 @@ def _responses_stream(
     output: list[dict[str, Any]],
     *,
     deltas: tuple[str, ...] = (),
+    delta_type: str = "response.output_text.delta",
     incomplete_reason: str | None = None,
 ) -> bytes:
     events: list[tuple[str | None, Any]] = [
         (
-            "response.output_text.delta",
+            delta_type,
             {
-                "type": "response.output_text.delta",
+                "type": delta_type,
                 "item_id": "msg_1",
                 "output_index": 0,
                 "content_index": 0,
@@ -780,6 +788,24 @@ async def test_openai_responses_incomplete_is_max_tokens():
     client = _attach(OpenAILLMClient(api_key="sk-test"), server)
     _, response = await _collect(client)
     assert response.stop_reason == "max_tokens"
+
+
+async def test_openai_refusal_text_is_streamed():
+    refusal = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "refusal", "refusal": "I can't help with that."}],
+    }
+    server = _Server(
+        _responses_stream(
+            [refusal], deltas=("I can't ", "help with that."), delta_type="response.refusal.delta"
+        )
+    )
+    client = _attach(OpenAILLMClient(api_key="sk-test"), server)
+    deltas, _ = await _collect(client)
+    assert "".join(deltas) == "I can't help with that."
 
 
 async def test_openai_auth_error_is_configuration_error():

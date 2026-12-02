@@ -1,6 +1,6 @@
 """Helpers for fake LLM clients in tests."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from datasight.llm import TextBlock
@@ -13,7 +13,7 @@ class StreamFromCreate:
     response itself, like the real clients.
     """
 
-    async def stream_message(self, **kwargs: Any) -> AsyncIterator[Any]:
+    async def stream_message(self, **kwargs: Any) -> AsyncGenerator[Any, None]:
         response = await self.create_message(**kwargs)  # ty: ignore[unresolved-attribute]
         for block in response.content:
             if isinstance(block, TextBlock):

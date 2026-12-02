@@ -14,6 +14,7 @@ import time
 from decimal import Decimal
 from hashlib import blake2b
 from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,6 +26,7 @@ from datasight.chart import build_chart_html
 from datasight.cost import build_cost_data
 from datasight.exceptions import LLMResponseError, QueryError, QueryTimeoutError
 from datasight.llm import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
     LLMClient,
     LLMResponse,
     TextBlock,
@@ -1197,7 +1199,7 @@ class TurnEnd:
 
 AgentEvent = TextDelta | ToolCalls | TurnEnd
 
-DEFAULT_MAX_TOKENS: int = 4096
+DEFAULT_MAX_TOKENS: int = DEFAULT_MAX_OUTPUT_TOKENS
 
 # Start of the suggestions section (``\n---\n`` + JSON array). Streamed text is
 # held back from this marker on, so suggestions never flash up in the answer.
@@ -1247,23 +1249,28 @@ async def run_agent_turn(  # noqa: C901
         streamed = ""
         buffer = ""
         response = None
-        async for item in llm_client.stream_message(
-            model=model,
-            system=system_prompt,
-            messages=trim(messages) if trim else messages,
-            tools=tools,
-            max_tokens=max_tokens,
-        ):
-            if isinstance(item, LLMResponse):
-                response = item
-                continue
-            buffer += item
-            marker = buffer.find(_SUGGESTIONS_MARKER)
-            # Without the marker, hold back a tail that could be its start.
-            limit = marker if marker >= 0 else max(len(buffer) - len(_SUGGESTIONS_MARKER), 0)
-            if limit > len(streamed):
-                yield TextDelta(buffer[len(streamed) : limit])
-                streamed = buffer[:limit]
+        # aclosing: if the consumer stops mid-stream, release the provider's
+        # HTTP stream now rather than at garbage collection.
+        async with aclosing(
+            llm_client.stream_message(
+                model=model,
+                system=system_prompt,
+                messages=trim(messages) if trim else messages,
+                tools=tools,
+                max_tokens=max_tokens,
+            )
+        ) as stream:
+            async for item in stream:
+                if isinstance(item, LLMResponse):
+                    response = item
+                    continue
+                buffer += item
+                marker = buffer.find(_SUGGESTIONS_MARKER)
+                # Without the marker, hold back a tail that could be its start.
+                limit = marker if marker >= 0 else max(len(buffer) - len(_SUGGESTIONS_MARKER), 0)
+                if limit > len(streamed):
+                    yield TextDelta(buffer[len(streamed) : limit])
+                    streamed = buffer[:limit]
         if response is None:
             msg = "LLM stream ended without a response"
             raise LLMResponseError(msg)
@@ -1430,48 +1437,53 @@ async def run_agent_loop(
     messages.append({"role": "user", "content": question})
 
     collected: list[ToolResult] = []
-    async for event in run_agent_turn(
-        llm_client=llm_client,
-        model=model,
-        system_prompt=system_prompt,
-        messages=messages,
-        tools=WEB_TOOLS if tools is None else tools,
-        max_tokens=max_tokens,
-        max_iterations=max_iterations,
-        max_cost_usd=max_cost_usd,
-        provider=provider,
-    ):
-        if isinstance(event, ToolCalls):
-            for call in event.calls:
-                result = await execute_tool(
-                    call.name,
-                    dict(call.input),
-                    run_sql=run_sql,
-                    schema_map=schema_map,
-                    dialect=dialect,
-                    measure_rules=measure_rules,
-                    query_logger=query_logger,
-                    session_id=session_id,
-                    user_question=question,
-                    turn_id=turn_id,
+    # aclosing: if a tool raises, the turn still records results for the
+    # pending tool calls before the error propagates.
+    async with aclosing(
+        run_agent_turn(
+            llm_client=llm_client,
+            model=model,
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=WEB_TOOLS if tools is None else tools,
+            max_tokens=max_tokens,
+            max_iterations=max_iterations,
+            max_cost_usd=max_cost_usd,
+            provider=provider,
+        )
+    ) as turn:
+        async for event in turn:
+            if isinstance(event, ToolCalls):
+                for call in event.calls:
+                    result = await execute_tool(
+                        call.name,
+                        dict(call.input),
+                        run_sql=run_sql,
+                        schema_map=schema_map,
+                        dialect=dialect,
+                        measure_rules=measure_rules,
+                        query_logger=query_logger,
+                        session_id=session_id,
+                        user_question=question,
+                        turn_id=turn_id,
+                    )
+                    collected.append(result)
+                    event.results.append(result.result_text)
+            elif isinstance(event, TurnEnd):
+                text = event.text
+                if event.notice:
+                    text = f"{text}\n\n{event.notice}" if text else event.notice
+                return AgentResult(
+                    text=text,
+                    suggestions=event.suggestions,
+                    tool_results=collected,
+                    total_input_tokens=event.usage.input_tokens,
+                    total_output_tokens=event.usage.output_tokens,
+                    total_cache_creation_input_tokens=event.usage.cache_creation_input_tokens,
+                    total_cache_read_input_tokens=event.usage.cache_read_input_tokens,
+                    total_elapsed_seconds=event.usage.elapsed_seconds,
+                    api_calls=event.api_calls,
+                    truncated=event.reason == "max_tokens",
                 )
-                collected.append(result)
-                event.results.append(result.result_text)
-        elif isinstance(event, TurnEnd):
-            text = event.text
-            if event.notice:
-                text = f"{text}\n\n{event.notice}" if text else event.notice
-            return AgentResult(
-                text=text,
-                suggestions=event.suggestions,
-                tool_results=collected,
-                total_input_tokens=event.usage.input_tokens,
-                total_output_tokens=event.usage.output_tokens,
-                total_cache_creation_input_tokens=event.usage.cache_creation_input_tokens,
-                total_cache_read_input_tokens=event.usage.cache_read_input_tokens,
-                total_elapsed_seconds=event.usage.elapsed_seconds,
-                api_calls=event.api_calls,
-                truncated=event.reason == "max_tokens",
-            )
     msg = "Agent turn ended without a result"
     raise RuntimeError(msg)
