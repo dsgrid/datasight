@@ -16,7 +16,7 @@ from datasight.cli_helpers import format_epilog
 
             datasight run
             datasight run --project-dir eia-demo
-            datasight run --port 9000 --model gpt-4o
+            datasight run --port 9000 --model claude-opus-5-5
             datasight run --unix-socket /tmp/datasight.sock
         """
     )

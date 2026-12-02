@@ -20,8 +20,9 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+import anyio
 import pandas as pd
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import (
@@ -36,9 +37,11 @@ from loguru import logger
 
 from datasight.agent import (
     MAX_MAP_LAYERS,
+    TextDelta,
+    TurnEnd,
+    run_agent_turn,
     df_to_html_table,
     execute_tool,
-    extract_suggestions,
     normalize_map_input,
 )
 from datasight.chart import item_queries
@@ -73,7 +76,15 @@ from datasight.exceptions import (
     LLMError,
     ProjectError,
 )
-from datasight.llm import LLMClient, TextBlock, ToolUseBlock, create_llm_client, serialize_content
+from datasight.llm import (
+    SUPPORTED_PROVIDERS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    REASONING_BLOCK_TYPES,
+    LLMClient,
+    ToolUseBlock,
+    create_llm_client,
+    drop_blocks,
+)
 from datasight.prompts import WEB_TOOLS, build_system_prompt
 from datasight.query_log import QueryLogger
 from datasight.recent_projects import (
@@ -579,7 +590,7 @@ class AppState:
         self.llm_client: LLMClient | None = None
         self.sql_runner: SqlRunner | None = None
         self.system_prompt: str = ""
-        self.model: str = "claude-haiku-4-5-20251001"
+        self.model: str = "claude-haiku-5-5"
         self.llm_provider: str = "anthropic"
         self.conversations: ConversationStore | None = None
         self.bookmarks: BookmarkStore | None = None
@@ -606,7 +617,8 @@ class AppState:
         self._insight_cache: dict[str, Any] = {}
         self._max_history_pairs = 10
         self.max_cost_usd_per_turn: float | None = 1.0
-        self.max_output_tokens: int = 4096
+        # MAX_OUTPUT_TOKENS; None means the provider's default.
+        self.output_token_limit: int | None = None
         # Per-session locks to prevent concurrent chat on the same session
         self._session_locks: dict[str, asyncio.Lock] = {}
         # Lock for state-level mutations (project load, settings changes)
@@ -723,29 +735,45 @@ class AppState:
         if self.conversations is not None:
             await asyncio.to_thread(self.conversations.save, session_id)
 
+    @property
+    def max_output_tokens(self) -> int:
+        """Output-token budget per LLM call."""
+        return self.output_token_limit or DEFAULT_MAX_OUTPUT_TOKENS
+
     def trim_messages(
         self,
         messages: list[dict[str, Any]],
         max_history_pairs: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Keep only recent messages to bound input token growth."""
+        """Keep only recent exchanges to bound input token growth.
+
+        Once there are more than ``limit`` exchanges, the oldest are dropped
+        in blocks of ``limit // 2``, so the cut point stays put for several
+        turns and the prompt cache keeps matching the history after it.
+
+        Dropping messages changes the context the remaining reasoning blocks
+        were written in, and Claude rejects such blocks, so the reasoning
+        before the current exchange is removed too (removing all of it is
+        allowed). The current exchange's own blocks were written after the
+        cut and stay.
+        """
         limit = max_history_pairs if max_history_pairs is not None else self._max_history_pairs
-        exchange_starts: list[int] = []
-        for i, msg in enumerate(messages):
-            if msg["role"] == "user" and isinstance(msg["content"], str):
-                exchange_starts.append(i)
-
-        if len(exchange_starts) <= limit:
+        exchange_starts = [
+            i
+            for i, msg in enumerate(messages)
+            if msg["role"] == "user" and isinstance(msg["content"], str)
+        ]
+        excess = len(exchange_starts) - limit
+        if excess <= 0:
             return messages
-
-        cut = exchange_starts[-limit]
-        return messages[cut:]
-
-    def trim_messages_for_provider(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Keep provider-specific chat history within request-size limits."""
-        if self.llm_provider == "github":
-            return self.trim_messages(messages, max_history_pairs=4)
-        return self.trim_messages(messages)
+        step = max(limit // 2, 1)
+        dropped = (excess + step - 1) // step * step
+        current = exchange_starts[-1]
+        cut = exchange_starts[dropped] if dropped < len(exchange_starts) else current
+        return [
+            *drop_blocks(messages[cut:current], REASONING_BLOCK_TYPES),
+            *messages[current:],
+        ]
 
 
 # Global state instance
@@ -1082,7 +1110,7 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     state._max_history_pairs = settings.app.max_history_pairs
     state._response_cache_max = settings.app.response_cache_max
     state.max_cost_usd_per_turn = settings.app.max_cost_usd_per_turn
-    state.max_output_tokens = settings.app.max_output_tokens
+    state.output_token_limit = settings.app.max_output_tokens
 
     log_path = os.environ.get(
         "QUERY_LOG_PATH",
@@ -1418,7 +1446,6 @@ async def generate_chat_response(  # noqa: C901
     await state.save_session(session_id)
 
     is_first_turn = len(messages) == 1
-    max_iterations = 15
 
     # Check cache for first-turn questions
     if is_first_turn:
@@ -1457,152 +1484,44 @@ async def generate_chat_response(  # noqa: C901
 
     _evt_start = len(evt_log)
     _msg_start = len(messages)
+    turn_end: TurnEnd | None = None
 
-    total_input_tokens = 0
-    total_output_tokens = 0
-    total_cache_creation_input_tokens = 0
-    total_cache_read_input_tokens = 0
-    api_calls = 0
+    turn = run_agent_turn(
+        llm_client=state.llm_client,
+        model=state.model,
+        system_prompt=state.system_prompt,
+        messages=messages,
+        tools=WEB_TOOLS,
+        max_tokens=state.max_output_tokens,
+        max_cost_usd=state.max_cost_usd_per_turn,
+        provider=state.llm_provider,
+        trim=state.trim_messages,
+    )
+    try:
+        async for event in turn:
+            if isinstance(event, TextDelta):
+                yield f"event: token\ndata: {json.dumps({'text': event.text})}\n\n"
+                continue
+            if isinstance(event, TurnEnd):
+                turn_end = event
+                continue
 
-    for _ in range(max_iterations):
-        # Stop early if the client disconnected (e.g. user clicked Stop)
-        if request is not None and await request.is_disconnected():
-            logger.info(
-                f"[chat] Client disconnected, stopping generation for session {session_id}"
-            )
-            return
-
-        trimmed = state.trim_messages_for_provider(messages)
-        try:
-            response = await state.llm_client.create_message(
-                model=state.model,
-                max_tokens=state.max_output_tokens,
-                system=state.system_prompt,
-                tools=WEB_TOOLS,
-                messages=trimmed,
-            )
-        except LLMError as e:
-            logger.error(f"LLM API error: {e}")
-            evt_log.append(
-                {
-                    "event": EventType.ASSISTANT_MESSAGE,
-                    "data": {"text": f"Error: {e}"},
-                }
-            )
-            await state.save_session(session_id)
-            yield f"event: token\ndata: {json.dumps({'text': f'Error: {e}'})}\n\n"
-            yield "event: done\ndata: {}\n\n"
-            return
-        except Exception as e:
-            logger.exception("Unexpected LLM error")
-            evt_log.append(
-                {
-                    "event": EventType.ASSISTANT_MESSAGE,
-                    "data": {"text": f"Error: {e}"},
-                }
-            )
-            await state.save_session(session_id)
-            yield f"event: token\ndata: {json.dumps({'text': f'Error: {e}'})}\n\n"
-            yield "event: done\ndata: {}\n\n"
-            return
-
-        api_calls += 1
-        total_input_tokens += response.usage.input_tokens
-        total_output_tokens += response.usage.output_tokens
-        total_cache_creation_input_tokens += response.usage.cache_creation_input_tokens
-        total_cache_read_input_tokens += response.usage.cache_read_input_tokens
-        logger.info(
-            f"[tokens] call={api_calls} "
-            f"input={response.usage.input_tokens} output={response.usage.output_tokens} "
-            f"cache_create={response.usage.cache_creation_input_tokens} "
-            f"cache_read={response.usage.cache_read_input_tokens}"
-        )
-
-        if state.max_cost_usd_per_turn is not None:
-            running_cost = build_cost_data(
-                state.model,
-                api_calls,
-                total_input_tokens,
-                total_output_tokens,
-                cache_creation_input_tokens=total_cache_creation_input_tokens,
-                cache_read_input_tokens=total_cache_read_input_tokens,
-                provider=state.llm_provider,
-            )["estimated_cost"]
-            if running_cost is not None and running_cost > state.max_cost_usd_per_turn:
-                logger.warning(
-                    f"[chat] Cost budget exceeded: ${running_cost:.4f} > "
-                    f"${state.max_cost_usd_per_turn:.2f} (api_calls={api_calls})"
-                )
-                budget_text = (
-                    f"Stopped: estimated cost ${running_cost:.2f} exceeded the "
-                    f"${state.max_cost_usd_per_turn:.2f} budget for this question. "
-                    "Try a more specific question or raise the budget."
-                )
+            # Tool calls: close the explanation the model wrote before them.
+            if event.text.strip():
                 evt_log.append(
-                    {"event": EventType.ASSISTANT_MESSAGE, "data": {"text": budget_text}}
+                    {"event": EventType.ASSISTANT_MESSAGE, "data": {"text": event.text}}
                 )
-                await state.save_session(session_id)
-                yield f"event: token\ndata: {json.dumps({'text': budget_text})}\n\n"
-                yield "event: done\ndata: {}\n\n"
-                return
+                yield "event: explanation_done\ndata: {}\n\n"
 
-        if response.stop_reason == "max_tokens":
-            logger.warning(
-                f"[chat] LLM response truncated at max_tokens={state.max_output_tokens} "
-                f"(model={state.model}, api_calls={api_calls})"
-            )
-            partial = "".join(b.text for b in response.content if isinstance(b, TextBlock))
-            notice = (
-                f"\n\n_Response truncated: model hit the {state.max_output_tokens}-token "
-                "output limit. Try a narrower question or raise MAX_OUTPUT_TOKENS._"
-            )
-            final_text = (partial + notice) if partial else notice.lstrip()
-            messages.append({"role": "assistant", "content": final_text})
-            evt_log.append({"event": EventType.ASSISTANT_MESSAGE, "data": {"text": final_text}})
-            await state.save_session(session_id)
-            yield f"event: token\ndata: {json.dumps({'text': final_text})}\n\n"
-            yield "event: done\ndata: {}\n\n"
-            return
-
-        if response.stop_reason == "tool_use":
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": serialize_content(response.content),
-                }
-            )
-
-            # Stream text blocks before tool execution
-            for block in response.content:
-                if isinstance(block, TextBlock) and block.text.strip():
-                    for word_i, word in enumerate(block.text.split(" ")):
-                        chunk = word if word_i == 0 else " " + word
-                        yield f"event: token\ndata: {json.dumps({'text': chunk})}\n\n"
-                    evt_log.append(
-                        {
-                            "event": EventType.ASSISTANT_MESSAGE,
-                            "data": {"text": block.text},
-                        }
-                    )
-                    yield "event: explanation_done\ndata: {}\n\n"
-
-            tool_results = []
-            tool_blocks = [b for b in response.content if isinstance(b, ToolUseBlock)]
-            disconnected = False
-            for block in tool_blocks:
-                # Check for client disconnect before running each tool
-                if not disconnected and request is not None and await request.is_disconnected():
+            for block in event.calls:
+                # Stop if the client disconnected (e.g. the user clicked Stop).
+                if request is not None and await request.is_disconnected():
                     logger.info("[chat] Client disconnected before tool execution, stopping")
-                    disconnected = True
-
-                if disconnected:
-                    tool_results.append(
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": "Request cancelled by user.",
-                        }
-                    )
+                    event.cancelled = True
+                    event.results.append("Request cancelled by user.")
+                    continue
+                if event.cancelled:
+                    event.results.append("Request cancelled by user.")
                     continue
 
                 tool_input = dict(block.input)
@@ -1631,13 +1550,7 @@ async def generate_chat_response(  # noqa: C901
                         if skip_reason is not None:
                             break
                     if skip_reason is not None:
-                        tool_results.append(
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": skip_reason,
-                            }
-                        )
+                        event.results.append(skip_reason)
                         continue
                     if block.name == "visualize_map":
                         # Pick up edited layer SQL.
@@ -1655,6 +1568,9 @@ async def generate_chat_response(  # noqa: C901
                     user_question=message,
                     turn_id=turn_id,
                 )
+                # Record the result before yielding: if the client leaves
+                # during a yield below, the turn must not mark this tool as unrun.
+                event.results.append(result_text)
 
                 is_chart = plotly_spec is not None
                 if result_html or is_chart:
@@ -1698,140 +1614,74 @@ async def generate_chat_response(  # noqa: C901
                             )
                         )
                     await state.save_session(session_id)
-
-                tool_results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": result_text,
-                    }
-                )
-
-            messages.append({"role": "user", "content": tool_results})
-            continue
-
-        # Final text response
-        text = "".join(b.text for b in response.content if isinstance(b, TextBlock))
-        suggestions = extract_suggestions(text)
-        if suggestions:
-            text = re.split(r"\n---\s*\n", text, maxsplit=1)[0].rstrip()
-
-        messages.append({"role": "assistant", "content": text})
-        evt_log.append({"event": EventType.ASSISTANT_MESSAGE, "data": {"text": text}})
+    except Exception as e:
+        # Lets the turn record results for tool calls it was waiting on.
+        await turn.aclose()
+        if isinstance(e, LLMError):
+            logger.error(f"LLM API error: {e}")
+        else:
+            logger.exception("Unexpected LLM error")
+        evt_log.append({"event": EventType.ASSISTANT_MESSAGE, "data": {"text": f"Error: {e}"}})
         await state.save_session(session_id)
-
-        for i, word in enumerate(text.split(" ")):
-            chunk = word if i == 0 else " " + word
-            yield f"event: token\ndata: {json.dumps({'text': chunk})}\n\n"
-            await asyncio.sleep(0.015)
-
-        log_query_cost(
-            state.model,
-            api_calls,
-            total_input_tokens,
-            total_output_tokens,
-            cache_creation_input_tokens=total_cache_creation_input_tokens,
-            cache_read_input_tokens=total_cache_read_input_tokens,
-            provider=state.llm_provider,
-        )
-        cost_data = build_cost_data(
-            state.model,
-            api_calls,
-            total_input_tokens,
-            total_output_tokens,
-            cache_creation_input_tokens=total_cache_creation_input_tokens,
-            cache_read_input_tokens=total_cache_read_input_tokens,
-            provider=state.llm_provider,
-        )
-        if state.query_logger:
-            state.query_logger.log_cost(
-                session_id=session_id,
-                user_question=message,
-                api_calls=api_calls,
-                input_tokens=total_input_tokens,
-                output_tokens=total_output_tokens,
-                cache_creation_input_tokens=total_cache_creation_input_tokens,
-                cache_read_input_tokens=total_cache_read_input_tokens,
-                estimated_cost=cost_data.get("estimated_cost"),
-                turn_id=turn_id,
-            )
-
-        provenance = _build_turn_provenance(
-            turn_id=turn_id,
-            question=message,
-            model=state.model,
-            dialect=state.sql_dialect,
-            project_dir=state.project_dir or "",
-            tools=tool_provenance,
-            cost_data=cost_data,
-            api_calls=api_calls,
-            input_tokens=total_input_tokens,
-            output_tokens=total_output_tokens,
-            cache_creation_input_tokens=total_cache_creation_input_tokens,
-            cache_read_input_tokens=total_cache_read_input_tokens,
-        )
-        evt_log.append({"event": EventType.PROVENANCE, "data": provenance})
-        await state.save_session(session_id)
-        yield f"event: {EventType.PROVENANCE}\ndata: {json.dumps(provenance)}\n\n"
-
-        # Cache first-turn responses
-        if is_first_turn:
-            new_events = evt_log[_evt_start:]
-            new_messages = messages[_msg_start:]
-            state.cache_put(
-                message,
-                {
-                    "events": list(new_events),
-                    "messages": list(new_messages),
-                    "suggestions": suggestions,
-                    "cost": cost_data,
-                },
-            )
-            logger.info(f"[cache] STORED for question: {message[:60]}")
-
-        yield f"event: done\ndata: {json.dumps(cost_data)}\n\n"
-
-        if suggestions:
-            evt_log.append(
-                {
-                    "event": EventType.SUGGESTIONS,
-                    "data": {"suggestions": suggestions},
-                }
-            )
+        yield f"event: token\ndata: {json.dumps({'text': f'Error: {e}'})}\n\n"
+        yield "event: done\ndata: {}\n\n"
+        return
+    except BaseException:
+        # Cancelled, or this generator was closed because the client left.
+        # Close the turn so pending tool calls get results, then save the
+        # finished history before the session lock is released. Shielded:
+        # in a cancelled scope every await here would be cancelled too.
+        with anyio.CancelScope(shield=True):
+            await turn.aclose()
             await state.save_session(session_id)
-            yield f"event: {EventType.SUGGESTIONS}\ndata: {json.dumps({'suggestions': suggestions})}\n\n"
+        raise
+
+    if turn_end is None:
+        # Cancelled: the client is gone, so there is no one to send the rest to.
+        logger.info(f"[chat] Client disconnected, stopped generation for session {session_id}")
+        await state.save_session(session_id)
         return
 
+    text = turn_end.text
+    if turn_end.notice:
+        separator = "\n\n" if text else ""
+        yield f"event: token\ndata: {json.dumps({'text': separator + turn_end.notice})}\n\n"
+        text = text + separator + turn_end.notice
+    evt_log.append({"event": EventType.ASSISTANT_MESSAGE, "data": {"text": text}})
+    await state.save_session(session_id)
+
+    usage = turn_end.usage
     log_query_cost(
         state.model,
-        api_calls,
-        total_input_tokens,
-        total_output_tokens,
-        cache_creation_input_tokens=total_cache_creation_input_tokens,
-        cache_read_input_tokens=total_cache_read_input_tokens,
+        turn_end.api_calls,
+        usage.input_tokens,
+        usage.output_tokens,
+        cache_creation_input_tokens=usage.cache_creation_input_tokens,
+        cache_read_input_tokens=usage.cache_read_input_tokens,
         provider=state.llm_provider,
     )
     cost_data = build_cost_data(
         state.model,
-        api_calls,
-        total_input_tokens,
-        total_output_tokens,
-        cache_creation_input_tokens=total_cache_creation_input_tokens,
-        cache_read_input_tokens=total_cache_read_input_tokens,
+        turn_end.api_calls,
+        usage.input_tokens,
+        usage.output_tokens,
+        cache_creation_input_tokens=usage.cache_creation_input_tokens,
+        cache_read_input_tokens=usage.cache_read_input_tokens,
         provider=state.llm_provider,
     )
     if state.query_logger:
         state.query_logger.log_cost(
             session_id=session_id,
             user_question=message,
-            api_calls=api_calls,
-            input_tokens=total_input_tokens,
-            output_tokens=total_output_tokens,
-            cache_creation_input_tokens=total_cache_creation_input_tokens,
-            cache_read_input_tokens=total_cache_read_input_tokens,
+            api_calls=turn_end.api_calls,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cache_creation_input_tokens=usage.cache_creation_input_tokens,
+            cache_read_input_tokens=usage.cache_read_input_tokens,
             estimated_cost=cost_data.get("estimated_cost"),
             turn_id=turn_id,
         )
+
     provenance = _build_turn_provenance(
         turn_id=turn_id,
         question=message,
@@ -1840,20 +1690,40 @@ async def generate_chat_response(  # noqa: C901
         project_dir=state.project_dir or "",
         tools=tool_provenance,
         cost_data=cost_data,
-        api_calls=api_calls,
-        input_tokens=total_input_tokens,
-        output_tokens=total_output_tokens,
-        cache_creation_input_tokens=total_cache_creation_input_tokens,
-        cache_read_input_tokens=total_cache_read_input_tokens,
+        api_calls=turn_end.api_calls,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cache_creation_input_tokens=usage.cache_creation_input_tokens,
+        cache_read_input_tokens=usage.cache_read_input_tokens,
     )
     evt_log.append({"event": EventType.PROVENANCE, "data": provenance})
     await state.save_session(session_id)
     yield f"event: {EventType.PROVENANCE}\ndata: {json.dumps(provenance)}\n\n"
-    max_iter_text = "Reached maximum number of tool calls. Please try a simpler question."
-    evt_log.append({"event": EventType.ASSISTANT_MESSAGE, "data": {"text": max_iter_text}})
-    await state.save_session(session_id)
-    yield f"event: token\ndata: {json.dumps({'text': max_iter_text})}\n\n"
+
+    # Cache complete first-turn answers
+    if is_first_turn and turn_end.reason == "end_turn":
+        state.cache_put(
+            message,
+            {
+                "events": list(evt_log[_evt_start:]),
+                "messages": list(messages[_msg_start:]),
+                "suggestions": turn_end.suggestions,
+                "cost": cost_data,
+            },
+        )
+        logger.info(f"[cache] STORED for question: {message[:60]}")
+
     yield f"event: done\ndata: {json.dumps(cost_data)}\n\n"
+
+    if turn_end.suggestions:
+        evt_log.append(
+            {"event": EventType.SUGGESTIONS, "data": {"suggestions": turn_end.suggestions}}
+        )
+        await state.save_session(session_id)
+        yield (
+            f"event: {EventType.SUGGESTIONS}\n"
+            f"data: {json.dumps({'suggestions': turn_end.suggestions})}\n\n"
+        )
 
 
 async def _handle_sql_confirmation(
@@ -2136,18 +2006,18 @@ Be concise and helpful. Use markdown formatting.
             return
 
         try:
-            response = await state.llm_client.create_message(
-                model=state.model,
-                max_tokens=1024,
-                system="You are a helpful data analyst. Provide clear, concise summaries.",
-                tools=[],
-                messages=[{"role": "user", "content": prompt}],
-            )
-            for block in response.content:
-                if isinstance(block, TextBlock):
-                    for word_i, word in enumerate(block.text.split(" ")):
-                        chunk = word if word_i == 0 else " " + word
-                        yield f"event: token\ndata: {json.dumps({'text': chunk})}\n\n"
+            async with aclosing(
+                state.llm_client.stream_message(
+                    model=state.model,
+                    max_tokens=state.max_output_tokens,
+                    system="You are a helpful data analyst. Provide clear, concise summaries.",
+                    tools=[],
+                    messages=[{"role": "user", "content": prompt}],
+                )
+            ) as stream:
+                async for item in stream:
+                    if isinstance(item, str):
+                        yield f"event: token\ndata: {json.dumps({'text': item})}\n\n"
             yield "event: done\ndata: {}\n\n"
         except Exception as e:
             logger.exception("Summarize error")
@@ -2293,7 +2163,7 @@ async def _explore_files(request: Request, state: AppState) -> dict[str, Any]:
         state._max_history_pairs = settings.app.max_history_pairs
         state._response_cache_max = settings.app.response_cache_max
         state.max_cost_usd_per_turn = settings.app.max_cost_usd_per_turn
-        state.max_output_tokens = settings.app.max_output_tokens
+        state.output_token_limit = settings.app.max_output_tokens
 
         # Route file-backed exploration through whichever backend the
         # current settings point at (Spark when DB_MODE=spark, else DuckDB).
@@ -2816,22 +2686,20 @@ async def generate_project(request: Request, state: AppState = Depends(get_state
                 timestamps_text=timestamps_text,
             )
 
-            response = await state.llm_client.create_message(
-                model=state.model,
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_msg}],
-                tools=[],
-                max_tokens=4096,
-            )
-
-            # Stream tokens from response
             full_text = ""
-            for block in response.content:
-                if isinstance(block, TextBlock):
-                    full_text += block.text
-                    for word_i, word in enumerate(block.text.split(" ")):
-                        chunk = word if word_i == 0 else " " + word
-                        yield _sse("token", {"text": chunk})
+            async with aclosing(
+                state.llm_client.stream_message(
+                    model=state.model,
+                    system=system_prompt,
+                    messages=[{"role": "user", "content": user_msg}],
+                    tools=[],
+                    max_tokens=state.max_output_tokens,
+                )
+            ) as stream:
+                async for item in stream:
+                    if isinstance(item, str):
+                        full_text += item
+                        yield _sse("token", {"text": item})
 
             # Step 4: Parse and write files
             yield _sse("status", {"step": "writing", "message": "Writing project files..."})
@@ -4468,8 +4336,6 @@ def _has_llm_api_key() -> bool:
         return True
     if provider == "anthropic":
         return bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
-    if provider == "github":
-        return bool(os.environ.get("GITHUB_TOKEN", "").strip())
     if provider == "openai":
         return bool(os.environ.get("OPENAI_API_KEY", "").strip())
     return False
@@ -4489,7 +4355,6 @@ async def get_llm_settings(state: AppState = Depends(get_state)):
         "base_url": os.environ.get(
             {
                 "ollama": "OLLAMA_BASE_URL",
-                "github": "GITHUB_MODELS_BASE_URL",
                 "openai": "OPENAI_BASE_URL",
             }.get(provider, "ANTHROPIC_BASE_URL"),
             "",
@@ -4500,13 +4365,11 @@ async def get_llm_settings(state: AppState = Depends(get_state)):
         # Per-provider env availability so UI can show "Set from environment"
         "env_keys": {
             "anthropic": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
-            "github": bool(os.environ.get("GITHUB_TOKEN", "").strip()),
             "ollama": True,
             "openai": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
         },
         "env_models": {
             "anthropic": os.environ.get("ANTHROPIC_MODEL", ""),
-            "github": os.environ.get("GITHUB_MODELS_MODEL", ""),
             "ollama": os.environ.get("OLLAMA_MODEL", ""),
             "openai": os.environ.get("OPENAI_MODEL", ""),
         },
@@ -4529,7 +4392,7 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
     """Update LLM configuration and reinitialize the client.
 
     Request body:
-        provider: "anthropic" | "ollama" | "github" | "openai"
+        provider: "anthropic" | "ollama" | "openai"
         api_key: API key (optional for ollama)
         model: model name
         base_url: custom base URL (optional)
@@ -4539,6 +4402,11 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
     api_key = body.get("api_key", "")
     model = body.get("model", "")
     base_url = body.get("base_url", "")
+    if not isinstance(provider, str) or provider not in SUPPORTED_PROVIDERS:
+        valid = ", ".join(sorted(SUPPORTED_PROVIDERS))
+        raise HTTPException(
+            status_code=400, detail=f"Unknown LLM provider {provider!r}. Choose one of: {valid}."
+        )
 
     async with state.state_lock:
         # Set environment variables for the chosen provider
@@ -4556,13 +4424,6 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
                 os.environ["OLLAMA_MODEL"] = model
             if base_url:
                 os.environ["OLLAMA_BASE_URL"] = base_url
-        elif provider == "github":
-            if api_key:
-                os.environ["GITHUB_TOKEN"] = api_key
-            if model:
-                os.environ["GITHUB_MODELS_MODEL"] = model
-            if base_url:
-                os.environ["GITHUB_MODELS_BASE_URL"] = base_url
         elif provider == "openai":
             if api_key:
                 os.environ["OPENAI_API_KEY"] = api_key
@@ -4587,7 +4448,9 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
         try:
             await state.llm_client.create_message(
                 model=state.model,
-                max_tokens=1,
+                # The Responses API's minimum. Thinking models may stop at the
+                # limit without answering, which still proves the connection.
+                max_tokens=16,
                 system="Reply with OK.",
                 messages=[{"role": "user", "content": "ping"}],
                 tools=[],
@@ -4609,13 +4472,11 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
         "error": error_msg if not connected else "",
         "env_keys": {
             "anthropic": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
-            "github": bool(os.environ.get("GITHUB_TOKEN", "").strip()),
             "ollama": True,
             "openai": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
         },
         "env_models": {
             "anthropic": os.environ.get("ANTHROPIC_MODEL", ""),
-            "github": os.environ.get("GITHUB_MODELS_MODEL", ""),
             "ollama": os.environ.get("OLLAMA_MODEL", ""),
             "openai": os.environ.get("OPENAI_MODEL", ""),
         },

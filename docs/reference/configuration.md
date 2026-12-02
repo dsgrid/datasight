@@ -14,14 +14,14 @@ datasight config init
 ```
 
 …to create `~/.config/datasight/.env` (honors `XDG_CONFIG_HOME`) from a
-template. Put credentials such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and
-`GITHUB_TOKEN` there. Then each project's `.env` only needs to set provider,
+template. Put credentials such as `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`
+there. Then each project's `.env` only needs to set provider,
 model, and database — for example:
 
 ```bash
 # project .env
 LLM_PROVIDER=openai
-OPENAI_MODEL=gpt-4o
+OPENAI_MODEL=gpt-6.1-terra
 DB_MODE=duckdb
 DB_PATH=./my_database.duckdb
 ```
@@ -42,7 +42,7 @@ datasight config show
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `LLM_PROVIDER` | `anthropic` | LLM backend: `anthropic`, `openai`, `github`, or `ollama` |
+| `LLM_PROVIDER` | `anthropic` | LLM backend: `anthropic`, `openai`, or `ollama` |
 
 For help picking a provider, see [Choosing an LLM](../use/concepts/choosing-an-llm.md).
 
@@ -51,7 +51,7 @@ For help picking a provider, see [Choosing an LLM](../use/concepts/choosing-an-l
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `ANTHROPIC_API_KEY` | *(required)* | Anthropic API key |
-| `ANTHROPIC_MODEL` | `claude-haiku-4-5-20251001` | Model name. Haiku is recommended for most use cases; it handles SQL generation well at a fraction of the cost of larger models. |
+| `ANTHROPIC_MODEL` | `claude-haiku-5-5` | Model name. Haiku is recommended for most use cases; it handles SQL generation well at a fraction of the cost of larger models. |
 | `ANTHROPIC_BASE_URL` | — | Custom API endpoint (e.g. Azure AI Foundry, AWS Bedrock gateway) |
 
 ### OpenAI settings (when `LLM_PROVIDER=openai`)
@@ -59,16 +59,8 @@ For help picking a provider, see [Choosing an LLM](../use/concepts/choosing-an-l
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OPENAI_API_KEY` | *(required)* | OpenAI API key |
-| `OPENAI_MODEL` | `gpt-4o-mini` | Model name. `gpt-4o-mini` handles most SQL generation well; step up to `gpt-4o` for harder schemas. |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Custom API endpoint (e.g. Azure OpenAI, corporate gateway) |
-
-### GitHub Models settings (when `LLM_PROVIDER=github`)
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `GITHUB_TOKEN` | *(required)* | Token with GitHub Models access. Either the output of `gh auth token` (if you use the GitHub CLI) or a fine-grained PAT with the `Models: read` permission — *not* a classic PAT or git push credential. |
-| `GITHUB_MODELS_MODEL` | `gpt-4o` | Model name available on [GitHub Models](https://github.com/marketplace/models) |
-| `GITHUB_MODELS_BASE_URL` | `https://models.inference.ai.azure.com` | GitHub Models API endpoint |
+| `OPENAI_MODEL` | `gpt-6-luna` | Model name. `gpt-6-luna` handles most SQL generation well; step up to `gpt-6.1-terra` or `gpt-6.2-sol` for harder schemas. |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Custom API endpoint (e.g. Azure OpenAI, corporate gateway). datasight calls the Responses API (`/responses`), which current OpenAI models need for tool calls, so the endpoint must serve it. |
 
 ### Ollama settings (when `LLM_PROVIDER=ollama`)
 

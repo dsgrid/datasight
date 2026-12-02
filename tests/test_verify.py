@@ -8,6 +8,7 @@ import duckdb
 import pandas as pd
 import pytest
 
+from tests._llm_fakes import StreamFromCreate
 from datasight.llm import LLMResponse, TextBlock, ToolUseBlock, Usage
 from datasight.verify import (
     AmbiguityResult,
@@ -28,7 +29,7 @@ from datasight.verify import (
 # ---------------------------------------------------------------------------
 
 
-class FakeLLMClient:
+class FakeLLMClient(StreamFromCreate):
     """Scripted LLM that returns pre-programmed responses in sequence."""
 
     def __init__(self, responses: list[LLMResponse]):
@@ -213,6 +214,21 @@ async def test_run_single_verification_passes_with_expectations(run_sql):
     assert result.execution_time_ms >= 0
 
 
+async def test_run_single_verification_reports_truncated_response(run_sql):
+    client = FakeLLMClient([LLMResponse(content=[], stop_reason="max_tokens")])
+    result = await run_single_verification(
+        question="How many orders?",
+        reference_sql="SELECT COUNT(*) FROM orders",
+        expectation=Expectation(),
+        llm_client=client,
+        model="test-model",
+        system_prompt="sys",
+        run_sql=run_sql,
+    )
+    assert result.error is not None
+    assert "output token limit" in result.error
+
+
 async def test_run_single_verification_fails_row_count(run_sql):
     client = FakeLLMClient([_tool_use("SELECT * FROM products"), _end()])
     result = await run_single_verification(
@@ -370,7 +386,7 @@ async def test_run_single_verification_tool_error_recovers(run_sql):
 async def test_run_single_verification_outer_exception(monkeypatch):
     """An exception raised by the LLM client itself populates result.error."""
 
-    class Boom:
+    class Boom(StreamFromCreate):
         async def create_message(self, **kwargs):
             msg = "kaboom"
             raise RuntimeError(msg)

@@ -16,7 +16,7 @@ into SQL, runs it, and gives you a table, interactive chart, or map — no SQL k
 
 - A terminal (macOS Terminal, Linux shell, or Windows PowerShell)
 - Python 3.11+, or [uv](https://docs.astral.sh/uv/) (which installs Python for you)
-- **An API key** from one AI provider — or a free GitHub account. See
+- **An API key** from one AI provider — or a local Ollama install. See
   [Choosing an AI provider](use/concepts/choosing-an-llm.md) if you're not sure which to pick.
   Not sure what an API key is? See the [Glossary](glossary.md).
 
@@ -42,7 +42,7 @@ datasight run
 
 **Don't have an API key yet?** [Install datasight](use/how-to/install.md#configure-an-ai-provider)
 walks you through getting one in about two minutes (or skipping the key entirely with
-GitHub Models on the free tier).
+a local Ollama model).
 
 The sidebar shows your tables and suggested starter questions. Type anything in the
 chat input — *"What are the top 10 power plants by total generation?"* — and datasight

@@ -30,7 +30,7 @@ from typing import Any
 
 from loguru import logger
 
-from datasight.llm import LLMClient, TextBlock, ToolUseBlock
+from datasight.llm import DEFAULT_MAX_OUTPUT_TOKENS, LLMClient, TextBlock, ToolUseBlock
 from datasight.tidy import TidySuggestion
 from datasight.tidy_review import _parse_proposal
 
@@ -291,7 +291,7 @@ async def propose_reshapes(
     schema_info: list[dict[str, Any]],
     deterministic_hits: list[dict[str, Any]],
     samples: dict[str, list[dict[str, Any]]] | None = None,
-    max_tokens: int = 4096,
+    max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
 ) -> ProposeResult:
     """Ask the LLM for tidy-reshape proposals and parse the structured response.
 
@@ -309,6 +309,10 @@ async def propose_reshapes(
         tools=[PROPOSE_RESHAPES_TOOL],
         messages=[{"role": "user", "content": user_message}],
     )
+    if response.stop_reason == "max_tokens":
+        # A truncated tool call has incomplete input; don't report "no proposals".
+        msg = "LLM response was cut off at the output token limit"
+        raise RuntimeError(msg)
     raw_proposals: list[dict[str, Any]] = []
     for block in response.content:
         if isinstance(block, ToolUseBlock) and block.name == "propose_reshapes":

@@ -35,17 +35,6 @@ class TestLLMSettingsProperties:
         assert s.api_key == "ollama"
         assert s.base_url == "http://localhost:11434/v1"
 
-    def test_github_provider_properties(self):
-        s = LLMSettings(
-            provider="github",
-            github_token="tok",
-            github_models_model="gpt-4o-mini",
-            github_models_base_url="https://github.example/models",
-        )
-        assert s.model == "gpt-4o-mini"
-        assert s.api_key == "tok"
-        assert s.base_url == "https://github.example/models"
-
     def test_anthropic_provider_properties(self):
         s = LLMSettings(
             provider="anthropic",
@@ -103,13 +92,10 @@ class TestLLMProviderBranches:
         assert s.llm.provider == "ollama"
         assert s.llm.model == "qwen"
 
-    def test_github_provider(self, monkeypatch):
+    def test_github_provider_explains_retirement(self, monkeypatch):
         monkeypatch.setenv("LLM_PROVIDER", "github")
-        monkeypatch.setenv("GITHUB_TOKEN", "gt")
-        monkeypatch.setenv("DB_PATH", "/tmp/x.duckdb")
-        s = Settings.from_env()
-        assert s.llm.provider == "github"
-        assert s.llm.api_key == "gt"
+        with pytest.raises(ConfigurationError, match="dropped GitHub Models"):
+            Settings.from_env()
 
     def test_unknown_provider_raises(self, monkeypatch):
         monkeypatch.setenv("LLM_PROVIDER", "mystery-llm")
@@ -130,14 +116,6 @@ class TestValidate:
         )
         errors = s.validate()
         assert any("ANTHROPIC_API_KEY" in e for e in errors)
-
-    def test_validate_github_missing_token(self):
-        s = Settings(
-            llm=LLMSettings(provider="github", github_token=""),
-            database=DatabaseSettings(mode="duckdb", path="/tmp/x.duckdb"),
-        )
-        errors = s.validate()
-        assert any("GITHUB_TOKEN" in e for e in errors)
 
     def test_validate_duckdb_missing_path(self):
         s = Settings(

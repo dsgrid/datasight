@@ -28,7 +28,7 @@ from datasight.cli_helpers import format_epilog
             datasight verify
             datasight verify --static-only
             datasight verify --queries verification.yaml
-            datasight verify --model gpt-4o
+            datasight verify --model claude-opus-5-5
 
         Add expected results to queries.yaml entries:
 

@@ -25,6 +25,7 @@ import duckdb
 import pytest
 from click.testing import CliRunner
 
+from tests._llm_fakes import StreamFromCreate
 from datasight.cli import cli
 from datasight.tidy import ColumnMapping, Dimension, TidySuggestion
 from datasight.tidy_review import (
@@ -1254,7 +1255,7 @@ def test_parse_llm_proposals_handles_non_dict_entry():
 # ---------------------------------------------------------------------------
 
 
-class _FakeLLMClient:
+class _FakeLLMClient(StreamFromCreate):
     """Scripted LLM that returns one canned response per call.
 
     Mirrors the FakeLLMClient pattern in test_verify.py so tidy review

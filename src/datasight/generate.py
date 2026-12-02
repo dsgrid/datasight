@@ -296,8 +296,7 @@ def parse_and_validate_response(text: str, stop_reason: str) -> tuple[str, str |
             "extended thinking, etc.) often spend thousands of tokens on "
             "hidden <think> content before any visible output. "
             "Try a non-reasoning model, or pass --max-tokens with a "
-            "larger value (subject to provider limits — GitHub Models "
-            "caps output around 8K)."
+            "larger value."
         )
         raise GenerationResponseError(msg)
     msg = (

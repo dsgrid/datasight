@@ -71,7 +71,7 @@ def test_config_init_creates_global_file(isolated_xdg):
     text = dest.read_text(encoding="utf-8")
     assert "ANTHROPIC_API_KEY" in text
     assert "OPENAI_API_KEY" in text
-    assert "GITHUB_TOKEN" in text
+    assert "GITHUB_TOKEN" not in text
 
 
 def test_config_init_does_not_overwrite_by_default(isolated_xdg):

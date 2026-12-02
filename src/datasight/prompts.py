@@ -18,6 +18,9 @@ RUN_SQL_TOOL: dict[str, Any] = {
         "Execute a SQL query against the database and return results as a table. "
         "Always use this tool instead of writing SQL inline."
     ),
+    # Anthropic and OpenAI guarantee the input matches the schema. The chart and
+    # map tools take free-form Plotly objects, which strict schemas can't express.
+    "strict": True,
     "input_schema": {
         "type": "object",
         "properties": {
@@ -27,6 +30,7 @@ RUN_SQL_TOOL: dict[str, Any] = {
             }
         },
         "required": ["sql"],
+        "additionalProperties": False,
     },
 }
 

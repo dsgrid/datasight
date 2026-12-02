@@ -216,7 +216,7 @@ datasight tidy review --from reshape_plan.json --apply-all
 ```
 
 `tidy review` requires a configured LLM provider (an API key for
-Anthropic / GitHub Models, or a running local Ollama). The deterministic
+Anthropic or OpenAI, or a running local Ollama). The deterministic
 `tidy {suggest,view,table}` commands above do not.
 
 See [Curate datasets with `tidy review`](curate-with-tidy-review.md) for

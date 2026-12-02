@@ -15,7 +15,7 @@ uv tool install datasight
 
 Don't have [uv](https://docs.astral.sh/uv/) yet? See
 [Install datasight](../how-to/install.md) for the one-line installer.
-This includes DuckDB, SQLite, PostgreSQL, Anthropic, GitHub Models, and
+This includes DuckDB, SQLite, PostgreSQL, Anthropic, OpenAI, and
 Ollama — no extras needed.
 
 ## 2. Download a demo dataset
@@ -43,7 +43,7 @@ ANTHROPIC_API_KEY=sk-ant-...
 → **API Keys** → **Create Key**. Copy the value (it starts with `sk-ant-`) and paste it
 into `.env` on the line above. No quotes, no spaces around the `=`.
 
-Using GitHub Models or a local Ollama instance instead? See
+Using OpenAI or a local Ollama instance instead? See
 [Set up a project](../../project-setup/tutorials/set-up-project.md#configure) for the alternative
 `.env` configurations.
 

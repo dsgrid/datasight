@@ -17,8 +17,6 @@ DATASIGHT_ENV_VARS: tuple[str, ...] = (
     "ANTHROPIC_BASE_URL",
     "OLLAMA_MODEL",
     "OLLAMA_BASE_URL",
-    "GITHUB_TOKEN",
-    "GITHUB_MODEL",
     "FLIGHT_URI",
     "FLIGHT_TOKEN",
     "POSTGRES_HOST",

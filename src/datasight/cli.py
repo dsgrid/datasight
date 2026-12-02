@@ -32,7 +32,7 @@ from datasight.data_profile import (
     find_table_info,
     format_measure_prompt_context,
 )
-from datasight.llm import create_llm_client
+from datasight.llm import DEFAULT_MAX_OUTPUT_TOKENS, create_llm_client
 from datasight.settings import Settings, load_global_env
 
 
@@ -250,7 +250,7 @@ async def run_ask_pipeline(
             turn_id=turn_id,
             max_cost_usd=settings.app.max_cost_usd_per_turn,
             provider=settings.llm.provider,
-            max_tokens=settings.app.max_output_tokens,
+            max_tokens=settings.app.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS,
         )
 
         # Mirror the web app: emit a turn-level cost summary so `datasight log
@@ -1443,8 +1443,8 @@ def prepare_web_runtime(
         match settings.llm.provider:
             case "ollama":
                 os.environ["OLLAMA_MODEL"] = resolved_model
-            case "github":
-                os.environ["GITHUB_MODELS_MODEL"] = resolved_model
+            case "openai":
+                os.environ["OPENAI_MODEL"] = resolved_model
             case _:
                 os.environ["ANTHROPIC_MODEL"] = resolved_model
 

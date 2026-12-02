@@ -132,7 +132,7 @@ database, so it requires:
 
 - A project with `DB_MODE=duckdb` and a `DB_PATH`.
 - A configured LLM provider (`LLM_PROVIDER=anthropic` with a real API
-  key, GitHub Models, or a local Ollama instance). The deterministic
+  key, `openai` with a key, or a local Ollama instance). The deterministic
   `tidy {suggest,view,table}` commands work without an API key;
   `tidy review` does not.
 

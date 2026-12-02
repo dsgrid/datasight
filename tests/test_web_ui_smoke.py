@@ -104,7 +104,7 @@ def test_ui_boot_contract_when_unloaded(isolated_web_state: None) -> None:
     }
 
     llm_settings = llm_settings_response.json()
-    assert llm_settings["provider"] in {"anthropic", "ollama", "github"}
+    assert llm_settings["provider"] in {"anthropic", "ollama", "openai"}
     assert "connected" in llm_settings
     assert "model" in llm_settings
 
@@ -259,18 +259,43 @@ def test_dashboard_filter_values_returns_distinct_card_values(
     assert len(payload["values"]) <= 100
 
 
-def test_github_provider_uses_shorter_chat_history(isolated_web_state: None) -> None:
+def test_trim_messages_cuts_in_blocks_and_drops_stale_reasoning(
+    isolated_web_state: None,
+) -> None:
+    """The cut point moves in blocks of limit // 2, so the trimmed prefix (and
+    the prompt cache) stays the same for several turns. Reasoning written
+    before the cut is dropped; the current exchange keeps its own."""
     state = web_app.AppState()
-    state.llm_provider = "github"
+    thinking = {"type": "thinking", "thinking": "", "signature": "s"}
 
-    messages = [
-        {"role": "user", "content": f"question {idx}"}
-        if idx % 2 == 0
-        else {"role": "assistant", "content": "answer"}
-        for idx in range(12)
-    ]
+    def history(exchanges: int) -> list[dict]:
+        messages: list[dict] = []
+        for idx in range(exchanges):
+            messages.append({"role": "user", "content": f"question {idx}"})
+            messages.append(
+                {"role": "assistant", "content": [thinking, {"type": "text", "text": "a"}]}
+            )
+        return messages
 
-    assert state.trim_messages_for_provider(messages) == messages[4:]
+    assert state.trim_messages(history(4), max_history_pairs=4) == history(4)
+
+    # 5 and 6 exchanges with a limit of 4 cut at the same place.
+    for exchanges in (5, 6):
+        messages = history(exchanges)
+        trimmed = state.trim_messages(messages, max_history_pairs=4)
+        assert trimmed[0] == {"role": "user", "content": "question 2"}
+        assert all(
+            b["type"] == "text"
+            for m in trimmed[:-2]
+            if isinstance(m["content"], list)
+            for b in m["content"]
+        )
+        assert trimmed[-1]["content"][0] == thinking
+        # The stored history is untouched.
+        assert messages[1]["content"][0] == thinking
+
+    trimmed = state.trim_messages(history(7), max_history_pairs=4)
+    assert trimmed[0] == {"role": "user", "content": "question 4"}
 
 
 def test_timeseries_overview_when_unloaded(isolated_web_state: None) -> None:

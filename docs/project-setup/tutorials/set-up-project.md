@@ -10,7 +10,7 @@ the schema description and example queries.
 
 - Python 3.11+
 - A database: DuckDB file, SQLite file, PostgreSQL server, or CSV/Parquet/Excel files
-- An AI provider: Anthropic API key, OpenAI API key, GitHub account (free, public), or Ollama (free, local). Not sure which? See [Choosing an AI provider](../../use/concepts/choosing-an-llm.md).
+- An AI provider: Anthropic API key, OpenAI API key, or Ollama (free, local). Not sure which? See [Choosing an AI provider](../../use/concepts/choosing-an-llm.md).
 
 ## Install datasight
 
@@ -21,7 +21,7 @@ uv tool install datasight
 Don't have [uv](https://docs.astral.sh/uv/) yet? See
 [Install datasight](../../use/how-to/install.md). All database
 backends (DuckDB, SQLite, PostgreSQL) and LLM providers (Anthropic,
-GitHub Models, Ollama) are included.
+OpenAI, Ollama) are included.
 
 ## Store API keys once (recommended)
 
@@ -34,7 +34,7 @@ datasight config init
 
 This writes `~/.config/datasight/.env` (honors `XDG_CONFIG_HOME`). Edit it
 and uncomment the credentials you actually use — `ANTHROPIC_API_KEY`,
-`OPENAI_API_KEY`, and/or `GITHUB_TOKEN`. Every datasight project on this
+and/or `OPENAI_API_KEY`. Every datasight project on this
 machine will pick up these values automatically, so each project's `.env`
 only has to set provider, model, and database. Per-project `.env` values
 still override the global file when you need a different key for one
@@ -85,21 +85,12 @@ DB_PATH=./my_database.duckdb
 
 ```bash
 LLM_PROVIDER=openai
-OPENAI_MODEL=gpt-4o-mini
+OPENAI_MODEL=gpt-6-luna
 DB_MODE=duckdb
 DB_PATH=./my_database.duckdb
 ```
 
-**Option C — GitHub Models (free, public):**
-
-```bash
-LLM_PROVIDER=github
-GITHUB_MODELS_MODEL=gpt-4o
-DB_MODE=duckdb
-DB_PATH=./my_database.duckdb
-```
-
-**Option D — Ollama (local, no API key):**
+**Option C — Ollama (local, no API key):**
 
 First, install and start [Ollama](https://ollama.com/), then pull a model
 with tool-calling support:
@@ -119,10 +110,10 @@ DB_PATH=./my_database.duckdb
 
 `qwen2.5:7b` works well for CLI queries. For the web UI with visualizations,
 use `qwen2.5:14b` (`ollama pull qwen2.5:14b`). For the best experience,
-consider GitHub Models (free tier) instead — only use Ollama when cost or
-data-security requirements demand local inference.
+use a hosted provider — only use Ollama when cost or data-security
+requirements demand local inference.
 
-All four LLM options above assume **DuckDB**, which is the right choice if you don't
+All three LLM options above assume **DuckDB**, which is the right choice if you don't
 already have a database. Stick with `DB_MODE=duckdb` and skip to the next section
 unless you have an existing SQLite or PostgreSQL database to point at.
 

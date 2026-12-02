@@ -1,32 +1,37 @@
-"""Tests for LLM client implementations."""
+"""Tests for LLM client implementations.
+
+Client tests drive the real provider SDKs against canned HTTP responses
+(``httpx.MockTransport``), so they also check the request and streaming
+event shapes each SDK speaks.
+"""
 
 from __future__ import annotations
 
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from typing import Any
 
-import anthropic
+import httpx
 import pytest
 
-from datasight.exceptions import LLMConnectionError, LLMResponseError
+from datasight.exceptions import ConfigurationError, LLMResponseError
 from datasight.llm import (
-    DEFAULT_MAX_ATTEMPTS,
     AnthropicLLMClient,
-    CallStats,
-    GitHubModelsLLMClient,
     LLMResponse,
     OllamaLLMClient,
+    OpenAILLMClient,
     TextBlock,
+    ThinkingBlock,
     ToolUseBlock,
     Usage,
     _augment_if_context_overflow,
     _convert_messages_to_openai,
+    _convert_messages_to_responses,
     _convert_tools_to_openai,
     _is_context_overflow_error,
     create_llm_client,
+    drop_blocks,
     serialize_content,
 )
-
 
 # ---------------------------------------------------------------------------
 # serialize_content
@@ -77,7 +82,7 @@ def test_serialize_content_empty():
         "Request too large for this model",
         "Anthropic API error: input is too long for model",
         "400 Bad Request: maximum context exceeded",
-        # Observed GitHub Models 413 response — error code + phrase.
+        # Observed OpenAI-compatible 413 response — error code + phrase.
         (
             "Error code: 413 - {'error': {'code': 'tokens_limit_reached', "
             "'message': 'Request body too large for gpt-4o model. Max size: 8000 tokens.'}}"
@@ -210,513 +215,662 @@ def test_convert_messages_to_openai_assistant_tool_only_no_text():
     assert "tool_calls" in asst
 
 
+def test_serialize_content_thinking_round_trips_raw_block():
+    raw = {"type": "thinking", "thinking": "", "signature": "sig"}
+    assert serialize_content([ThinkingBlock(raw=raw)]) == [raw]
+
+
+def test_drop_blocks_removes_only_named_types():
+    kept = {"role": "user", "content": "q"}
+    msgs = [
+        kept,
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": "s"},
+                {"type": "text", "text": "a"},
+            ],
+        },
+    ]
+    out = drop_blocks(msgs, frozenset({"thinking"}))
+    assert out[0] is kept
+    assert out[1]["content"] == [{"type": "text", "text": "a"}]
+    # The input history is not modified.
+    assert len(msgs[1]["content"]) == 2
+
+
+def test_convert_messages_to_openai_skips_reasoning_blocks():
+    msgs = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": "s"},
+                {"type": "reasoning", "id": "rs_1", "summary": []},
+                {"type": "text", "text": "a"},
+            ],
+        }
+    ]
+    assert _convert_messages_to_openai("sys", msgs)[-1] == {"role": "assistant", "content": "a"}
+
+
+def test_convert_messages_to_responses():
+    reasoning = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "e"}
+    msgs = [
+        {"role": "user", "content": "how much coal?"},
+        {
+            "role": "assistant",
+            "content": [
+                reasoning,
+                {"type": "thinking", "thinking": "", "signature": "s"},
+                {"type": "text", "text": "checking"},
+                {"type": "tool_use", "id": "call_1", "name": "run_sql", "input": {"sql": "S"}},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "42"}],
+        },
+    ]
+    assert _convert_messages_to_responses(msgs) == [
+        {"role": "user", "content": "how much coal?"},
+        reasoning,
+        {"role": "assistant", "content": "checking"},
+        {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "run_sql",
+            "arguments": '{"sql": "S"}',
+        },
+        {"type": "function_call_output", "call_id": "call_1", "output": "42"},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Mock HTTP helpers
+# ---------------------------------------------------------------------------
+
+
+def _sse(events: list[tuple[str | None, Any]]) -> bytes:
+    """Encode (event name, data) pairs as a server-sent-event stream."""
+    out: list[str] = []
+    for name, data in events:
+        if name:
+            out.append(f"event: {name}")
+        out.append("data: " + (data if isinstance(data, str) else json.dumps(data)))
+        out.append("")
+    return ("\n".join(out) + "\n").encode()
+
+
+class _Server:
+    """Replies to each request with the next queued body or response."""
+
+    def __init__(self, *replies: bytes | httpx.Response) -> None:
+        self.replies = list(replies)
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        reply = self.replies.pop(0)
+        if isinstance(reply, httpx.Response):
+            return reply
+        return httpx.Response(200, content=reply, headers={"content-type": "text/event-stream"})
+
+    def body(self, index: int = -1) -> dict[str, Any]:
+        return json.loads(self.requests[index].content)
+
+
+def _attach(client: Any, server: _Server) -> Any:
+    """Point a datasight client's SDK at ``server``, keeping its other settings."""
+    client._client = client._client.copy(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(server))
+    )
+    return client
+
+
+def _error(status: int, message: str) -> httpx.Response:
+    # retry-after-ms keeps SDK retries in tests fast.
+    return httpx.Response(
+        status,
+        json={"type": "error", "error": {"type": "api_error", "message": message}},
+        headers={"retry-after-ms": "1"},
+    )
+
+
+async def _collect(client: Any, **kwargs: Any) -> tuple[list[str], LLMResponse]:
+    """Return the streamed text deltas and the final response."""
+    defaults: dict[str, Any] = {
+        "model": "m",
+        "system": "sys",
+        "messages": [{"role": "user", "content": "q"}],
+        "tools": [],
+        "max_tokens": 100,
+    }
+    deltas: list[str] = []
+    response = None
+    async for item in client.stream_message(**{**defaults, **kwargs}):
+        if isinstance(item, LLMResponse):
+            response = item
+        else:
+            deltas.append(item)
+    assert response is not None
+    return deltas, response
+
+
 # ---------------------------------------------------------------------------
 # AnthropicLLMClient
 # ---------------------------------------------------------------------------
 
 
-def _make_fake_anthropic_response(
-    *, text: str | None = None, tool_use: dict | None = None, stop_reason="end_turn"
-):
-    """Build a fake Anthropic response object."""
-    blocks = []
-    if text is not None:
-        tb = MagicMock(spec=anthropic.types.TextBlock)
-        tb.text = text
-        blocks.append(tb)
-    if tool_use is not None:
-        tub = MagicMock(spec=anthropic.types.ToolUseBlock)
-        tub.id = tool_use["id"]
-        tub.name = tool_use["name"]
-        tub.input = tool_use["input"]
-        blocks.append(tub)
-
-    resp = MagicMock()
-    resp.content = blocks
-    resp.stop_reason = stop_reason
-    resp.usage = MagicMock(
-        input_tokens=10,
-        output_tokens=20,
-        cache_creation_input_tokens=5,
-        cache_read_input_tokens=3,
+def _anthropic_stream(blocks: list[dict[str, Any]], stop_reason: str = "end_turn") -> bytes:
+    events: list[tuple[str | None, Any]] = [
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-haiku-5-5",
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 1,
+                        "cache_creation_input_tokens": 5,
+                        "cache_read_input_tokens": 3,
+                    },
+                },
+            },
+        )
+    ]
+    for index, block in enumerate(blocks):
+        if block["type"] == "text":
+            start: dict[str, Any] = {"type": "text", "text": ""}
+            deltas = [{"type": "text_delta", "text": part} for part in block["parts"]]
+        elif block["type"] == "tool_use":
+            start = {"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}
+            deltas = [{"type": "input_json_delta", "partial_json": json.dumps(block["input"])}]
+        else:
+            start = {"type": "thinking", "thinking": "", "signature": ""}
+            deltas = [{"type": "signature_delta", "signature": block["signature"]}]
+        events.append(
+            (
+                "content_block_start",
+                {"type": "content_block_start", "index": index, "content_block": start},
+            )
+        )
+        for delta in deltas:
+            events.append(
+                (
+                    "content_block_delta",
+                    {"type": "content_block_delta", "index": index, "delta": delta},
+                )
+            )
+        events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
+    events.append(
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                "usage": {"output_tokens": 20},
+            },
+        )
     )
-    return resp
+    events.append(("message_stop", {"type": "message_stop"}))
+    return _sse(events)
 
 
-@pytest.mark.asyncio
-async def test_anthropic_client_text_response():
-    with patch("datasight.llm.anthropic.AsyncAnthropic") as mock_cls:
-        instance = MagicMock()
-        instance.messages.create = AsyncMock(
-            return_value=_make_fake_anthropic_response(text="hello world")
+async def test_anthropic_streams_text_and_maps_usage():
+    server = _Server(_anthropic_stream([{"type": "text", "parts": ["hello ", "world"]}]))
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+
+    deltas, response = await _collect(client)
+
+    assert deltas == ["hello ", "world"]
+    assert response.content == [TextBlock(text="hello world")]
+    assert response.stop_reason == "end_turn"
+    assert response.usage.input_tokens == 10
+    assert response.usage.output_tokens == 20
+    assert response.usage.cache_creation_input_tokens == 5
+    assert response.usage.cache_read_input_tokens == 3
+
+
+async def test_anthropic_request_caches_and_sends_no_temperature():
+    """Current Claude models reject temperature. The last tool, the system
+    prompt and the conversation (top-level cache_control) are cached; tool
+    ORDER is load-bearing for cache hits, and the caller's tools are not
+    mutated."""
+    server = _Server(_anthropic_stream([{"type": "text", "parts": ["ok"]}]))
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    tools = [
+        {"name": "run_sql", "description": "run", "input_schema": {"type": "object"}},
+        {"name": "make_chart", "description": "chart", "input_schema": {"type": "object"}},
+    ]
+    messages = [
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "reasoning", "id": "rs_1", "summary": []},
+                {"type": "text", "text": "a"},
+            ],
+        },
+        {"role": "user", "content": "q2"},
+    ]
+
+    await _collect(client, tools=tools, messages=messages)
+
+    body = server.body()
+    assert "temperature" not in body
+    assert body["stream"] is True
+    assert body["cache_control"] == {"type": "ephemeral"}
+    assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in body["tools"][0]
+    assert "cache_control" not in tools[-1]
+    # Another provider's reasoning items are not sent to Anthropic.
+    assert body["messages"][1]["content"] == [{"type": "text", "text": "a"}]
+
+
+async def test_anthropic_tool_use_keeps_thinking_block():
+    server = _Server(
+        _anthropic_stream(
+            [
+                {"type": "thinking", "signature": "sig-1"},
+                {"type": "text", "parts": ["running"]},
+                {"type": "tool_use", "id": "t1", "name": "run_sql", "input": {"sql": "SELECT 1"}},
+            ],
+            stop_reason="tool_use",
         )
-        mock_cls.return_value = instance
+    )
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
 
-        client = AnthropicLLMClient(api_key="sk-test")
-        result = await client.create_message(
-            model="claude", system="sys", messages=[], tools=[], max_tokens=100
-        )
-        assert isinstance(result, LLMResponse)
-        assert len(result.content) == 1
-        assert isinstance(result.content[0], TextBlock)
-        assert result.content[0].text == "hello world"
-        assert result.stop_reason == "end_turn"
-        assert result.usage.input_tokens == 10
-        assert result.usage.output_tokens == 20
-        assert result.usage.cache_creation_input_tokens == 5
-        assert result.usage.cache_read_input_tokens == 3
+    _, response = await _collect(client)
+
+    assert response.stop_reason == "tool_use"
+    thinking, text, tool = response.content
+    assert isinstance(thinking, ThinkingBlock)
+    assert thinking.raw == {"type": "thinking", "thinking": "", "signature": "sig-1"}
+    assert text == TextBlock(text="running")
+    assert tool == ToolUseBlock(id="t1", name="run_sql", input={"sql": "SELECT 1"})
+    # The thinking block goes back into history unchanged and first.
+    assert serialize_content(response.content)[0] == thinking.raw
 
 
-@pytest.mark.asyncio
-async def test_anthropic_client_tool_use_response():
-    with patch("datasight.llm.anthropic.AsyncAnthropic") as mock_cls:
-        instance = MagicMock()
-        instance.messages.create = AsyncMock(
-            return_value=_make_fake_anthropic_response(
-                text="running",
-                tool_use={"id": "t1", "name": "run_sql", "input": {"sql": "SELECT 1"}},
-                stop_reason="tool_use",
-            )
-        )
-        mock_cls.return_value = instance
-
-        client = AnthropicLLMClient(api_key="sk-test", base_url="https://example.com")
-        result = await client.create_message(
-            model="claude", system="sys", messages=[], tools=[], max_tokens=100
-        )
-        assert result.stop_reason == "tool_use"
-        assert len(result.content) == 2
-        tool_block = result.content[1]
-        assert isinstance(tool_block, ToolUseBlock)
-        assert tool_block.name == "run_sql"
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "refusal"])
+async def test_anthropic_stop_reasons(stop_reason: str):
+    server = _Server(_anthropic_stream([{"type": "text", "parts": ["x"]}], stop_reason))
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    _, response = await _collect(client)
+    assert response.stop_reason == stop_reason
 
 
-@pytest.mark.asyncio
-async def test_anthropic_client_connection_error_retries_then_fails():
-    with (
-        patch("datasight.llm.anthropic.AsyncAnthropic") as mock_cls,
-        patch("datasight.llm.asyncio.sleep", new=AsyncMock()),
-    ):
-        instance = MagicMock()
-        instance.messages.create = AsyncMock(
-            side_effect=anthropic.APIConnectionError(request=MagicMock())
-        )
-        mock_cls.return_value = instance
-
-        client = AnthropicLLMClient(api_key="sk-test")
-        with pytest.raises(LLMConnectionError):
-            await client.create_message(
-                model="claude", system="sys", messages=[], tools=[], max_tokens=100
-            )
-        # Retries are actually exercised, not skipped.
-        assert instance.messages.create.await_count == DEFAULT_MAX_ATTEMPTS
+async def test_anthropic_create_message_returns_final_response():
+    server = _Server(_anthropic_stream([{"type": "text", "parts": ["a", "b"]}]))
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    response = await client.create_message(
+        model="m", system="s", messages=[{"role": "user", "content": "q"}], tools=[], max_tokens=9
+    )
+    assert response.content == [TextBlock(text="ab")]
 
 
-@pytest.mark.asyncio
-async def test_anthropic_client_connection_error_recovers():
-    with (
-        patch("datasight.llm.anthropic.AsyncAnthropic") as mock_cls,
-        patch("datasight.llm.asyncio.sleep", new=AsyncMock()),
-    ):
-        instance = MagicMock()
-        instance.messages.create = AsyncMock(
-            side_effect=[
-                anthropic.APIConnectionError(request=MagicMock()),
-                _make_fake_anthropic_response(text="recovered"),
+async def test_anthropic_sdk_retries_server_errors():
+    server = _Server(
+        _error(529, "overloaded"), _anthropic_stream([{"type": "text", "parts": ["ok"]}])
+    )
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    _, response = await _collect(client)
+    assert response.content == [TextBlock(text="ok")]
+    assert len(server.requests) == 2
+
+
+async def test_anthropic_auth_error_is_configuration_error():
+    server = _Server(_error(401, "invalid x-api-key"))
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    with pytest.raises(ConfigurationError, match="ANTHROPIC_API_KEY"):
+        await _collect(client)
+    assert len(server.requests) == 1
+
+
+async def test_anthropic_context_overflow_error_adds_hint():
+    server = _Server(_error(400, "prompt is too long: 250000 tokens > 200000 maximum"))
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    with pytest.raises(LLMResponseError) as excinfo:
+        await _collect(client)
+    assert "SCHEMA_INCLUDE_MAX_BYTES=0" in str(excinfo.value)
+    assert "context-window overflow" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# OllamaLLMClient (Chat Completions)
+# ---------------------------------------------------------------------------
+
+
+def _chat_stream(deltas: list[tuple[dict[str, Any], str | None]]) -> bytes:
+    def chunk(choices: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+        return {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "m",
+            "choices": choices,
+            **extra,
+        }
+
+    events: list[tuple[str | None, Any]] = [
+        (None, chunk([{"index": 0, "delta": delta, "finish_reason": finish}]))
+        for delta, finish in deltas
+    ]
+    events.append(
+        (None, chunk([], usage={"prompt_tokens": 7, "completion_tokens": 13, "total_tokens": 20}))
+    )
+    events.append((None, "[DONE]"))
+    return _sse(events)
+
+
+def _tool_call_delta(index: int, *, id: str = "", name: str = "", arguments: str = ""):
+    call: dict[str, Any] = {"index": index, "function": {"arguments": arguments}}
+    if id:
+        call |= {"id": id, "type": "function"}
+        call["function"]["name"] = name
+    return {"tool_calls": [call]}
+
+
+async def test_ollama_streams_text_and_maps_usage():
+    server = _Server(
+        _chat_stream([({"content": "ollama "}, None), ({"content": "says hi"}, "stop")])
+    )
+    client = _attach(OllamaLLMClient(), server)
+
+    deltas, response = await _collect(client)
+
+    assert deltas == ["ollama ", "says hi"]
+    assert response.content == [TextBlock(text="ollama says hi")]
+    assert response.stop_reason == "end_turn"
+    assert response.usage.input_tokens == 7
+    assert response.usage.output_tokens == 13
+    body = server.body()
+    assert body["temperature"] == 0
+    assert body["stream_options"] == {"include_usage": True}
+    assert "tools" not in body
+
+
+async def test_chat_completions_assembles_tool_call_fragments():
+    server = _Server(
+        _chat_stream(
+            [
+                (_tool_call_delta(0, id="c1", name="run_sql"), None),
+                (_tool_call_delta(0, arguments='{"sql": '), None),
+                (_tool_call_delta(0, arguments='"SELECT 1"}'), None),
+                (
+                    _tool_call_delta(1, id="c2", name="run_sql", arguments="not-json{"),
+                    "tool_calls",
+                ),
             ]
         )
-        mock_cls.return_value = instance
+    )
+    client = _attach(OllamaLLMClient(), server)
 
-        client = AnthropicLLMClient(api_key="sk-test")
-        result = await client.create_message(
-            model="claude", system="sys", messages=[], tools=[], max_tokens=100
-        )
-        assert isinstance(result.content[0], TextBlock)
-        assert result.content[0].text == "recovered"
+    _, response = await _collect(client, tools=[{"name": "run_sql"}])
 
-
-@pytest.mark.asyncio
-async def test_anthropic_client_rate_limit_retries_then_fails():
-    with (
-        patch("datasight.llm.anthropic.AsyncAnthropic") as mock_cls,
-        patch("datasight.llm.asyncio.sleep", new=AsyncMock()),
-    ):
-        instance = MagicMock()
-        mock_resp = MagicMock()
-        mock_resp.status_code = 429
-        mock_resp.headers = {}
-        instance.messages.create = AsyncMock(
-            side_effect=anthropic.RateLimitError("rate limited", response=mock_resp, body=None)
-        )
-        mock_cls.return_value = instance
-
-        client = AnthropicLLMClient(api_key="sk-test")
-        with pytest.raises(LLMResponseError, match="rate limit"):
-            await client.create_message(
-                model="claude", system="sys", messages=[], tools=[], max_tokens=100
-            )
-        # Rate-limit retries should also exhaust the attempt budget.
-        assert instance.messages.create.await_count == DEFAULT_MAX_ATTEMPTS
+    assert response.stop_reason == "tool_use"
+    assert response.content == [
+        ToolUseBlock(id="c1", name="run_sql", input={"sql": "SELECT 1"}),
+        # Unparseable arguments fall back to empty input.
+        ToolUseBlock(id="c2", name="run_sql", input={}),
+    ]
 
 
-@pytest.mark.asyncio
-async def test_anthropic_client_api_status_error():
-    with patch("datasight.llm.anthropic.AsyncAnthropic") as mock_cls:
-        instance = MagicMock()
-        mock_resp = MagicMock()
-        mock_resp.status_code = 500
-        mock_resp.headers = {}
-        instance.messages.create = AsyncMock(
-            side_effect=anthropic.APIStatusError("server error", response=mock_resp, body=None)
-        )
-        mock_cls.return_value = instance
-
-        client = AnthropicLLMClient(api_key="sk-test")
-        with pytest.raises(LLMResponseError, match="Anthropic API error"):
-            await client.create_message(
-                model="claude", system="sys", messages=[], tools=[], max_tokens=100
-            )
+async def test_chat_completions_length_with_tool_calls_prefers_max_tokens():
+    """A truncated tool call has half its arguments: report max_tokens."""
+    server = _Server(_chat_stream([(_tool_call_delta(0, id="c1", name="run_sql"), "length")]))
+    client = _attach(OllamaLLMClient(), server)
+    _, response = await _collect(client)
+    assert response.stop_reason == "max_tokens"
 
 
-@pytest.mark.asyncio
-async def test_anthropic_context_overflow_error_adds_hint():
-    with patch("datasight.llm.anthropic.AsyncAnthropic") as mock_cls:
-        instance = MagicMock()
-        mock_resp = MagicMock()
-        mock_resp.status_code = 400
-        mock_resp.headers = {}
-        instance.messages.create = AsyncMock(
-            side_effect=anthropic.APIStatusError(
-                "prompt is too long: 250000 tokens > 200000 maximum",
-                response=mock_resp,
-                body=None,
-            )
-        )
-        mock_cls.return_value = instance
-
-        client = AnthropicLLMClient(api_key="sk-test")
-        with pytest.raises(LLMResponseError) as excinfo:
-            await client.create_message(
-                model="claude", system="sys", messages=[], tools=[], max_tokens=100
-            )
-        assert "SCHEMA_INCLUDE_MAX_BYTES=0" in str(excinfo.value)
-        assert "context-window overflow" in str(excinfo.value)
+@pytest.fixture
+def no_retry_delay(monkeypatch):
+    monkeypatch.setattr("datasight.llm.DEFAULT_RETRY_DELAY", 0)
 
 
-def test_create_llm_client_missing_api_key_raises_configuration_error():
-    """Factory short-circuits with a clear error when a required key is missing."""
-    from datasight.exceptions import ConfigurationError
-
-    for provider, env_hint in [
-        ("anthropic", "ANTHROPIC_API_KEY"),
-        ("openai", "OPENAI_API_KEY"),
-        ("github", "GITHUB_TOKEN"),
-    ]:
-        with pytest.raises(ConfigurationError, match=env_hint):
-            create_llm_client(provider, api_key="")
+async def test_ollama_retries_busy_server(no_retry_delay):
+    server = _Server(_error(503, "server busy"), _chat_stream([({"content": "hi"}, "stop")]))
+    client = _attach(OllamaLLMClient(), server)
+    deltas, response = await _collect(client)
+    assert deltas == ["hi"]
+    assert response.stop_reason == "end_turn"
+    assert len(server.requests) == 2
 
 
-class TestDefaultMaxOutputTokens:
-    """Per-provider one-shot output budget. GitHub Models has a tighter
-    cap (~8K) than the others, so we keep its default below that."""
-
-    def test_github_stays_under_cap(self):
-        from datasight.llm import default_max_output_tokens
-
-        # GitHub Models caps output around 8096; pick a default that won't
-        # collide with that limit.
-        assert default_max_output_tokens("github") <= 8096
-
-    def test_reasoning_friendly_providers_get_more_room(self):
-        """Anthropic / OpenAI / Ollama have no GitHub-style 8K cap and
-        run reasoning-heavy models, so their default is larger."""
-        from datasight.llm import default_max_output_tokens
-
-        github = default_max_output_tokens("github")
-        for p in ("anthropic", "openai", "ollama"):
-            assert default_max_output_tokens(p) > github
-
-    def test_unknown_provider_falls_back_safely(self):
-        """Unknown providers fall back to the conservative default —
-        better to fit within an unknown cap than blow through it."""
-        from datasight.llm import default_max_output_tokens
-
-        assert default_max_output_tokens("nope-not-real") <= 8096
+async def test_ollama_does_not_retry_client_errors(no_retry_delay):
+    server = _Server(_error(404, "model not found"))
+    client = _attach(OllamaLLMClient(), server)
+    with pytest.raises(LLMResponseError, match="Ollama API error"):
+        await _collect(client)
+    assert len(server.requests) == 1
 
 
-# NOTE: ``AsyncAnthropic.__init__`` does no network IO, so there's no
-# init-time ``APIConnectionError`` to wrap. The factory propagates any
-# ``AnthropicError`` from the constructor as-is (config problem, not
-# transient) — we don't test that since the SDK never raises it in practice.
+async def test_anthropic_retries_overloaded_error_mid_stream(no_retry_delay):
+    overloaded = _sse(
+        [("error", {"type": "error", "error": {"type": "overloaded_error", "message": "x"}})]
+    )
+    server = _Server(overloaded, _anthropic_stream([{"type": "text", "parts": ["ok"]}]))
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    deltas, response = await _collect(client)
+    assert deltas == ["ok"]
+    assert len(server.requests) == 2
+
+
+async def test_anthropic_does_not_retry_after_text_was_streamed(no_retry_delay):
+    body = _anthropic_stream([{"type": "text", "parts": ["partial"]}])
+    # Cut the stream after the first text delta, then send an overloaded error.
+    head = body[: body.index(b"content_block_stop") - len(b"event: ")]
+    error = _sse(
+        [("error", {"type": "error", "error": {"type": "overloaded_error", "message": "x"}})]
+    )
+    server = _Server(head + error)
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    with pytest.raises(LLMResponseError, match="overloaded"):
+        await _collect(client)
+    assert len(server.requests) == 1
+
+
+async def test_ollama_stream_without_finish_reason_is_an_error():
+    server = _Server(_chat_stream([({"content": "partial"}, None)]))
+    client = _attach(OllamaLLMClient(), server)
+    with pytest.raises(LLMResponseError, match="ended before"):
+        await _collect(client)
+
+
+async def test_ollama_context_overflow_error_adds_hint():
+    server = _Server(_error(400, "maximum context length is 32768 tokens"))
+    client = _attach(OllamaLLMClient(), server)
+    with pytest.raises(LLMResponseError) as excinfo:
+        await _collect(client)
+    assert "context-window overflow" in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------
-# OpenAI-compatible / Ollama / GitHub clients
+# OpenAILLMClient (Responses API)
 # ---------------------------------------------------------------------------
 
 
-def _make_fake_openai_response(
+def _responses_stream(
+    output: list[dict[str, Any]],
     *,
-    text: str | None = None,
-    tool_calls: list[dict] | None = None,
-    finish_reason: str = "stop",
-):
-    """Build a fake OpenAI chat completion response."""
-    message = MagicMock()
-    message.content = text
-    if tool_calls:
-        tc_mocks = []
-        for tc in tool_calls:
-            m = MagicMock()
-            m.id = tc["id"]
-            m.function.name = tc["name"]
-            m.function.arguments = tc["arguments"]
-            tc_mocks.append(m)
-        message.tool_calls = tc_mocks
-    else:
-        message.tool_calls = None
-
-    choice = MagicMock()
-    choice.message = message
-    choice.finish_reason = finish_reason
-    resp = MagicMock()
-    resp.choices = [choice]
-    resp.usage = MagicMock(prompt_tokens=7, completion_tokens=13)
-    return resp
-
-
-def _fake_openai_module() -> MagicMock:
-    """Build a mock ``openai`` module with real typed-exception classes.
-
-    The LLM client's retry loop catches typed ``openai.*`` exceptions. A bare
-    ``MagicMock`` returns ``MagicMock`` from attribute access, which is not a
-    valid exception class, so tests that want to exercise the retry path
-    must seed the fake with real exception classes.
-    """
-    import openai as real_openai
-
-    mod = MagicMock()
-    mod.APIConnectionError = real_openai.APIConnectionError
-    mod.APITimeoutError = real_openai.APITimeoutError
-    mod.RateLimitError = real_openai.RateLimitError
-    mod.InternalServerError = real_openai.InternalServerError
-    mod.APIStatusError = real_openai.APIStatusError
-    mod.AuthenticationError = real_openai.AuthenticationError
-    return mod
-
-
-def _openai_connection_error(message: str = "connection refused"):
-    import openai as real_openai
-
-    return real_openai.APIConnectionError(message=message, request=MagicMock())
-
-
-def _openai_status_error(message: str = "invalid api key"):
-    import openai as real_openai
-
-    return real_openai.APIStatusError(message, response=MagicMock(), body=None)
-
-
-@pytest.mark.asyncio
-async def test_ollama_client_text_response():
-    fake_module = MagicMock()
-    instance = MagicMock()
-    instance.chat.completions.create = AsyncMock(
-        return_value=_make_fake_openai_response(text="ollama says hi")
-    )
-    fake_module.AsyncOpenAI = MagicMock(return_value=instance)
-
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        client = OllamaLLMClient()
-        result = await client.create_message(
-            model="llama", system="sys", messages=[], tools=[], max_tokens=50
+    deltas: tuple[str, ...] = (),
+    delta_type: str = "response.output_text.delta",
+    incomplete_reason: str | None = None,
+) -> bytes:
+    events: list[tuple[str | None, Any]] = [
+        (
+            delta_type,
+            {
+                "type": delta_type,
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": delta,
+                "logprobs": [],
+                "sequence_number": i,
+            },
         )
-        assert isinstance(result.content[0], TextBlock)
-        assert result.content[0].text == "ollama says hi"
-        assert result.stop_reason == "end_turn"
-        assert result.usage.input_tokens == 7
-        assert result.usage.output_tokens == 13
+        for i, delta in enumerate(deltas)
+    ]
+    status = "incomplete" if incomplete_reason else "completed"
+    events.append(
+        (
+            f"response.{status}",
+            {
+                "type": f"response.{status}",
+                "sequence_number": 99,
+                "response": {
+                    "id": "resp_1",
+                    "object": "response",
+                    "created_at": 0,
+                    "model": "gpt-6-luna",
+                    "status": status,
+                    "incomplete_details": (
+                        {"reason": incomplete_reason} if incomplete_reason else None
+                    ),
+                    "error": None,
+                    "instructions": None,
+                    "metadata": {},
+                    "parallel_tool_calls": True,
+                    "temperature": None,
+                    "tool_choice": "auto",
+                    "tools": [],
+                    "top_p": None,
+                    "output": output,
+                    "usage": {
+                        "input_tokens": 100,
+                        "input_tokens_details": {"cached_tokens": 40},
+                        "output_tokens": 20,
+                        "output_tokens_details": {"reasoning_tokens": 5},
+                        "total_tokens": 120,
+                    },
+                },
+            },
+        )
+    )
+    return _sse(events)
 
 
-@pytest.mark.asyncio
-async def test_openai_compat_tool_calls():
-    fake_module = MagicMock()
-    instance = MagicMock()
-    instance.chat.completions.create = AsyncMock(
-        return_value=_make_fake_openai_response(
-            text=None,
-            tool_calls=[
-                {"id": "c1", "name": "run_sql", "arguments": json.dumps({"sql": "SELECT 1"})}
+_REASONING_ITEM = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"}
+
+
+async def test_openai_responses_streams_text_reasoning_and_tool_calls():
+    server = _Server(
+        _responses_stream(
+            [
+                _REASONING_ITEM,
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "checking", "annotations": []}],
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "run_sql",
+                    "arguments": '{"sql": "SELECT 1"}',
+                    "status": "completed",
+                },
             ],
+            deltas=("check", "ing"),
         )
     )
-    fake_module.AsyncOpenAI = MagicMock(return_value=instance)
+    client = _attach(OpenAILLMClient(api_key="sk-test"), server)
+    tools = [
+        {
+            "name": "run_sql",
+            "description": "d",
+            "input_schema": {"type": "object"},
+            "strict": True,
+        },
+        {"name": "chart", "description": "d", "input_schema": {"type": "object"}},
+    ]
 
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        client = OllamaLLMClient()
-        result = await client.create_message(
-            model="m", system="sys", messages=[], tools=[{"name": "run_sql"}], max_tokens=50
-        )
-        assert result.stop_reason == "tool_use"
-        assert isinstance(result.content[0], ToolUseBlock)
-        assert result.content[0].input == {"sql": "SELECT 1"}
+    deltas, response = await _collect(client, tools=tools, max_tokens=500)
 
+    assert deltas == ["check", "ing"]
+    assert response.stop_reason == "tool_use"
+    assert response.content == [
+        ThinkingBlock(raw=_REASONING_ITEM),
+        TextBlock(text="checking"),
+        ToolUseBlock(id="call_1", name="run_sql", input={"sql": "SELECT 1"}),
+    ]
+    # OpenAI counts cached tokens inside input_tokens; Usage keeps them apart.
+    assert response.usage.input_tokens == 60
+    assert response.usage.cache_read_input_tokens == 40
+    assert response.usage.output_tokens == 20
 
-@pytest.mark.asyncio
-async def test_openai_compat_bad_tool_arguments_json():
-    fake_module = MagicMock()
-    instance = MagicMock()
-    instance.chat.completions.create = AsyncMock(
-        return_value=_make_fake_openai_response(
-            text=None,
-            tool_calls=[{"id": "c1", "name": "run_sql", "arguments": "not-json{"}],
-        )
-    )
-    fake_module.AsyncOpenAI = MagicMock(return_value=instance)
-
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        client = OllamaLLMClient()
-        result = await client.create_message(
-            model="m", system="sys", messages=[], tools=[], max_tokens=50
-        )
-        # Falls back to empty input
-        assert isinstance(result.content[0], ToolUseBlock)
-        assert result.content[0].input == {}
-
-
-@pytest.mark.asyncio
-async def test_openai_compat_transient_error_retries_then_fails():
-    fake_module = _fake_openai_module()
-    instance = MagicMock()
-    instance.chat.completions.create = AsyncMock(side_effect=_openai_connection_error())
-    fake_module.AsyncOpenAI = MagicMock(return_value=instance)
-
-    with (
-        patch.dict("sys.modules", {"openai": fake_module}),
-        patch("datasight.llm.asyncio.sleep", new=AsyncMock()),
-    ):
-        client = OllamaLLMClient()
-        with pytest.raises(LLMConnectionError):
-            await client.create_message(
-                model="m", system="sys", messages=[], tools=[], max_tokens=50
-            )
-        # Entire attempt budget should be consumed before giving up.
-        assert instance.chat.completions.create.await_count == DEFAULT_MAX_ATTEMPTS
+    body = server.body()
+    assert server.requests[0].url.path.endswith("/responses")
+    assert body["instructions"] == "sys"
+    assert body["store"] is False
+    assert body["include"] == ["reasoning.encrypted_content"]
+    assert body["max_output_tokens"] == 500
+    assert "temperature" not in body
+    assert [t["strict"] for t in body["tools"]] == [True, False]
 
 
-@pytest.mark.asyncio
-async def test_openai_compat_non_transient_error_fails_immediately():
-    fake_module = _fake_openai_module()
-    instance = MagicMock()
-    instance.chat.completions.create = AsyncMock(side_effect=_openai_status_error())
-    fake_module.AsyncOpenAI = MagicMock(return_value=instance)
-
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        client = OllamaLLMClient()
-        with pytest.raises(LLMResponseError, match="invalid api key"):
-            await client.create_message(
-                model="m", system="sys", messages=[], tools=[], max_tokens=50
-            )
-        assert instance.chat.completions.create.await_count == 1
+async def test_openai_responses_incomplete_is_max_tokens():
+    server = _Server(_responses_stream([], incomplete_reason="max_output_tokens"))
+    client = _attach(OpenAILLMClient(api_key="sk-test"), server)
+    _, response = await _collect(client)
+    assert response.stop_reason == "max_tokens"
 
 
-@pytest.mark.asyncio
-async def test_openai_compat_context_overflow_error_adds_hint():
-    fake_module = _fake_openai_module()
-    instance = MagicMock()
-    instance.chat.completions.create = AsyncMock(
-        side_effect=_openai_status_error(
-            "This model's maximum context length is 8192 tokens. However, your "
-            "messages resulted in 12345 tokens."
+async def test_openai_responses_content_filter_is_refusal():
+    server = _Server(_responses_stream([], incomplete_reason="content_filter"))
+    client = _attach(OpenAILLMClient(api_key="sk-test"), server)
+    _, response = await _collect(client)
+    assert response.stop_reason == "refusal"
+
+
+async def test_openai_refusal_text_is_streamed():
+    refusal = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "refusal", "refusal": "I can't help with that."}],
+    }
+    server = _Server(
+        _responses_stream(
+            [refusal], deltas=("I can't ", "help with that."), delta_type="response.refusal.delta"
         )
     )
-    fake_module.AsyncOpenAI = MagicMock(return_value=instance)
-
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        client = GitHubModelsLLMClient(api_key="ghp_test")
-        with pytest.raises(LLMResponseError) as excinfo:
-            await client.create_message(
-                model="gpt-4o", system="sys", messages=[], tools=[], max_tokens=50
-            )
-        assert "SCHEMA_INCLUDE_MAX_BYTES=0" in str(excinfo.value)
-        assert "context-window overflow" in str(excinfo.value)
-        # Should still fail immediately; overflow is a 4xx, not transient.
-        assert instance.chat.completions.create.await_count == 1
+    client = _attach(OpenAILLMClient(api_key="sk-test"), server)
+    deltas, response = await _collect(client)
+    assert "".join(deltas) == "I can't help with that."
+    assert response.stop_reason == "refusal"
 
 
-@pytest.mark.asyncio
-async def test_openai_compat_transient_then_success():
-    fake_module = _fake_openai_module()
-    instance = MagicMock()
-    instance.chat.completions.create = AsyncMock(
-        side_effect=[
-            _openai_connection_error("503 service unavailable"),
-            _make_fake_openai_response(text="recovered"),
-        ]
-    )
-    fake_module.AsyncOpenAI = MagicMock(return_value=instance)
-
-    with (
-        patch.dict("sys.modules", {"openai": fake_module}),
-        patch("datasight.llm.asyncio.sleep", new=AsyncMock()),
-    ):
-        client = OllamaLLMClient()
-        result = await client.create_message(
-            model="m", system="sys", messages=[], tools=[], max_tokens=50
-        )
-        assert isinstance(result.content[0], TextBlock)
-        assert result.content[0].text == "recovered"
-        # Retry counter should reflect the one intermediate failure.
-        assert result.call_stats.retries_performed == 1
+@pytest.mark.parametrize(
+    ("model", "included"),
+    [("gpt-5.5", True), ("o4-mini", True), ("gpt-4o-mini", False), ("gpt-5-chat-latest", False)],
+)
+async def test_openai_requests_encrypted_reasoning_only_for_reasoning_models(model, included):
+    server = _Server(_responses_stream([]))
+    client = _attach(OpenAILLMClient(api_key="sk-test"), server)
+    await _collect(client, model=model)
+    assert ("include" in server.body()) is included
 
 
-def test_openai_compat_missing_openai_package():
-    # Simulate openai package not installed
-    import builtins
-
-    real_import = builtins.__import__
-
-    def fake_import(name, *args, **kwargs):
-        if name == "openai":
-            msg = "no openai"
-            raise ImportError(msg)
-        return real_import(name, *args, **kwargs)
-
-    with patch.object(builtins, "__import__", side_effect=fake_import):
-        with pytest.raises(ImportError, match="openai"):
-            OllamaLLMClient()
-
-
-def test_openai_compat_init_failure():
-    import openai as real_openai
-
-    fake_module = _fake_openai_module()
-    fake_module.OpenAIError = real_openai.OpenAIError
-    fake_module.AsyncOpenAI = MagicMock(side_effect=real_openai.OpenAIError("init fail"))
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        with pytest.raises(LLMConnectionError, match="Failed to initialize OpenAI"):
-            OllamaLLMClient()
-
-
-@pytest.mark.asyncio
-async def test_github_models_client():
-    fake_module = MagicMock()
-    instance = MagicMock()
-    instance.chat.completions.create = AsyncMock(
-        return_value=_make_fake_openai_response(text="gh hi")
-    )
-    fake_module.AsyncOpenAI = MagicMock(return_value=instance)
-
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        client = GitHubModelsLLMClient(api_key="ghp_xxx")
-        result = await client.create_message(
-            model="gpt-4", system="s", messages=[], tools=[], max_tokens=10
-        )
-        assert isinstance(result.content[0], TextBlock)
-        assert result.content[0].text == "gh hi"
-        # Confirm api_key was passed through
-        call_kwargs = fake_module.AsyncOpenAI.call_args.kwargs
-        assert call_kwargs["api_key"] == "ghp_xxx"
+async def test_openai_auth_error_is_configuration_error():
+    server = _Server(_error(401, "Incorrect API key"))
+    client = _attach(OpenAILLMClient(api_key="sk-test"), server)
+    with pytest.raises(ConfigurationError, match="OPENAI_API_KEY"):
+        await _collect(client)
 
 
 # ---------------------------------------------------------------------------
@@ -724,35 +878,34 @@ async def test_github_models_client():
 # ---------------------------------------------------------------------------
 
 
-def test_create_llm_client_ollama():
-    fake_module = MagicMock()
-    fake_module.AsyncOpenAI = MagicMock(return_value=MagicMock())
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        client = create_llm_client("ollama")
-        assert isinstance(client, OllamaLLMClient)
-
-        client = create_llm_client("ollama", base_url="http://custom:11434/v1")
-        assert isinstance(client, OllamaLLMClient)
-
-
-def test_create_llm_client_github():
-    fake_module = MagicMock()
-    fake_module.AsyncOpenAI = MagicMock(return_value=MagicMock())
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        client = create_llm_client("github", api_key="tok")
-        assert isinstance(client, GitHubModelsLLMClient)
-
-        client = create_llm_client("github", api_key="tok", base_url="https://custom")
-        assert isinstance(client, GitHubModelsLLMClient)
+def test_create_llm_client_missing_api_key_raises_configuration_error():
+    """Factory short-circuits with a clear error when a required key is missing."""
+    for provider, env_hint in [
+        ("anthropic", "ANTHROPIC_API_KEY"),
+        ("openai", "OPENAI_API_KEY"),
+    ]:
+        with pytest.raises(ConfigurationError, match=env_hint):
+            create_llm_client(provider, api_key="")
 
 
-def test_create_llm_client_anthropic():
-    with patch("datasight.llm.anthropic.AsyncAnthropic"):
-        client = create_llm_client("anthropic", api_key="sk-test")
-        assert isinstance(client, AnthropicLLMClient)
-
-        client = create_llm_client("anthropic", api_key="sk-test", base_url="https://proxy")
-        assert isinstance(client, AnthropicLLMClient)
+@pytest.mark.parametrize(
+    ("provider", "api_key", "cls"),
+    [
+        ("anthropic", "sk-test", AnthropicLLMClient),
+        ("openai", "sk-test", OpenAILLMClient),
+        ("ollama", "", OllamaLLMClient),
+    ],
+)
+async def test_create_llm_client(provider: str, api_key: str, cls: type):
+    client: Any = create_llm_client(
+        provider, api_key=api_key, base_url="https://custom.example/v1"
+    )
+    assert isinstance(client, cls)
+    assert str(client._client.base_url).startswith("https://custom.example/v1")
+    await client.aclose()
+    # aclose shuts the SDK's connection pool so it isn't finalized after the
+    # event loop closes ("Event loop is closed" noise).
+    assert client._client.is_closed()
 
 
 def test_create_llm_client_unknown_provider():
@@ -760,199 +913,9 @@ def test_create_llm_client_unknown_provider():
         create_llm_client("nonexistent")
 
 
-@pytest.mark.asyncio
-async def test_anthropic_client_aclose_closes_sdk_pool():
-    """`aclose` must await the underlying SDK's `close` so httpx's
-    connection pool shuts down before the event loop exits — otherwise
-    the GC's later finalizer trips "Event loop is closed" noise on every
-    `datasight ask` call."""
-    with patch("datasight.llm.anthropic.AsyncAnthropic") as fake_ctor:
-        fake_sdk = MagicMock()
-        fake_sdk.close = AsyncMock()
-        fake_ctor.return_value = fake_sdk
-
-        client = create_llm_client("anthropic", api_key="sk-test")
-        await client.aclose()
-
-    fake_sdk.close.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_ollama_client_aclose_closes_sdk_pool():
-    """Same contract for the OpenAI-compatible backends (Ollama / GitHub
-    Models / OpenAI all share `_OpenAICompatibleClient`)."""
-    fake_module = MagicMock()
-    fake_sdk = MagicMock()
-    fake_sdk.close = AsyncMock()
-    fake_module.AsyncOpenAI = MagicMock(return_value=fake_sdk)
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        client = create_llm_client("ollama")
-        await client.aclose()
-
-    fake_sdk.close.assert_awaited_once()
-
-
-# ---------------------------------------------------------------------------
-# Dataclasses
-# ---------------------------------------------------------------------------
-
-
-def test_usage_defaults():
-    u = Usage()
-    assert u.input_tokens == 0
-    assert u.output_tokens == 0
-    assert u.cache_creation_input_tokens == 0
-    assert u.cache_read_input_tokens == 0
-
-
 def test_llm_response_default_usage():
     r = LLMResponse(content=[TextBlock(text="x")], stop_reason="end_turn")
-    assert isinstance(r.usage, Usage)
-    assert isinstance(r.call_stats, CallStats)
-    assert r.call_stats.retries_performed == 0
-
-
-# ---------------------------------------------------------------------------
-# Truncation (max_tokens) handling
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_anthropic_client_max_tokens_stop_reason():
-    """Anthropic stop_reason == 'max_tokens' surfaces as StopReason max_tokens."""
-    with patch("datasight.llm.anthropic.AsyncAnthropic") as mock_cls:
-        instance = MagicMock()
-        instance.messages.create = AsyncMock(
-            return_value=_make_fake_anthropic_response(
-                text="partial answer", stop_reason="max_tokens"
-            )
-        )
-        mock_cls.return_value = instance
-
-        client = AnthropicLLMClient(api_key="sk-test")
-        result = await client.create_message(
-            model="claude", system="sys", messages=[], tools=[], max_tokens=100
-        )
-        assert result.stop_reason == "max_tokens"
-
-
-@pytest.mark.asyncio
-async def test_openai_compat_finish_length_maps_to_max_tokens():
-    """OpenAI finish_reason == 'length' surfaces as StopReason max_tokens."""
-    fake_module = MagicMock()
-    instance = MagicMock()
-    instance.chat.completions.create = AsyncMock(
-        return_value=_make_fake_openai_response(text="cut off", finish_reason="length")
-    )
-    fake_module.AsyncOpenAI = MagicMock(return_value=instance)
-
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        client = OllamaLLMClient()
-        result = await client.create_message(
-            model="m", system="sys", messages=[], tools=[], max_tokens=50
-        )
-        assert result.stop_reason == "max_tokens"
-
-
-@pytest.mark.asyncio
-async def test_openai_compat_length_with_tool_calls_prefers_max_tokens():
-    """When both length truncation and tool_calls happen, truncation wins so
-    the agent shows the truncation notice instead of executing a possibly
-    half-serialized tool call."""
-    fake_module = MagicMock()
-    instance = MagicMock()
-    instance.chat.completions.create = AsyncMock(
-        return_value=_make_fake_openai_response(
-            text=None,
-            tool_calls=[{"id": "c1", "name": "run_sql", "arguments": json.dumps({"sql": "X"})}],
-            finish_reason="length",
-        )
-    )
-    fake_module.AsyncOpenAI = MagicMock(return_value=instance)
-
-    with patch.dict("sys.modules", {"openai": fake_module}):
-        client = OllamaLLMClient()
-        result = await client.create_message(
-            model="m",
-            system="sys",
-            messages=[{"role": "user", "content": "hi"}],
-            tools=[{"name": "run_sql"}],
-            max_tokens=50,
-        )
-        assert result.stop_reason == "max_tokens"
-
-
-# ---------------------------------------------------------------------------
-# Anthropic prompt-caching
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_anthropic_client_sets_cache_control_on_last_tool():
-    """The final tool entry carries an ephemeral cache breakpoint, which
-    covers all tools + system prompt. Tool order is load-bearing for cache
-    stability; this test guards the invariant."""
-    with patch("datasight.llm.anthropic.AsyncAnthropic") as mock_cls:
-        instance = MagicMock()
-        instance.messages.create = AsyncMock(return_value=_make_fake_anthropic_response(text="ok"))
-        mock_cls.return_value = instance
-
-        tools = [
-            {"name": "run_sql", "description": "run", "input_schema": {"type": "object"}},
-            {"name": "make_chart", "description": "chart", "input_schema": {"type": "object"}},
-        ]
-
-        client = AnthropicLLMClient(api_key="sk-test")
-        await client.create_message(
-            model="claude", system="sys", messages=[], tools=tools, max_tokens=100
-        )
-
-        await_args = instance.messages.create.await_args
-        assert await_args is not None
-        sent_tools = await_args.kwargs["tools"]
-        assert sent_tools[-1]["name"] == "make_chart"
-        assert sent_tools[-1]["cache_control"] == {"type": "ephemeral"}
-        # Earlier tools do NOT carry cache_control (single breakpoint covers all).
-        assert "cache_control" not in sent_tools[0]
-        # Original caller's tool list must not have been mutated.
-        assert "cache_control" not in tools[-1]
-
-
-@pytest.mark.asyncio
-async def test_anthropic_client_retries_on_5xx():
-    """InternalServerError should be retried (not raised as an
-    LLMResponseError on the first failure)."""
-    import anthropic as real_anthropic
-
-    mock_resp = MagicMock()
-    mock_resp.status_code = 503
-    mock_resp.headers = {}
-    server_err = real_anthropic.InternalServerError(
-        "upstream overloaded", response=mock_resp, body=None
-    )
-
-    with (
-        patch("datasight.llm.anthropic.AsyncAnthropic") as mock_cls,
-        patch("datasight.llm.asyncio.sleep", new=AsyncMock()),
-    ):
-        instance = MagicMock()
-        instance.messages.create = AsyncMock(
-            side_effect=[server_err, _make_fake_anthropic_response(text="recovered")]
-        )
-        mock_cls.return_value = instance
-
-        client = AnthropicLLMClient(api_key="sk-test")
-        result = await client.create_message(
-            model="claude", system="sys", messages=[], tools=[], max_tokens=100
-        )
-        assert isinstance(result.content[0], TextBlock)
-        assert result.content[0].text == "recovered"
-        assert result.call_stats.retries_performed == 1
-
-
-# ---------------------------------------------------------------------------
-# User-turn conversion edge cases
-# ---------------------------------------------------------------------------
+    assert r.usage == Usage()
 
 
 def test_convert_messages_to_openai_user_mixed_text_and_tool_result():

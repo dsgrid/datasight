@@ -325,7 +325,7 @@ spark = [
 [package.metadata]
 requires-dist = [
     { name = "adbc-driver-flightsql", specifier = ">=1.0,<2" },
-    { name = "anthropic", specifier = ">=0.40,<1" },
+    { name = "anthropic", specifier = ">=0.83,<1" },
     { name = "chevron", specifier = ">=0.14,<1" },
     { name = "click", specifier = ">=8.0,<9" },
     { name = "duckdb", specifier = ">=1.0,<2" },

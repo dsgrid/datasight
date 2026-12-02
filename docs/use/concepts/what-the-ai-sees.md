@@ -46,7 +46,7 @@ example queries you write as data-sensitivity artifacts — the AI will see them
 
 ## Hosted APIs vs. local models
 
-When datasight calls a hosted API (Anthropic, OpenAI, GitHub Models), the schema
+When datasight calls a hosted API (Anthropic, OpenAI), the schema
 information and result samples leave your machine over the internet.
 
 If your data sensitivity requirements prohibit that, two options keep everything local:

@@ -109,9 +109,9 @@ For debug logging, pass `-v` / `--verbose` at the top level: `datasight --verbos
 Run the same suite against different models to compare reliability:
 
 ```bash
-datasight verify --model claude-sonnet-4-6
-datasight verify --model claude-haiku-4-5-20251001
-LLM_PROVIDER=github datasight verify --model gpt-4o
+datasight verify --model claude-opus-5-5
+datasight verify --model claude-haiku-5-5
+LLM_PROVIDER=openai datasight verify --model gpt-6-luna
 LLM_PROVIDER=ollama datasight verify --model qwen2.5:7b
 ```
 

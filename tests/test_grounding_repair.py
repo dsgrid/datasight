@@ -12,6 +12,7 @@ import duckdb
 import pandas as pd
 import pytest
 
+from tests._llm_fakes import StreamFromCreate
 from datasight.grounding import DriftItem, DriftReport
 from datasight.grounding_repair import (
     REPAIR_FILE_NAMES,
@@ -22,10 +23,10 @@ from datasight.grounding_repair import (
     repair_grounding,
     write_repair_atomic,
 )
-from datasight.llm import CallStats, LLMResponse, TextBlock, Usage
+from datasight.llm import LLMResponse, TextBlock, Usage
 
 
-class _FakeLLMClient:
+class _FakeLLMClient(StreamFromCreate):
     """Returns canned text responses in sequence.
 
     Each ``create_message`` call pops the next response. ``aclose`` is a
@@ -46,7 +47,6 @@ class _FakeLLMClient:
             content=[TextBlock(text=text)],
             stop_reason="end_turn",
             usage=Usage(input_tokens=10, output_tokens=20),
-            call_stats=CallStats(),
         )
 
     async def aclose(self) -> None:

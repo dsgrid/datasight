@@ -3,7 +3,7 @@
 datasight is a FastAPI web server with a Svelte 5 + TypeScript + Tailwind
 frontend (built with Vite, served as static assets by FastAPI). The LLM agent
 loop, tool execution, and SSE streaming are implemented in plain Python, with
-a pluggable `LLMClient` abstraction that supports Anthropic, GitHub Models,
+a pluggable `LLMClient` abstraction that supports Anthropic, OpenAI,
 and Ollama — see [Choosing an LLM](../use/concepts/choosing-an-llm.md) for
 guidance on picking a provider.
 
@@ -19,12 +19,12 @@ flowchart TB
     subgraph agent ["LLM Agent Loop"]
         LLM[LLMClient]
         ANTH[Anthropic API]
-        GH[GitHub Models]
+        OAI[OpenAI API]
         OLL[Ollama local]
         SQL[run_sql tool]
         VIZ[visualize_data and<br>visualize_map tools]
         LLM -.-> ANTH
-        LLM -.-> GH
+        LLM -.-> OAI
         LLM -.-> OLL
         SQL --> RUNNER[SqlRunner]
         VIZ --> CHART[Interactive<br>ChartGenerator]
@@ -121,8 +121,8 @@ sequenceDiagram
   `PRAGMA table_info`).
 
 `datasight.llm`
-: LLM client abstraction with implementations for Anthropic, GitHub Models,
-  and Ollama. Converts between provider-specific message and tool formats.
+: LLM client abstraction with implementations for Anthropic, OpenAI
+  (Responses API), and Ollama. Converts between provider-specific message and tool formats.
 
 `datasight.prompts`
 : System prompt assembly — stitches schema, descriptions, example queries,
