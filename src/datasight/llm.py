@@ -836,8 +836,10 @@ def _responses_response(response: Response, elapsed: float) -> LLMResponse:
             )
 
     details = response.incomplete_details
-    if response.status == "incomplete" and details and details.reason == "max_output_tokens":
-        stop: StopReason = "max_tokens"
+    if response.status == "incomplete":
+        # Cut short: never report it as a normal finish or run its tool calls.
+        filtered = details is not None and details.reason == "content_filter"
+        stop: StopReason = "refusal" if filtered else "max_tokens"
     elif any(isinstance(b, ToolUseBlock) for b in content):
         stop = "tool_use"
     else:

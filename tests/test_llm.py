@@ -790,6 +790,13 @@ async def test_openai_responses_incomplete_is_max_tokens():
     assert response.stop_reason == "max_tokens"
 
 
+async def test_openai_responses_content_filter_is_refusal():
+    server = _Server(_responses_stream([], incomplete_reason="content_filter"))
+    client = _attach(OpenAILLMClient(api_key="sk-test"), server)
+    _, response = await _collect(client)
+    assert response.stop_reason == "refusal"
+
+
 async def test_openai_refusal_text_is_streamed():
     refusal = {
         "type": "message",
