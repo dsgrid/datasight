@@ -87,6 +87,34 @@ def test_ask_format_text_prints_only_answer(monkeypatch, project_dir):
     assert "net_generation_mwh" not in result.output
 
 
+def test_ask_format_text_still_exports_chart(monkeypatch, project_dir, tmp_path):
+    async def fake_run_ask_pipeline(**kwargs):
+        result = _fake_result(kwargs["question"])
+        result.tool_results[0].plotly_spec = {"data": [], "layout": {}}
+        return result
+
+    monkeypatch.setattr("datasight.cli.run_ask_pipeline", fake_run_ask_pipeline)
+    chart = tmp_path / "chart.json"
+    result = CliRunner().invoke(
+        cli,
+        [
+            "ask",
+            "Top fuel?",
+            "--project-dir",
+            project_dir,
+            "--format",
+            "text",
+            "--chart-format",
+            "json",
+            "-o",
+            str(chart),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(chart.read_text(encoding="utf-8")) == {"data": [], "layout": {}}
+    assert "net_generation_mwh" not in result.output
+
+
 def test_ask_provenance_file(monkeypatch, project_dir, tmp_path):
     _stub_pipeline(monkeypatch)
     prov = tmp_path / "prov.json"

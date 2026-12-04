@@ -50,6 +50,8 @@ def _context():
         {"project_dir": "s3://b/p", "command": "datasight ask 'unterminated"},
         {"project_dir": "s3://b/p", "command": "datasight ask q --project-dir s3://other"},
         {"project_dir": "s3://b/p", "command": "datasight ask q --project-dir=s3://other"},
+        {"project_dir": "s3://b/p", "command": "datasight ask q --provenance-file x.json"},
+        {"project_dir": "s3://b/p", "command": "datasight ask q --provenance-file=x.json"},
     ],
 )
 def test_rejected_events_run_nothing(handler_module, monkeypatch, event):
@@ -105,13 +107,17 @@ def test_timeout_still_writes_provenance(handler_module, monkeypatch):
     module, fake_s3 = handler_module
 
     def fake_run(args, **kwargs):
-        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        raise subprocess.TimeoutExpired(
+            args, kwargs["timeout"], output=b"partial answer\n", stderr=b"Using model\n"
+        )
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
     event = {"project_dir": "s3://bucket", "command": "datasight ask q"}
     response = module.handler(event, _context())
 
     assert response["exit_code"] == 124
+    assert response["stdout"] == "partial answer\n"
+    assert response["stderr"].startswith("Using model\ntimed out after")
     [put] = fake_s3.puts
     assert put["Key"].startswith(".datasight/provenance/")
     assert json.loads(put["Body"])["datasight"] is None

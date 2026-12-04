@@ -98,7 +98,7 @@ Send an event with the project and the command:
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `project_dir` | yes | S3 prefix holding the project files and the `.duckdb` database |
-| `command` | yes | Must start with `datasight ask`. Split like a shell would, but never run through one. Must not include `--project-dir`. |
+| `command` | yes | Must start with `datasight ask`. Split like a shell would, but never run through one. Must not include `--project-dir` or `--provenance-file`; the handler sets both. |
 | `user` | no | Caller identity, copied into the provenance record |
 
 The function returns:

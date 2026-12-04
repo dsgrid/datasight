@@ -1128,11 +1128,9 @@ def emit_ask_result(  # noqa: C901
         console.print(result.text)
         console.print()
 
-    if output_format == "text":
-        return
-
     for tr in result.tool_results:
-        if tr.df is not None and not tr.df.empty:
+        # "text" prints only the answer, but explicit chart exports still run.
+        if output_format != "text" and tr.df is not None and not tr.df.empty:
             if output_format == "csv":
                 write_or_print(
                     tr.df.to_csv(index=False), output_path if not chart_format else None

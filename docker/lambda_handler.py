@@ -23,12 +23,22 @@ import boto3  # ty: ignore[unresolved-import]  # provided by the Lambda base ima
 
 s3 = boto3.client("s3")
 
+# Set through the environment by the handler; a command may not override them.
+_HANDLER_OPTIONS = ("--project-dir", "--provenance-file")
+
 # Seconds kept back from Lambda's deadline to write provenance after a timeout.
 _PROVENANCE_RESERVE_S = 15
 
 
 def _reject(reason: str) -> dict:
     return {"exit_code": 2, "stdout": "", "stderr": reason + "\n"}
+
+
+def _text(output: str | bytes | None) -> str:
+    """Output captured before a timeout; it may be bytes even with text=True."""
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output or ""
 
 
 def handler(event, context):
@@ -41,8 +51,9 @@ def handler(event, context):
         return _reject(f"bad command: {exc}")
     if args[:2] != ["datasight", "ask"]:
         return _reject("only 'datasight ask' commands are allowed")
-    if any(a == "--project-dir" or a.startswith("--project-dir=") for a in args):
-        return _reject("set project_dir in the event, not --project-dir")
+    for option in _HANDLER_OPTIONS:
+        if any(a == option or a.startswith(option + "=") for a in args):
+            return _reject(f"{option} is set by the handler and cannot be in the command")
 
     run_id = context.aws_request_id
     started = datetime.now(timezone.utc)
@@ -61,8 +72,10 @@ def handler(event, context):
                 args, env=env, cwd=tmp, capture_output=True, text=True, timeout=timeout
             )
             exit_code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
-        except subprocess.TimeoutExpired:
-            exit_code, stdout, stderr = 124, "", f"timed out after {timeout:.0f} s\n"
+        except subprocess.TimeoutExpired as exc:
+            exit_code = 124
+            stdout = _text(exc.stdout)
+            stderr = _text(exc.stderr) + f"timed out after {timeout:.0f} s\n"
         datasight_record = None
         if os.path.exists(provenance_file):
             with open(provenance_file, encoding="utf-8") as f:
