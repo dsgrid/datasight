@@ -1,6 +1,7 @@
 """``datasight ask`` — headless natural-language query."""
 
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -9,6 +10,7 @@ import rich_click as click
 
 from datasight import cli
 from datasight.cli_helpers import format_epilog
+from datasight.runner import is_s3_path
 
 
 @click.command(
@@ -23,23 +25,26 @@ from datasight.cli_helpers import format_epilog
             datasight ask "Top 5 states" --print-sql
             datasight ask "Top 5 states" --provenance
             datasight ask "Top 5 states" --sql-script top-states.sql
+            datasight ask "Top 5 states" --format text --project-dir s3://bucket/project
         """
     )
 )
 @click.argument("question", required=False)
 @click.option(
     "--project-dir",
-    type=click.Path(exists=True),
+    envvar="DATASIGHT_PROJECT_DIR",
     default=".",
-    help="Project directory containing .env and config files.",
+    help=(
+        "Project directory containing .env and config files. May be an s3:// URI, read in place."
+    ),
 )
 @click.option("--model", default=None, help="Model name (overrides .env).")
 @click.option(
     "--format",
     "output_format",
-    type=click.Choice(["table", "csv", "json"]),
+    type=click.Choice(["table", "csv", "json", "text"]),
     default="table",
-    help="Output format for query results (default: table).",
+    help="Output format for query results (default: table). 'text' prints only the answer.",
 )
 @click.option(
     "--chart-format",
@@ -88,6 +93,14 @@ from datasight.cli_helpers import format_epilog
         "into auto-named tables (CREATE OR REPLACE)."
     ),
 )
+@click.option(
+    "--provenance-file",
+    "provenance_path",
+    envvar="DATASIGHT_PROVENANCE_FILE",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="Also write run provenance as JSON to this file (single question only).",
+)
 def ask(  # noqa: C901
     question,
     project_dir,
@@ -100,13 +113,18 @@ def ask(  # noqa: C901
     print_sql,
     provenance,
     sql_script_path,
+    provenance_path,
 ):
     """Ask a question about your data from the command line.
 
     Runs the full LLM agent loop without starting a web server.
     Results are printed to the console.
     """
-    project_dir = str(Path(project_dir).resolve())
+    if not is_s3_path(project_dir):
+        if not os.path.exists(project_dir):
+            click.echo(f"Error: project directory not found: {project_dir}", err=True)
+            sys.exit(1)
+        project_dir = str(Path(project_dir).resolve())
 
     if not question and not questions_file:
         click.echo("Error: provide a QUESTION or use --file.", err=True)
@@ -132,6 +150,9 @@ def ask(  # noqa: C901
             err=True,
         )
         sys.exit(1)
+    if provenance_path and questions_file:
+        click.echo("Error: --provenance-file cannot be combined with --file.", err=True)
+        sys.exit(1)
 
     # Load settings and validate
     settings, resolved_model = cli.resolve_settings(project_dir, model)
@@ -140,7 +161,11 @@ def ask(  # noqa: C901
     click.echo(f"Using {settings.llm.provider} model: {resolved_model}", err=True)
 
     resolved_db_path = cli.resolve_db_path(settings, project_dir)
-    if settings.database.mode in ("duckdb", "sqlite") and not os.path.exists(resolved_db_path):
+    if (
+        settings.database.mode in ("duckdb", "sqlite")
+        and not is_s3_path(resolved_db_path)
+        and not os.path.exists(resolved_db_path)
+    ):
         click.echo(f"Error: Database file not found: {resolved_db_path}", err=True)
         sys.exit(1)
 
@@ -225,6 +250,16 @@ def ask(  # noqa: C901
             project_dir=project_dir,
             provider=settings.llm.provider,
         )
+    if provenance_path:
+        record = cli.build_cli_provenance(
+            question=question,
+            result=result,
+            model=resolved_model,
+            dialect=sql_dialect,
+            project_dir=project_dir,
+            provider=settings.llm.provider,
+        )
+        Path(provenance_path).write_text(json.dumps(record, indent=2), encoding="utf-8")
     if sql_script_path:
         script_text = cli.build_sql_script(result, question, sql_dialect)
         script_file = Path(sql_script_path)

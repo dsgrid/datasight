@@ -111,6 +111,41 @@ jobs:
           fail_ci_if_error: false
           verbose: true
 
+  lambda-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+          enable-cache: false
+
+      - name: Build wheel
+        run: uv build --wheel
+
+      - name: Build Lambda image
+        run: |
+          version=$(basename dist/datasight-*.whl | cut -d- -f2)
+          docker build -f docker/Dockerfile --build-arg VERSION="$version" -t datasight-lambda .
+
+      - name: Smoke test the image
+        run: |
+          docker run --rm --entrypoint datasight datasight-lambda --version
+          # The base image runs the Lambda Runtime Interface Emulator when started locally.
+          docker run -d --name lambda -p 9000:8080 -e AWS_DEFAULT_REGION=us-east-1 datasight-lambda
+          url=http://localhost:9000/2015-03-31/functions/function/invocations
+          event='{"project_dir": "s3://bucket/p", "command": "datasight run"}'
+          for i in $(seq 1 30); do
+            response=$(curl -s -m 60 "$url" -d "$event" || true)
+            echo "$response" | grep -q '"exit_code": 2' && break
+            sleep 2
+          done
+          echo "$response"
+          docker rm -f lambda
+          echo "$response" | grep -q '"exit_code": 2'
+
   security:
     runs-on: ubuntu-latest
     steps:
