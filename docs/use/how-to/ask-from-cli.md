@@ -218,6 +218,38 @@ It validates `.env`, LLM settings, database configuration,
 `schema_description.md`, `queries.yaml`, `.datasight` writability, and
 live database connectivity.
 
+## Query a project stored in S3
+
+`--project-dir` accepts an `s3://` URI. datasight reads the project in
+place: DuckDB attaches the database file read-only over HTTP range
+requests, and `schema_description.md`, `queries.yaml` and the other
+project files are read straight from S3. Nothing is downloaded to disk.
+
+```bash
+export LLM_PROVIDER=anthropic ANTHROPIC_API_KEY=...
+datasight ask "Which fuel type had the most net generation in 2024?" \
+    --project-dir s3://our-bucket/projects/eia --format text
+```
+
+- Credentials come from the standard AWS chain: environment variables,
+  `AWS_PROFILE`, or an instance or Lambda role.
+- Settings such as `LLM_PROVIDER` and API keys come from environment
+  variables; a `.env` inside the S3 project is not read. `DB_PATH`
+  (default `database.duckdb`) is resolved relative to the S3 project.
+- Grant `s3:ListBucket` on the bucket as well as `s3:GetObject`. Without
+  it, S3 reports optional files that don't exist (such as `measures.yaml`)
+  as "access denied" instead of "not found".
+- Only DuckDB projects are supported, and the project is read-only:
+  the query log is not written unless `QUERY_LOG_PATH` points to a local
+  file, so `datasight log` does not apply.
+
+`--format text` prints only the answer, without result tables.
+`--provenance-file run.json` also writes the question, answer, every SQL
+statement and token usage as JSON, while the answer still goes to stdout.
+
+To serve these questions from AWS Lambda, see
+[Run datasight on AWS Lambda](run-on-aws-lambda.md).
+
 ## Troubleshooting
 
 ### "Maximum context length exceeded" or "request too large"

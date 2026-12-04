@@ -497,6 +497,7 @@ datasight ask --file questions.txt --output-dir batch-output
 datasight ask "Top 5 states" --print-sql
 datasight ask "Top 5 states" --provenance
 datasight ask "Top 5 states" --sql-script top-states.sql
+datasight ask "Top 5 states" --format text --project-dir s3://bucket/project
 ```
 
 ```bash
@@ -508,9 +509,9 @@ datasight ask [OPTIONS] [QUESTION]
 | Name | Details |
 | --- | --- |
 | `QUESTION` |   |
-| `--project-dir` | Project directory containing .env and config files. Default: `.`. |
+| `--project-dir` | Project directory containing .env and config files. May be an s3:// URI, read in place. Default: `.`. |
 | `--model` | Model name (overrides .env). |
-| `--format` | Output format for query results (default: table). Default: `table`. |
+| `--format` | Output format for query results (default: table). 'text' prints only the answer. Default: `table`. |
 | `--chart-format` | Save chart output in this format (requires --output). |
 | `--output`, `-o` | Output file path for chart or data export. |
 | `--file` | Read one question per line from a text file. |
@@ -518,6 +519,7 @@ datasight ask [OPTIONS] [QUESTION]
 | `--print-sql` | Print the SQL queries executed by the agent to the console. |
 | `--provenance` | Print run provenance as JSON to stdout (suppresses human-readable answer). |
 | `--sql-script` | Write executed queries to a SQL script that materializes results into auto-named tables (CREATE OR REPLACE). |
+| `--provenance-file` | Also write run provenance as JSON to this file (single question only). |
 
 ### `datasight profile`
 

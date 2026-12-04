@@ -14,7 +14,6 @@ from the CLI package breaks the back-edge for callers that switch over.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from textwrap import dedent
 
 from datasight.settings import Settings, load_global_env
@@ -63,7 +62,6 @@ def resolve_db_path(settings: Settings, project_dir: str) -> str:
     """
     if settings.database.mode not in ("duckdb", "sqlite"):
         return ""
-    raw_path = settings.database.path
-    if os.path.isabs(raw_path):
-        return raw_path
-    return str(Path(project_dir) / raw_path)
+    from datasight.config import join_project_path
+
+    return join_project_path(project_dir, settings.database.path)

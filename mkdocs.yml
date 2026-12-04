@@ -88,6 +88,7 @@ nav:
               - Review the SQL query log: use/how-to/review-query-log.md
           - Advanced deployments:
               - Run on an HPC compute node: use/how-to/run-on-hpc.md
+              - Run on AWS Lambda: use/how-to/run-on-aws-lambda.md
               - Connect to a remote Flight SQL backend: use/how-to/connect-flight-sql.md
               - Connect to an Apache Spark backend: use/how-to/connect-spark.md
       - Concepts:

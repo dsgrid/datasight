@@ -33,6 +33,7 @@ from datasight.data_profile import (
     format_measure_prompt_context,
 )
 from datasight.llm import DEFAULT_MAX_OUTPUT_TOKENS, create_llm_client
+from datasight.runner import is_s3_path
 from datasight.settings import Settings, load_global_env
 
 
@@ -221,9 +222,11 @@ async def run_ask_pipeline(
             headless=True,
         )
 
-        log_path = os.environ.get(
-            "QUERY_LOG_PATH",
-            os.path.join(project_dir, ".datasight", "query_log.jsonl"),
+        # An S3 project is read-only here: without QUERY_LOG_PATH, the log is dropped.
+        log_path = os.environ.get("QUERY_LOG_PATH") or (
+            os.devnull
+            if is_s3_path(project_dir)
+            else os.path.join(project_dir, ".datasight", "query_log.jsonl")
         )
         query_logger = QueryLogger(path=log_path)
         # Microseconds + a short random suffix prevent collisions when several
@@ -1126,7 +1129,8 @@ def emit_ask_result(  # noqa: C901
         console.print()
 
     for tr in result.tool_results:
-        if tr.df is not None and not tr.df.empty:
+        # "text" prints only the answer, but explicit chart exports still run.
+        if output_format != "text" and tr.df is not None and not tr.df.empty:
             if output_format == "csv":
                 write_or_print(
                     tr.df.to_csv(index=False), output_path if not chart_format else None

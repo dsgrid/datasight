@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from functools import lru_cache
 from typing import Any
 
+import duckdb
 import yaml
 from loguru import logger
 
@@ -24,6 +26,8 @@ from datasight.runner import (
     SparkConnectRunner,
     SQLiteRunner,
     SqlRunner,
+    connect_duckdb_s3,
+    is_s3_path,
 )
 from datasight.settings import DatabaseSettings
 
@@ -160,6 +164,53 @@ def create_sql_runner(
             raise ConfigurationError(msg)
 
 
+def join_project_path(project_dir: str, name: str) -> str:
+    """Resolve ``name`` against ``project_dir``, which may be an ``s3://`` URI."""
+    if is_s3_path(name) or os.path.isabs(name):
+        return name
+    if is_s3_path(project_dir):
+        return f"{project_dir.rstrip('/')}/{name}"
+    return str(Path(project_dir) / name)
+
+
+@lru_cache(maxsize=1)
+def _s3_reader() -> duckdb.DuckDBPyConnection:
+    return connect_duckdb_s3()
+
+
+def read_project_text(path: str) -> str | None:
+    """Read a project file, local or ``s3://``. Return None if it does not exist."""
+    if not is_s3_path(path):
+        if not os.path.exists(path):
+            return None
+        return Path(path).read_text(encoding="utf-8")
+    try:
+        row = _s3_reader().execute("SELECT content FROM read_text(?)", [path]).fetchone()
+    except duckdb.IOException as e:
+        # Missing objects surface as 404 ("No files found" for globs). Without
+        # s3:ListBucket, S3 reports them as 403 and they raise here instead.
+        if "404" in str(e) or "No files found" in str(e):
+            return None
+        raise
+    return row[0] if row else None
+
+
+def _load_config_text(
+    path: str | None, project_dir: str, default_name: str, label: str
+) -> tuple[str | None, str]:
+    """Return ``(text, path)`` for an explicit config file or the project default.
+
+    A missing default file is silent; a missing explicit file logs a warning.
+    """
+    if not path:
+        default = join_project_path(project_dir, default_name)
+        return read_project_text(default), default
+    text = read_project_text(path)
+    if text is None:
+        logger.warning(f"{label} not found: {path}")
+    return text, path
+
+
 def create_sql_runner_from_settings(
     settings: DatabaseSettings,
     project_dir: str = "",
@@ -180,9 +231,8 @@ def create_sql_runner_from_settings(
     A SqlRunner instance.
     """
     db_path = settings.path
-    if settings.mode in ("duckdb", "sqlite") and db_path and not os.path.isabs(db_path):
-        if project_dir:
-            db_path = str(Path(project_dir) / db_path)
+    if settings.mode in ("duckdb", "sqlite") and db_path and project_dir:
+        db_path = join_project_path(project_dir, db_path)
 
     logger.info(f"Database mode: {settings.mode} (dialect: {settings.sql_dialect})")
 
@@ -223,17 +273,8 @@ def load_schema_description(path: str | None, project_dir: str) -> str | None:
     -------
     Schema description content, or None if not found.
     """
-    if not path:
-        default = os.path.join(project_dir, "schema_description.md")
-        if os.path.exists(default):
-            path = default
-        else:
-            return None
-    if not os.path.exists(path):
-        logger.warning(f"Schema description not found: {path}")
-        return None
-    with open(path, encoding="utf-8") as f:
-        return f.read()
+    text, _ = _load_config_text(path, project_dir, "schema_description.md", "Schema description")
+    return text
 
 
 def load_example_queries(path: str | None, project_dir: str) -> list[dict[str, Any]]:
@@ -250,21 +291,14 @@ def load_example_queries(path: str | None, project_dir: str) -> list[dict[str, A
     -------
     List of query dicts with 'question', 'sql', and optional 'expected' keys.
     """
-    if not path:
-        default = os.path.join(project_dir, "queries.yaml")
-        if os.path.exists(default):
-            path = default
-        else:
-            return []
-    if not os.path.exists(path):
-        logger.warning(f"Example queries file not found: {path}")
+    text, path = _load_config_text(path, project_dir, "queries.yaml", "Example queries file")
+    if text is None:
         return []
-    with open(path, encoding="utf-8") as f:
-        try:
-            data = yaml.safe_load(f)
-        except yaml.YAMLError as e:
-            logger.warning(f"Failed to parse {path}: {e}")
-            return []
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        logger.warning(f"Failed to parse {path}: {e}")
+        return []
     if data is None:
         # Empty or comment-only YAML — yaml.safe_load returns None.
         # `datasight generate` writes such scaffolds when nothing is detected,
@@ -290,21 +324,14 @@ def load_measure_overrides(path: str | None, project_dir: str) -> list[dict[str,
     ``column`` for physical measures or ``name`` + ``expression``/``sql_expression``
     for calculated measures. Any of the semantic-measure fields may be overridden.
     """
-    if not path:
-        default = os.path.join(project_dir, "measures.yaml")
-        if os.path.exists(default):
-            path = default
-        else:
-            return []
-    if not os.path.exists(path):
-        logger.warning(f"Measure overrides file not found: {path}")
+    text, path = _load_config_text(path, project_dir, "measures.yaml", "Measure overrides file")
+    if text is None:
         return []
-    with open(path, encoding="utf-8") as f:
-        try:
-            data = yaml.safe_load(f)
-        except yaml.YAMLError as e:
-            logger.warning(f"Failed to parse {path}: {e}")
-            return []
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        logger.warning(f"Failed to parse {path}: {e}")
+        return []
     if data is None:
         # Empty or comment-only YAML — yaml.safe_load returns None.
         # `datasight generate` writes such scaffolds when nothing is detected,
@@ -372,21 +399,14 @@ def load_schema_config(path: str | None, project_dir: str) -> dict[str, Any] | N
     Returns the parsed mapping when present, or ``None`` when the file is
     absent or unparseable. Invalid entries are dropped with a warning.
     """
-    if not path:
-        default = os.path.join(project_dir, "schema.yaml")
-        if os.path.exists(default):
-            path = default
-        else:
-            return None
-    if not os.path.exists(path):
-        logger.warning(f"Schema config not found: {path}")
+    text, path = _load_config_text(path, project_dir, "schema.yaml", "Schema config")
+    if text is None:
         return None
-    with open(path, encoding="utf-8") as f:
-        try:
-            data = yaml.safe_load(f)
-        except yaml.YAMLError as e:
-            logger.warning(f"Failed to parse {path}: {e}")
-            return None
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        logger.warning(f"Failed to parse {path}: {e}")
+        return None
     if not isinstance(data, dict):
         logger.warning(f"Expected a mapping in {path}, got {type(data).__name__}")
         return None
@@ -431,21 +451,14 @@ def load_time_series_config(path: str | None, project_dir: str) -> list[dict[str
     Optional: ``group_columns`` (list of column names) and
     ``time_zone`` (IANA time zone string, default ``UTC``).
     """
-    if not path:
-        default = os.path.join(project_dir, "time_series.yaml")
-        if os.path.exists(default):
-            path = default
-        else:
-            return []
-    if not os.path.exists(path):
-        logger.warning(f"Time series config not found: {path}")
+    text, path = _load_config_text(path, project_dir, "time_series.yaml", "Time series config")
+    if text is None:
         return []
-    with open(path, encoding="utf-8") as f:
-        try:
-            data = yaml.safe_load(f)
-        except yaml.YAMLError as e:
-            logger.warning(f"Failed to parse {path}: {e}")
-            return []
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        logger.warning(f"Failed to parse {path}: {e}")
+        return []
     if data is None:
         # Empty or comment-only YAML — yaml.safe_load returns None.
         # `datasight generate` writes such scaffolds when nothing is detected,
@@ -490,21 +503,14 @@ def load_joins_config(path: str | None, project_dir: str) -> list[dict[str, Any]
     ``child_column``, ``parent_table``, and optionally ``parent_column``
     (defaults to ``id``).
     """
-    if not path:
-        default = os.path.join(project_dir, "joins.yaml")
-        if os.path.exists(default):
-            path = default
-        else:
-            return []
-    if not os.path.exists(path):
-        logger.warning(f"Joins config not found: {path}")
+    text, path = _load_config_text(path, project_dir, "joins.yaml", "Joins config")
+    if text is None:
         return []
-    with open(path, encoding="utf-8") as f:
-        try:
-            data = yaml.safe_load(f)
-        except yaml.YAMLError as e:
-            logger.warning(f"Failed to parse {path}: {e}")
-            return []
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        logger.warning(f"Failed to parse {path}: {e}")
+        return []
     if data is None:
         # Empty or comment-only YAML — yaml.safe_load returns None.
         # `datasight generate` writes such scaffolds when nothing is detected,

@@ -9,6 +9,7 @@ Apache Spark via Spark Connect.
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 import time
 import uuid
@@ -94,8 +95,32 @@ def _duckdb_fetch(conn: duckdb.DuckDBPyConnection, sql: str) -> pd.DataFrame:
     return conn.execute(sql).fetchdf()
 
 
+def is_s3_path(path: str) -> bool:
+    """Return True for ``s3://`` URIs, the only remote project location supported."""
+    return path.startswith("s3://")
+
+
+def connect_duckdb_s3() -> duckdb.DuckDBPyConnection:
+    """Open an in-memory DuckDB connection that can read ``s3://`` paths.
+
+    Credentials come from the standard AWS chain (environment variables,
+    profile, or an instance/Lambda role). ``DUCKDB_EXTENSION_DIRECTORY``
+    points at preinstalled extensions on read-only filesystems.
+    """
+    extension_dir = os.environ.get("DUCKDB_EXTENSION_DIRECTORY")
+    conn = duckdb.connect(config={"extension_directory": extension_dir} if extension_dir else {})
+    for extension in ("httpfs", "aws"):
+        try:
+            conn.load_extension(extension)
+        except duckdb.Error:
+            conn.install_extension(extension)
+            conn.load_extension(extension)
+    conn.execute("CREATE SECRET (TYPE s3, PROVIDER credential_chain)")
+    return conn
+
+
 class DuckDBRunner:
-    """Execute SQL against a local DuckDB file."""
+    """Execute SQL against a local DuckDB file, or one attached read-only from S3."""
 
     def __init__(self, database_path: str, query_timeout: float = DEFAULT_QUERY_TIMEOUT):
         self._database_path = database_path
@@ -107,7 +132,14 @@ class DuckDBRunner:
     def _connect(self) -> None:
         """Establish connection to DuckDB."""
         try:
-            self._conn = duckdb.connect(self._database_path, read_only=True)
+            if is_s3_path(self._database_path):
+                # Read in place over HTTP range requests; nothing is downloaded.
+                self._conn = connect_duckdb_s3()
+                escaped = self._database_path.replace("'", "''")
+                self._conn.execute(f"ATTACH '{escaped}' AS project (READ_ONLY)")
+                self._conn.execute("USE project")
+            else:
+                self._conn = duckdb.connect(self._database_path, read_only=True)
             logger.info(f"Connected to DuckDB: {self._database_path}")
         except duckdb.Error as e:
             msg = f"Failed to connect to DuckDB: {e}"
