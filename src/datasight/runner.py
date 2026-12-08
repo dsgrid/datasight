@@ -11,11 +11,13 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Protocol
 
 import duckdb
@@ -95,6 +97,47 @@ def _duckdb_fetch(conn: duckdb.DuckDBPyConnection, sql: str) -> pd.DataFrame:
     return conn.execute(sql).fetchdf()
 
 
+def _duckdb_config() -> dict[str, Any]:
+    """Operator limits for DuckDB from ``DUCKDB_THREADS`` and ``DUCKDB_MEMORY_LIMIT``."""
+    config = {
+        "threads": os.environ.get("DUCKDB_THREADS", "").strip(),
+        "memory_limit": os.environ.get("DUCKDB_MEMORY_LIMIT", "").strip(),
+    }
+    return {k: v for k, v in config.items() if v}
+
+
+def _sql_string_list(values: list[str]) -> str:
+    return "[" + ", ".join("'" + v.replace("'", "''") + "'" for v in values) + "]"
+
+
+def restrict_duckdb_file_access(conn: duckdb.DuckDBPyConnection, database_path: str) -> None:
+    """Limit a connection to its database file and ``DATASIGHT_DUCKDB_ALLOWED_DIRS``.
+
+    In hosted mode users run arbitrary SQL. Unrestricted, DuckDB can read any
+    file the server can, including the project's ``.env`` and the process
+    environment (API keys). Extensions are loaded first: none can load later.
+    The settings are locked, so SQL cannot undo them.
+    """
+    for extension in ("spatial", "json", "icu"):
+        try:
+            conn.load_extension(extension)
+        except duckdb.Error:
+            pass
+    raw = os.environ.get("DATASIGHT_DUCKDB_ALLOWED_DIRS", "")
+    dirs = [str(Path(d).resolve()) + os.sep for d in raw.split(os.pathsep) if d.strip()]
+    conn.execute(f"SET allowed_paths = {_sql_string_list([str(Path(database_path).resolve())])}")
+    if dirs:
+        conn.execute(f"SET allowed_directories = {_sql_string_list(dirs)}")
+    conn.execute("SET enable_external_access = false")
+    conn.execute("SET lock_configuration = true")
+
+
+def _hosted() -> bool:
+    from datasight.web.hosted import is_hosted
+
+    return is_hosted()
+
+
 def is_s3_path(path: str) -> bool:
     """Return True for ``s3://`` URIs, the only remote project location supported."""
     return path.startswith("s3://")
@@ -130,6 +173,8 @@ class DuckDBRunner:
     def __init__(self, database_path: str, query_timeout: float = DEFAULT_QUERY_TIMEOUT):
         self._database_path = database_path
         self._conn: duckdb.DuckDBPyConnection | None = None
+        # Catalog each cursor must USE (cursors start in the default one).
+        self._catalog: str | None = None
         self._query_timeout = query_timeout
         self.special_identifiers: list[str] | None = None
         self._connect()
@@ -140,11 +185,18 @@ class DuckDBRunner:
             if is_s3_path(self._database_path):
                 # Read in place over HTTP range requests; nothing is downloaded.
                 self._conn = connect_duckdb_s3()
+                for name, value in _duckdb_config().items():
+                    self._conn.execute(f"SET {name} = '{value}'")
                 escaped = self._database_path.replace("'", "''")
                 self._conn.execute(f"ATTACH '{escaped}' AS project (READ_ONLY)")
                 self._conn.execute("USE project")
+                self._catalog = "project"
             else:
-                self._conn = duckdb.connect(self._database_path, read_only=True)
+                self._conn = duckdb.connect(
+                    self._database_path, read_only=True, config=_duckdb_config()
+                )
+                if _hosted():
+                    restrict_duckdb_file_access(self._conn, self._database_path)
             logger.info(f"Connected to DuckDB: {self._database_path}")
         except duckdb.Error as e:
             msg = f"Failed to connect to DuckDB: {e}"
@@ -171,11 +223,19 @@ class DuckDBRunner:
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
 
-    def _execute(self, sql: str) -> pd.DataFrame:
-        """Execute SQL synchronously."""
+    def _cursor(self) -> duckdb.DuckDBPyConnection:
+        """A connection of its own for one query: one connection is not thread-safe."""
         if self._conn is None:
             msg = "DuckDBRunner is closed"
             raise ConnectionError(msg)
+        cursor = self._conn.cursor()
+        if self._catalog:
+            cursor.execute(f"USE {self._catalog}")
+        return cursor
+
+    def _execute(self, sql: str, cursor: duckdb.DuckDBPyConnection | None = None) -> pd.DataFrame:
+        """Execute SQL synchronously on ``cursor`` (default: a new one), then close it."""
+        cursor = cursor or self._cursor()
         if self.special_identifiers:
             from datasight.identifiers import quote_special_identifiers
 
@@ -186,10 +246,12 @@ class DuckDBRunner:
         logger.debug(f"DuckDB query: {_sql_preview(sql)}")
         t0 = time.perf_counter()
         try:
-            df = _duckdb_fetch(self._conn, sql)
+            df = _duckdb_fetch(cursor, sql)
         except duckdb.Error as e:
             logger.debug(f"DuckDB query error: {e}\nSQL: {sql[:500]}")
             raise QueryError(str(e)) from e
+        finally:
+            cursor.close()
         elapsed_ms = (time.perf_counter() - t0) * 1000
         logger.debug(
             f"DuckDB returned {len(df)} rows, {len(df.columns)} cols in {elapsed_ms:.0f}ms"
@@ -198,12 +260,15 @@ class DuckDBRunner:
 
     async def run_sql(self, sql: str) -> pd.DataFrame:
         """Execute SQL asynchronously with timeout."""
+        cursor = self._cursor()
         try:
             return await asyncio.wait_for(
-                asyncio.to_thread(self._execute, sql),
+                asyncio.to_thread(self._execute, sql, cursor),
                 timeout=self._query_timeout,
             )
         except TimeoutError:
+            # Without this the query keeps running in its thread.
+            cursor.interrupt()
             msg = (
                 f"Query timed out after {self._query_timeout:.0f}s. "
                 "Try a simpler query or add filters to reduce the result set."
@@ -309,6 +374,9 @@ class SQLiteRunner:
         """Establish connection to SQLite."""
         try:
             self._conn = sqlite3.connect(self._database_path, check_same_thread=False)
+            # One connection, shared by threads: run one query at a time.
+            # ponytail: serializes SQLite queries; a connection per query if that is slow.
+            self._lock = threading.Lock()
             self._conn.row_factory = sqlite3.Row
             logger.info(f"Connected to SQLite: {self._database_path}")
         except sqlite3.Error as e:
@@ -346,8 +414,9 @@ class SQLiteRunner:
 
             sql = quote_special_identifiers(sql, self.special_identifiers)
         try:
-            cursor = self._conn.execute(sql)
-            rows = cursor.fetchall()
+            with self._lock:
+                cursor = self._conn.execute(sql)
+                rows = cursor.fetchall()
             if not rows:
                 cols = [desc[0] for desc in cursor.description] if cursor.description else []
                 return pd.DataFrame(columns=cols)
