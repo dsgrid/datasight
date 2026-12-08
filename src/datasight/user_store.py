@@ -269,7 +269,7 @@ class ConversationStore(_OwnedStore):
     def save(self, session_id: str, *, take_over: bool = False) -> None:
         owner = self._writable_owner()
         data = self._cache.get(session_id)
-        if not data:
+        if data is None:
             return
         now = _now()
         # The owner check is part of the upsert, so two first saves can't race.

@@ -141,6 +141,14 @@ def test_import_writes_conversation_with_embedded_dashboard(tmp_path: Path) -> N
     assert conversation["events"][1]["data"]["tool"] == "run_sql"
 
 
+def test_import_saves_empty_conversation(tmp_path: Path) -> None:
+    archive = build_session_archive(session_id="empty", conversation={})
+    import_session_archive(archive=archive, project_dir=str(tmp_path))
+
+    db = ProjectDB(tmp_path / ".datasight" / "datasight.db")
+    assert ConversationStore(db, None).exists("empty")
+
+
 def test_import_does_not_touch_active_dashboard_or_env(tmp_path: Path) -> None:
     target_dir = tmp_path / "target"
     target_dir.mkdir()
