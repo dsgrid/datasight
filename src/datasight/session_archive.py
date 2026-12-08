@@ -3,7 +3,7 @@
 A session archive is a zip file with this layout::
 
     manifest.json              # format/version/exported_at/session_id/title
-    session/conversation.json  # the .datasight/conversations/<id>.json file,
+    session/conversation.json  # the conversation's JSON from datasight.db,
                                # which already embeds the per-session dashboard
                                # under conversation["dashboard"]
 
@@ -239,13 +239,14 @@ def import_session_archive(
     project_dir: str,
     session_id: str | None = None,
     overwrite: bool = False,
+    owner: str | None = None,
 ) -> dict[str, Any]:
     """Import a session archive into a datasight project directory.
 
-    Writes ``.datasight/conversations/<session_id>.json``. The
-    project-wide ``.datasight/dashboard.json`` and any existing ``.env``
-    are deliberately left untouched — the per-session dashboard travels
-    inside the conversation JSON, and the web app reads it from there
+    Saves the conversation in the project's user store under ``owner``
+    (default: the local user). The owner's dashboard and any existing
+    ``.env`` are deliberately left untouched — the per-session dashboard
+    travels inside the conversation, and the web app reads it from there
     via ``?session_id=...``.
     """
     project_root = Path(project_dir).resolve()
@@ -257,23 +258,25 @@ def import_session_archive(
         session_id if session_id is not None else str(manifest.get("session_id") or "")
     )
 
-    conversations_dir = project_root / ".datasight" / "conversations"
-    conversation_path = conversations_dir / f"{target_session_id}.json"
-    if conversation_path.exists() and not overwrite:
-        msg = (
-            f"Session {target_session_id!r} already exists in {project_root}. "
-            "Pass --overwrite to replace it."
-        )
-        raise ValueError(msg)
+    from datasight.cli_helpers import open_cli_project_db
+    from datasight.user_store import ConversationStore
+    from datasight.web.hosted import local_user
 
-    conversations_dir.mkdir(parents=True, exist_ok=True)
-    conversation_path.write_text(
-        json.dumps(conversation, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    db = open_cli_project_db(str(project_root))
+    try:
+        conversations = ConversationStore(db, owner or local_user())
+        current = conversations.owner_of(target_session_id)
+        if current is not None and not overwrite:
+            msg = (
+                f"Session {target_session_id!r} already exists in {project_root}. "
+                "Pass --overwrite to replace it."
+            )
+            raise ValueError(msg)
+        conversations.replace(target_session_id, conversation)
+    finally:
+        db.close()
 
     return {
         "session_id": target_session_id,
-        "conversation_path": conversation_path,
         "manifest": manifest,
     }

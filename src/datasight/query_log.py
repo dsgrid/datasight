@@ -1,30 +1,56 @@
 """
 Query logger for datasight.
 
-Appends structured JSONL entries for every SQL query executed,
-capturing timing, results, and errors for auditing and learning.
+Records a structured entry for every SQL query executed, capturing timing,
+results, and errors for auditing and learning, plus a cost entry per turn.
+Entries go to the project's ``query_log`` table, or to a JSONL file when
+``QUERY_LOG_PATH`` names one.
 """
 
+from __future__ import annotations
+
 import json
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
+from datasight.user_store import QueryLogStore
+
 
 class QueryLogger:
-    """Append-only JSONL query logger."""
+    """Append-only query logger, writing to ``store`` or else to the JSONL file ``path``.
 
-    def __init__(self, path: str | Path):
-        self.path = Path(path)
+    Logging never raises: a failed write is logged and dropped.
+    """
+
+    def __init__(self, path: str | Path | None = None, *, store: QueryLogStore | None = None):
+        if (path is None) == (store is None):
+            msg = "Pass exactly one of path or store"
+            raise ValueError(msg)
+        self.store = store
+        self.path = Path(path) if path is not None else None
+        if self.path is None:
+            return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as e:
-            # Mirror the OSError-tolerant behavior of log()/log_cost(): a
-            # read-only project directory must not crash callers that only
-            # *might* end up logging. Subsequent log() calls will fail the
-            # same way and be swallowed there.
+            # A read-only project directory must not crash callers that only
+            # *might* end up logging; the writes fail and are dropped too.
             logger.warning(f"Could not create query log directory: {e}")
+
+    def _write(self, entry: dict[str, Any]) -> None:
+        try:
+            if self.store is not None:
+                self.store.add(entry)
+                return
+            assert self.path is not None
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+        except (OSError, sqlite3.Error) as e:
+            logger.error(f"Failed to write query log: {e}")
 
     def log(
         self,
@@ -51,11 +77,7 @@ class QueryLogger:
             "column_count": column_count,
             "error": error,
         }
-        try:
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry) + "\n")
-        except OSError as e:
-            logger.error(f"Failed to write query log: {e}")
+        self._write(entry)
 
     def log_cost(
         self,
@@ -84,14 +106,13 @@ class QueryLogger:
             "cache_read_input_tokens": cache_read_input_tokens,
             "estimated_cost": estimated_cost,
         }
-        try:
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry) + "\n")
-        except OSError as e:
-            logger.error(f"Failed to write query log: {e}")
+        self._write(entry)
 
     def read_recent(self, n: int = 50) -> list[dict]:
-        """Return the last *n* log entries."""
+        """Return the last *n* log entries, oldest first."""
+        if self.store is not None:
+            return self.store.recent(n)
+        assert self.path is not None
         if not self.path.exists():
             return []
         lines = self.path.read_text(encoding="utf-8").splitlines()

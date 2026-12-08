@@ -3,13 +3,12 @@
 A dashboard template captures the structure of a dashboard (cards, filters,
 layout) in a form that can be re-applied to other tables or parquet files.
 
-Templates are stored as JSON files inside a project's
-``.datasight/templates/`` directory.
+Templates are stored in the project's ``templates`` table (see
+:class:`datasight.user_store.TemplateStore`), unique by name per owner.
 """
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -18,6 +17,7 @@ from typing import Any
 
 from datasight.chart import is_deck_spec, item_queries
 from datasight.schema import _quote_identifier
+from datasight.user_store import TemplateStore
 
 try:
     import sqlglot
@@ -40,21 +40,10 @@ class TemplateError(Exception):
     """Raised for template load/save/validation failures."""
 
 
-def project_template_dir(project_dir: Path | str) -> Path:
-    """Return the templates directory for a given project."""
-    return Path(project_dir).expanduser().resolve() / ".datasight" / "templates"
-
-
 def _validate_name(name: str) -> None:
     if not name or not _NAME_RE.match(name):
         msg = f"Invalid template name: {name!r}. Use letters, digits, '_', '-', '.'"
         raise TemplateError(msg)
-
-
-def template_path(name: str, project_dir: Path | str) -> Path:
-    """Return the filesystem path for a named template inside a project."""
-    _validate_name(name)
-    return project_template_dir(project_dir) / f"{name}.json"
 
 
 def collect_required_tables(items: list[dict[str, Any]]) -> list[str]:
@@ -307,79 +296,55 @@ def build_template(
 
 def save_template(
     template: dict[str, Any],
-    project_dir: Path | str,
+    store: TemplateStore,
     *,
     overwrite: bool = False,
-) -> Path:
-    """Persist a template dict into the project's templates directory."""
+) -> None:
+    """Save a template dict under its ``name`` for the store's owner."""
     name = template.get("name")
     if not isinstance(name, str):
         msg = "Template is missing a 'name' field."
         raise TemplateError(msg)
     _validate_name(name)
-
-    path = template_path(name, project_dir)
-    if path.exists() and not overwrite:
+    if not store.put(name, template, overwrite=overwrite):
         msg = (
-            f"Template {name!r} already exists at {path}. "
+            f"Template {name!r} already exists. "
             "Pass overwrite=True (or --overwrite) to replace it."
         )
         raise TemplateError(msg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(template, indent=2), encoding="utf-8")
-    return path
 
 
-def load_template(name: str, project_dir: Path | str) -> dict[str, Any]:
-    """Load a template by name from a project."""
-    path = template_path(name, project_dir)
-    if not path.exists():
-        msg = f"Template {name!r} not found at {path}."
-        raise TemplateError(msg)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as err:
-        msg = f"Template {name!r} is not valid JSON: {err}"
-        raise TemplateError(msg) from err
-    if not isinstance(data, dict):
-        msg = f"Template {name!r} must be a JSON object."
+def load_template(name: str, store: TemplateStore) -> dict[str, Any]:
+    """Load a template by name."""
+    _validate_name(name)
+    data = store.get(name)
+    if data is None:
+        msg = f"Template {name!r} not found."
         raise TemplateError(msg)
     return _normalize_template(data)
 
 
-def list_templates(project_dir: Path | str) -> list[dict[str, Any]]:
-    """List templates saved inside a project."""
-    directory = project_template_dir(project_dir)
-    if not directory.exists():
-        return []
+def list_templates(store: TemplateStore) -> list[dict[str, Any]]:
+    """Summaries of the store's templates, by name."""
     out: list[dict[str, Any]] = []
-    for path in sorted(directory.glob("*.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            continue
-        if not isinstance(data, dict):
-            continue
+    for data in store.list_all():
         data = _normalize_template(data)
         out.append(
             {
-                "name": data.get("name") or path.stem,
+                "name": data["name"],
+                "owner": data["owner"],
                 "description": data.get("description") or "",
                 "required_tables": list(data.get("required_tables") or []),
                 "cards": len(data.get("items") or []),
-                "path": str(path),
             }
         )
     return out
 
 
-def delete_template(name: str, project_dir: Path | str) -> bool:
-    """Delete a template by name from a project. Returns True if removed."""
-    path = template_path(name, project_dir)
-    if not path.exists():
-        return False
-    path.unlink()
-    return True
+def delete_template(name: str, store: TemplateStore) -> bool:
+    """Delete the store owner's template ``name``. Returns True if removed."""
+    _validate_name(name)
+    return store.delete(name)
 
 
 # ---------------------------------------------------------------------------

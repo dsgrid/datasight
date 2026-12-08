@@ -8,8 +8,11 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from tests._store_helpers import seed_dashboard
 from datasight import dashboard_template as dt
 from datasight.cli import cli
+from datasight.user_store import TemplateStore, open_project_db
+from datasight.web.hosted import local_user
 
 
 @pytest.fixture
@@ -20,10 +23,9 @@ def project(tmp_path):
     return proj
 
 
-def _write_dashboard(project_dir: Path, dashboard: dict) -> None:
-    dsdir = project_dir / ".datasight"
-    dsdir.mkdir(parents=True, exist_ok=True)
-    (dsdir / "dashboard.json").write_text(json.dumps(dashboard), encoding="utf-8")
+def _store(project_dir: Path) -> TemplateStore:
+    """The current user's templates, as the CLI opens them."""
+    return TemplateStore(open_project_db(project_dir), local_user())
 
 
 def _write_env(project_dir: Path, db_path: Path) -> None:
@@ -69,10 +71,6 @@ def sample_dashboard():
     }
 
 
-def test_project_template_dir_inside_project(tmp_path):
-    assert dt.project_template_dir(tmp_path) == (tmp_path / ".datasight" / "templates").resolve()
-
-
 def test_collect_required_tables_finds_all_referenced(sample_dashboard):
     tables = dt.collect_required_tables(sample_dashboard["items"])
     assert set(tables) == {"generation_fuel", "plants"}
@@ -112,11 +110,9 @@ def test_build_template_roundtrip(project, sample_dashboard):
     assert len(tpl["items"]) == 2
     assert tpl["filters"][0]["column"] == "energy_source_code"
 
-    path = dt.save_template(tpl, project)
-    assert path == dt.project_template_dir(project) / "generation-by-fuel.json"
-    assert path.exists()
-
-    loaded = dt.load_template("generation-by-fuel", project)
+    store = _store(project)
+    dt.save_template(tpl, store)
+    loaded = dt.load_template("generation-by-fuel", store)
     assert loaded == tpl
 
 
@@ -154,25 +150,27 @@ def test_load_template_migrates_v1_source_table(project):
         "columns": 2,
         "filters": [],
     }
-    template_dir = dt.project_template_dir(project)
-    template_dir.mkdir(parents=True, exist_ok=True)
-    (template_dir / "legacy.json").write_text(json.dumps(legacy), encoding="utf-8")
-    loaded = dt.load_template("legacy", project)
+    # A v1 template saved before required_tables existed is upgraded on load.
+    store = _store(project)
+    store.put("legacy", legacy)
+    loaded = dt.load_template("legacy", store)
     assert loaded["required_tables"] == ["generation_fuel"]
 
 
 def test_save_template_refuses_overwrite_without_flag(project, sample_dashboard):
     tpl = dt.build_template("gen", sample_dashboard)
-    dt.save_template(tpl, project)
+    store = _store(project)
+    dt.save_template(tpl, store)
     with pytest.raises(dt.TemplateError, match="already exists"):
-        dt.save_template(tpl, project)
-    dt.save_template(tpl, project, overwrite=True)
+        dt.save_template(tpl, store)
+    dt.save_template(tpl, store, overwrite=True)
 
 
 def test_list_templates_returns_entries(project, sample_dashboard):
-    dt.save_template(dt.build_template("a", sample_dashboard, description="first"), project)
-    dt.save_template(dt.build_template("b", sample_dashboard, description="second"), project)
-    entries = dt.list_templates(project)
+    store = _store(project)
+    dt.save_template(dt.build_template("b", sample_dashboard, description="second"), store)
+    dt.save_template(dt.build_template("a", sample_dashboard, description="first"), store)
+    entries = dt.list_templates(store)
     names = [e["name"] for e in entries]
     assert names == ["a", "b"]
     assert entries[0]["cards"] == 2
@@ -180,41 +178,37 @@ def test_list_templates_returns_entries(project, sample_dashboard):
     assert set(entries[0]["required_tables"]) == {"generation_fuel", "plants"}
 
 
-def test_list_templates_skips_invalid_json(project, sample_dashboard):
-    dt.save_template(dt.build_template("good", sample_dashboard), project)
-    (dt.project_template_dir(project) / "broken.json").write_text("not json", encoding="utf-8")
-    entries = dt.list_templates(project)
-    assert [e["name"] for e in entries] == ["good"]
+def test_list_templates_empty(project):
+    assert dt.list_templates(_store(project)) == []
 
 
-def test_list_templates_empty_when_dir_missing(project):
-    assert dt.list_templates(project) == []
+def test_templates_are_per_owner(project, sample_dashboard):
+    db = open_project_db(project)
+    dt.save_template(dt.build_template("gen", sample_dashboard), TemplateStore(db, "alice"))
+    dt.save_template(dt.build_template("gen", sample_dashboard), TemplateStore(db, "bob"))
+    assert [e["owner"] for e in dt.list_templates(TemplateStore(db, None))] == ["alice", "bob"]
+    assert dt.delete_template("gen", TemplateStore(db, "bob")) is True
+    assert dt.load_template("gen", TemplateStore(db, "alice"))["name"] == "gen"
 
 
 def test_delete_template(project, sample_dashboard):
-    dt.save_template(dt.build_template("gone", sample_dashboard), project)
-    assert dt.delete_template("gone", project) is True
-    assert dt.delete_template("gone", project) is False
+    store = _store(project)
+    dt.save_template(dt.build_template("gone", sample_dashboard), store)
+    assert dt.delete_template("gone", store) is True
+    assert dt.delete_template("gone", store) is False
 
 
 def test_invalid_name_rejected(project):
+    store = _store(project)
     with pytest.raises(dt.TemplateError):
-        dt.template_path("../escape", project)
+        dt.load_template("../escape", store)
     with pytest.raises(dt.TemplateError):
-        dt.template_path("has space", project)
+        dt.load_template("has space", store)
 
 
 def test_load_template_missing(project):
     with pytest.raises(dt.TemplateError, match="not found"):
-        dt.load_template("nope", project)
-
-
-def test_load_template_invalid_json(project):
-    template_dir = dt.project_template_dir(project)
-    template_dir.mkdir(parents=True, exist_ok=True)
-    (template_dir / "bad.json").write_text("not json", encoding="utf-8")
-    with pytest.raises(dt.TemplateError, match="valid JSON"):
-        dt.load_template("bad", project)
+        dt.load_template("nope", _store(project))
 
 
 # ---------------------------------------------------------------------------
@@ -223,7 +217,7 @@ def test_load_template_invalid_json(project):
 
 
 def test_cli_save_and_list(project, sample_dashboard):
-    _write_dashboard(project, sample_dashboard)
+    seed_dashboard(project, sample_dashboard)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -258,7 +252,7 @@ def test_cli_save_fails_without_dashboard(project):
 
 
 def test_cli_save_rejects_existing(project, sample_dashboard):
-    _write_dashboard(project, sample_dashboard)
+    seed_dashboard(project, sample_dashboard)
     runner = CliRunner()
     args = ["templates", "save", "dup", "--project-dir", str(project)]
     assert runner.invoke(cli, args).exit_code == 0
@@ -271,7 +265,7 @@ def test_cli_save_rejects_existing(project, sample_dashboard):
 
 
 def test_cli_save_accepts_explicit_tables(project):
-    _write_dashboard(
+    seed_dashboard(
         project,
         {
             "items": [{"id": 1, "type": "note", "title": "hi"}],
@@ -295,12 +289,12 @@ def test_cli_save_accepts_explicit_tables(project):
         ],
     )
     assert result.exit_code == 0, result.output
-    loaded = dt.load_template("notes", project)
+    loaded = dt.load_template("notes", _store(project))
     assert loaded["required_tables"] == ["generation_fuel", "plants"]
 
 
 def test_cli_show_and_delete(project, sample_dashboard):
-    _write_dashboard(project, sample_dashboard)
+    seed_dashboard(project, sample_dashboard)
 
     runner = CliRunner()
     runner.invoke(cli, ["templates", "save", "showme", "--project-dir", str(project)])
@@ -471,7 +465,7 @@ async def test_apply_template_missing_required_table(tmp_path, generation_parque
 
 
 def test_cli_apply_single_shot(project, generation_parquet):
-    dt.save_template(_single_table_template("fuel-mix"), project)
+    dt.save_template(_single_table_template("fuel-mix"), _store(project))
     out = project / "out.html"
     runner = CliRunner()
     result = runner.invoke(
@@ -493,7 +487,7 @@ def test_cli_apply_single_shot(project, generation_parquet):
 
 
 def test_cli_apply_batch_via_glob(project, generation_parquet):
-    dt.save_template(_single_table_template("fuel-mix"), project)
+    dt.save_template(_single_table_template("fuel-mix"), _store(project))
     export_dir = project / "out"
 
     pd = pytest.importorskip("pandas")
@@ -522,7 +516,7 @@ def test_cli_apply_batch_via_glob(project, generation_parquet):
 
 
 def test_cli_apply_no_matches(project, generation_parquet):
-    dt.save_template(_single_table_template("fuel-mix"), project)
+    dt.save_template(_single_table_template("fuel-mix"), _store(project))
     runner = CliRunner()
     result = runner.invoke(
         cli,
@@ -543,7 +537,7 @@ def test_cli_apply_no_matches(project, generation_parquet):
 
 
 def test_cli_apply_export_dir_with_literal_path(project, generation_parquet):
-    dt.save_template(_single_table_template("fuel-mix"), project)
+    dt.save_template(_single_table_template("fuel-mix"), _store(project))
     export_dir = project / "out"
     runner = CliRunner()
     result = runner.invoke(
@@ -565,7 +559,7 @@ def test_cli_apply_export_dir_with_literal_path(project, generation_parquet):
 
 
 def test_cli_apply_rejects_both_output_and_export_dir(project, generation_parquet):
-    dt.save_template(_single_table_template("fuel-mix"), project)
+    dt.save_template(_single_table_template("fuel-mix"), _store(project))
     runner = CliRunner()
     result = runner.invoke(
         cli,
@@ -588,7 +582,7 @@ def test_cli_apply_rejects_both_output_and_export_dir(project, generation_parque
 
 
 def test_cli_apply_requires_output_for_single(project, generation_parquet):
-    dt.save_template(_single_table_template("fuel-mix"), project)
+    dt.save_template(_single_table_template("fuel-mix"), _store(project))
     runner = CliRunner()
     result = runner.invoke(
         cli,
@@ -608,7 +602,7 @@ def test_cli_apply_requires_output_for_single(project, generation_parquet):
 
 def test_cli_apply_uses_project_db_for_unmapped_tables(project_with_plants_db, generation_parquet):
     """`plants` comes from the project DB; only `generation_fuel` rotates."""
-    dt.save_template(_joined_template("joined"), project_with_plants_db)
+    dt.save_template(_joined_template("joined"), _store(project_with_plants_db))
     out = project_with_plants_db / "out.html"
     runner = CliRunner()
     result = runner.invoke(
@@ -632,7 +626,7 @@ def test_cli_apply_uses_project_db_for_unmapped_tables(project_with_plants_db, g
 
 def test_cli_apply_reports_missing_required_tables(project, generation_parquet):
     """Without a project DB, unmapped required tables are an error."""
-    dt.save_template(_joined_template("joined"), project)
+    dt.save_template(_joined_template("joined"), _store(project))
     runner = CliRunner()
     result = runner.invoke(
         cli,
@@ -769,7 +763,7 @@ async def test_apply_template_substitutes_variables(tmp_path, generation_parquet
 
 
 def test_cli_save_records_variables_and_rewrites_sql(project):
-    _write_dashboard(
+    seed_dashboard(
         project,
         {
             "items": [
@@ -800,7 +794,7 @@ def test_cli_save_records_variables_and_rewrites_sql(project):
         ],
     )
     assert result.exit_code == 0, result.output
-    loaded = dt.load_template("t", project)
+    loaded = dt.load_template("t", _store(project))
     assert "{{year}}" in loaded["items"][0]["sql"]
     assert loaded["variables"][0]["name"] == "year"
     assert loaded["variables"][0]["default"] == "2020"
@@ -830,7 +824,7 @@ def test_cli_apply_batch_extracts_variable_from_filename(project, tmp_path):
         "columns": 1,
         "filters": [],
     }
-    dt.save_template(tpl, project)
+    dt.save_template(tpl, _store(project))
 
     out_dir = tmp_path / "out"
     runner = CliRunner()
@@ -876,7 +870,7 @@ def test_cli_apply_batch_fails_on_filename_regex_mismatch(project, tmp_path):
         "columns": 1,
         "filters": [],
     }
-    dt.save_template(tpl, project)
+    dt.save_template(tpl, _store(project))
 
     runner = CliRunner()
     result = runner.invoke(
@@ -905,7 +899,7 @@ def test_cli_apply_single_match_glob_is_rotating(project_with_plants_db, tmp_pat
         {"energy_source_code": ["WND"], "net_generation_mwh": [1.0], "plant_id": [1]}
     ).to_parquet(parquet)
 
-    dt.save_template(_joined_template("joined"), project_with_plants_db)
+    dt.save_template(_joined_template("joined"), _store(project_with_plants_db))
     out_dir = tmp_path / "out"
     runner = CliRunner()
     result = runner.invoke(
@@ -949,7 +943,7 @@ def test_cli_apply_var_override_beats_filename(project, tmp_path):
         "columns": 1,
         "filters": [],
     }
-    dt.save_template(tpl, project)
+    dt.save_template(tpl, _store(project))
 
     out = tmp_path / "out" / "gen_2020.html"
     runner = CliRunner()

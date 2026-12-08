@@ -53,10 +53,11 @@ def report_list(project_dir):
     from rich.console import Console
     from rich.table import Table
 
-    from datasight.web.app import ReportStore
+    from datasight.cli_helpers import open_cli_project_db
+    from datasight.user_store import ReportStore
 
     project_dir = str(Path(project_dir).resolve())
-    store = ReportStore(Path(project_dir) / ".datasight" / "reports.json")
+    store = ReportStore(open_cli_project_db(project_dir, read_only=True), None)
     reports = store.list_all()
 
     if not reports:
@@ -67,12 +68,13 @@ def report_list(project_dir):
     table = Table(box=box.ROUNDED)
     table.add_column("ID", justify="right", no_wrap=True)
     table.add_column("Name", min_width=20)
+    table.add_column("Owner", no_wrap=True)
     table.add_column("Tool", no_wrap=True)
     table.add_column("SQL", min_width=40, overflow="fold")
 
     for r in reports:
         sql_preview = r["sql"][:80] + ("..." if len(r["sql"]) > 80 else "")
-        table.add_row(str(r["id"]), r.get("name", ""), r["tool"], sql_preview)
+        table.add_row(str(r["id"]), r.get("name", ""), r["owner"], r["tool"], sql_preview)
 
     console.print(table)
     click.echo(f"\n{len(reports)} report(s)")
@@ -127,12 +129,13 @@ def report_run(report_id, project_dir, output_format, chart_format, output_path)
     from rich.console import Console
 
     from datasight.agent import execute_tool
-    from datasight.web.app import ReportStore
+    from datasight.cli_helpers import open_cli_project_db
+    from datasight.user_store import ReportStore
 
     project_dir = str(Path(project_dir).resolve())
     settings, _ = cli.resolve_settings(project_dir)
 
-    store = ReportStore(Path(project_dir) / ".datasight" / "reports.json")
+    store = ReportStore(open_cli_project_db(project_dir, read_only=True), None)
     report_data = store.get(report_id)
     if report_data is None:
         click.echo(f"Report {report_id} not found.", err=True)
@@ -232,14 +235,16 @@ def report_delete(report_id, project_dir):
 
     REPORT_ID is the numeric ID shown by 'datasight report list'.
     """
-    from datasight.web.app import ReportStore
+    from datasight.cli_helpers import open_cli_project_db
+    from datasight.user_store import ReportStore
 
     project_dir = str(Path(project_dir).resolve())
-    store = ReportStore(Path(project_dir) / ".datasight" / "reports.json")
-    if store.get(report_id) is None:
+    db = open_cli_project_db(project_dir)
+    found = ReportStore(db, None).get(report_id)
+    if found is None:
         click.echo(f"Report {report_id} not found.", err=True)
         raise SystemExit(1)
-    store.delete(report_id)
+    ReportStore(db, found["owner"]).delete(report_id)
     click.echo(f"Report {report_id} deleted.")
 
 

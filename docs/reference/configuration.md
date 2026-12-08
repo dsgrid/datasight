@@ -119,7 +119,7 @@ Requires the `spark` extra: `pip install 'datasight[spark]'`.
 | `SCHEMA_INCLUDE_MAX_BYTES` | `20000` | Per-URL size cap for `[include:…](url)` directives inside the schema description. Set to `0` to skip include resolution entirely — useful when fetched pages push the prompt past a small-context model's token limit. |
 | `SCHEMA_INCLUDE_ALLOW_PRIVATE_HOSTS` | `false` | Opt-in switch that disables the SSRF guard on `[include:…](url)` directives, allowing fetches from `localhost`, private IP ranges, and `.internal`/`.local` hostnames. Leave off unless a project intentionally references an internal documentation server. |
 | `PORT` | `8084` | Web UI port |
-| `QUERY_LOG_PATH` | `<project>/.datasight/query_log.jsonl` | Override the SQL query log path. Logging is always on for project sessions ([guide](../use/how-to/review-query-log.md)) |
+| `QUERY_LOG_PATH` | unset (log to `.datasight/datasight.db`) | Write the SQL query log to this JSONL file instead of the project database (ignored in hosted mode). Logging is always on for project sessions ([guide](../use/how-to/review-query-log.md)) |
 | `CLARIFY_SQL` | `true` | Ask clarifying questions for ambiguous queries ([guide](query-confidence-toggles.md)) |
 | `CONFIRM_SQL` | `false` | Require user approval before executing SQL ([guide](query-confidence-toggles.md)) |
 | `EXPLAIN_SQL` | `false` | Show plain-English SQL explanations ([guide](query-confidence-toggles.md)) |
@@ -137,7 +137,7 @@ A datasight project directory contains:
 | `.env` | Yes | API key and connection settings |
 | `schema_description.md` | No | Domain context for the AI ([guide](../project-setup/how-to/schema-description.md)). Always a local file, even when using Flight SQL. |
 | `queries.yaml` | No | Example question/SQL pairs ([guide](../project-setup/how-to/example-queries.md)). Always a local file, even when using Flight SQL. |
-| `.datasight/` | No | Auto-created directory for app state, including `query_log.jsonl` ([guide](../use/how-to/review-query-log.md)) (see below) |
+| `.datasight/` | No | Auto-created directory for app state, including the query log ([guide](../use/how-to/review-query-log.md)) (see below) |
 
 ### `.datasight/` directory
 
@@ -147,10 +147,14 @@ project directory. This is created automatically and should be added to
 
 | Path | Description |
 |------|-------------|
-| `.datasight/conversations/` | Saved chat conversations as JSON files. Each file contains the message history and UI event log for replay. |
-| `.datasight/bookmarks.json` | Bookmarked SQL queries with names. |
-| `.datasight/reports.json` | Saved reports — rerunnable queries with optional chart specs. |
-| `.datasight/dashboard.json` | Pinned dashboard items and layout. |
+| `.datasight/datasight.db` | SQLite database of user content, each row tagged with the user who owns it: conversations, bookmarks, reports, dashboards, dashboard templates and the query log. |
+| `.datasight/legacy-json/` | JSON files from earlier datasight versions, moved here after `datasight.db` imported them. |
+| `.datasight/grounding_snapshot.json` | Schema snapshot written by `datasight tidy apply`. |
+
+Projects from earlier versions kept user content in JSON files under
+`.datasight/`. datasight won't open such a project until you import them
+with `datasight migrate`, which assigns them to your user name, or to
+another name with `--owner`.
 
 ## Precedence
 

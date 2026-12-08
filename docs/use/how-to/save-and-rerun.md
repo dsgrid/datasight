@@ -12,7 +12,7 @@ button on each query card).
 
 Bookmarks appear in the **Bookmarks** sidebar section. Click a bookmark to
 populate the chat input with its SQL. Bookmarks are stored in
-`.datasight/bookmarks.json` and persist across server restarts.
+`.datasight/datasight.db` and persist across server restarts.
 
 To clear all bookmarks, click **Clear** in the Bookmarks section header.
 
@@ -39,7 +39,7 @@ no token cost.
 - **Delete** — click the **x** button on any report in the sidebar
 - **Clear all** — click **Clear** in the Reports section header
 
-Reports are stored in `.datasight/reports.json` and persist across server
+Reports are stored in `.datasight/datasight.db` and persist across server
 restarts.
 
 ### Run reports from the CLI
@@ -55,8 +55,8 @@ datasight report delete 1
 ## Conversation history
 
 Chat conversations are saved automatically and persist across page reloads
-and server restarts. They're stored as JSON files in
-`.datasight/conversations/`.
+and server restarts. They're stored in
+`.datasight/datasight.db`.
 
 The **History** sidebar section lists past conversations. Click one to
 switch to it — the full chat (messages, tool results, charts) is replayed,

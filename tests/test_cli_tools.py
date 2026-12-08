@@ -13,6 +13,7 @@ from tests._llm_fakes import StreamFromCreate
 from datasight.cli import cli
 from datasight.cost import build_cost_data
 from datasight.llm import LLMResponse, TextBlock, ToolUseBlock, Usage
+from datasight.user_store import QueryLogStore, open_project_db
 
 
 class _StubLLM:
@@ -2026,6 +2027,11 @@ def test_build_cost_data_zero_elapsed_omits_rate_fields():
     assert "output_tokens_per_sec" not in data
 
 
+def _project_query_log(project_dir: str) -> list[dict]:
+    db = open_project_db(project_dir, read_only=True)
+    return QueryLogStore(db, None).recent(1000)
+
+
 def test_run_ask_pipeline_logs_cost_entry(monkeypatch, project_dir):
     """``datasight ask`` must persist a turn-level cost summary to the query log."""
     import asyncio
@@ -2078,9 +2084,7 @@ def test_run_ask_pipeline_logs_cost_entry(monkeypatch, project_dir):
         )
     )
 
-    log_path = Path(project_dir) / ".datasight" / "query_log.jsonl"
-    assert log_path.exists(), "query log should be created by run_ask_pipeline"
-    entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    entries = _project_query_log(project_dir)
     cost_entries = [e for e in entries if e.get("type") == "cost"]
     assert len(cost_entries) == 1
     cost = cost_entries[0]
@@ -2488,8 +2492,7 @@ def test_run_ask_pipeline_session_ids_unique_within_second(monkeypatch, project_
 
     asyncio.run(run_pair())
 
-    log_path = Path(project_dir) / ".datasight" / "query_log.jsonl"
-    entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    entries = _project_query_log(project_dir)
     cost_entries = [e for e in entries if e.get("type") == "cost"]
     assert len(cost_entries) == 2
     assert cost_entries[0]["session_id"] != cost_entries[1]["session_id"]

@@ -11,9 +11,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import math
 import os
 import re
+import sqlite3
 import time
 import uuid
 from collections import OrderedDict
@@ -126,12 +126,26 @@ from datasight.grounding_repair import (
     write_repair_atomic,
     write_snapshot,
 )
+from datasight.user_store import (
+    BookmarkStore,
+    ConversationStore,
+    DashboardStore,
+    NotOwnerError,
+    ProjectDB,
+    QueryLogStore,
+    ReportStore,
+    StoreError,
+    _empty_dashboard,
+    open_project_db,
+    sanitize_non_finite,
+)
 from datasight.web.hosted import (
     current_user,
     identity_middleware,
     in_catalog,
     is_hosted,
     project_catalog,
+    request_user,
 )
 from datasight.sql_validation import build_measure_rule_map, build_schema_map, validate_sql
 from datasight.tidy import _detect_period_groups, analyze_tidy_patterns
@@ -156,26 +170,10 @@ async def lifespan(application: FastAPI):  # noqa: ARG001
     yield
 
 
-def _sanitize_non_finite(value: Any) -> Any:
-    # Starlette's JSONResponse encodes with allow_nan=False, which rejects NaN
-    # and ±Inf. Persisted event logs (written with default json.dumps) and
-    # pandas-derived payloads can carry these values into responses, so we
-    # replace them with None before encoding.
-    if isinstance(value, dict):
-        return {k: _sanitize_non_finite(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_non_finite(v) for v in value]
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if pd.isna(value):
-        return None
-    return value
-
-
 class SafeJSONResponse(JSONResponse):
     def render(self, content: Any) -> bytes:
         return json.dumps(
-            _sanitize_non_finite(content),
+            sanitize_non_finite(content),
             ensure_ascii=False,
             allow_nan=False,
             indent=None,
@@ -195,6 +193,12 @@ _STATIC_DIR = _BASE_DIR / "static"
 
 app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
 app.middleware("http")(identity_middleware)
+
+
+@app.exception_handler(NotOwnerError)
+async def _not_yours(request: Request, exc: NotOwnerError) -> JSONResponse:
+    """Another user's content: answer as if it doesn't exist."""
+    return JSONResponse({"error": str(exc)}, status_code=404)
 
 
 # ---------------------------------------------------------------------------
@@ -217,269 +221,6 @@ def validate_session_id(session_id: str) -> str:
         msg = f"Invalid session_id: {session_id!r}"
         raise InvalidSessionIdError(msg)
     return session_id
-
-
-# ---------------------------------------------------------------------------
-# Conversation persistence
-# ---------------------------------------------------------------------------
-
-
-class ConversationStore:
-    """Persist conversations as JSON files in a directory."""
-
-    def __init__(self, directory: Path) -> None:
-        self._dir = directory
-        self._dir.mkdir(parents=True, exist_ok=True)
-        self._cache: dict[str, dict[str, Any]] = {}
-        self._load_all()
-
-    def _path(self, session_id: str) -> Path:
-        validate_session_id(session_id)
-        return self._dir / f"{session_id}.json"
-
-    def _load_all(self) -> None:
-        for f in self._dir.glob("*.json"):
-            try:
-                data = json.loads(f.read_text(encoding="utf-8"))
-                self._cache[f.stem] = data
-            except (json.JSONDecodeError, OSError):
-                continue
-
-    def get(self, session_id: str) -> dict[str, Any]:
-        if session_id not in self._cache:
-            self._cache[session_id] = {
-                "title": "Untitled",
-                "messages": [],
-                "events": [],
-            }
-        return self._cache[session_id]
-
-    def save(self, session_id: str) -> None:
-        data = self._cache.get(session_id)
-        if not data:
-            return
-        self._path(session_id).write_text(
-            json.dumps(_sanitize_non_finite(data), allow_nan=False),
-            encoding="utf-8",
-        )
-
-    def delete(self, session_id: str) -> None:
-        self._cache.pop(session_id, None)
-        path = self._path(session_id)
-        if path.exists():
-            path.unlink()
-
-    def clear_all(self) -> None:
-        for sid in list(self._cache.keys()):
-            self.delete(sid)
-
-    def list_all(self) -> list[dict[str, Any]]:
-        result = []
-        for sid, data in self._cache.items():
-            events = data.get("events", [])
-            if not events:
-                continue
-            result.append(
-                {
-                    "session_id": sid,
-                    "title": data.get("title", "Untitled"),
-                    "message_count": sum(
-                        1 for e in events if e["event"] == EventType.USER_MESSAGE
-                    ),
-                }
-            )
-        return result
-
-
-class BookmarkStore:
-    """Persist bookmarked queries as a JSON file."""
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._bookmarks: list[dict[str, Any]] = []
-        self._next_id = 1
-        if self._path.exists():
-            try:
-                self._bookmarks = json.loads(self._path.read_text(encoding="utf-8"))
-                if self._bookmarks:
-                    self._next_id = max(b["id"] for b in self._bookmarks) + 1
-            except (json.JSONDecodeError, OSError):
-                pass
-
-    def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(json.dumps(self._bookmarks, indent=2), encoding="utf-8")
-
-    def list_all(self) -> list[dict[str, Any]]:
-        return list(self._bookmarks)
-
-    def add(self, sql: str, tool: str = "run_sql", name: str = "") -> dict[str, Any]:
-        for b in self._bookmarks:
-            if b["sql"] == sql:
-                return b
-        bookmark = {"id": self._next_id, "sql": sql, "tool": tool, "name": name}
-        self._next_id += 1
-        self._bookmarks.append(bookmark)
-        self._save()
-        return bookmark
-
-    def delete(self, bookmark_id: int) -> None:
-        self._bookmarks = [b for b in self._bookmarks if b["id"] != bookmark_id]
-        self._save()
-
-    def clear(self) -> None:
-        self._bookmarks = []
-        self._next_id = 1
-        self._save()
-
-
-class ReportStore:
-    """Persist saved reports (rerunnable query + visualization) as a JSON file."""
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._reports: list[dict[str, Any]] = []
-        self._next_id = 1
-        if self._path.exists():
-            try:
-                self._reports = json.loads(self._path.read_text(encoding="utf-8"))
-                if self._reports:
-                    self._next_id = max(r["id"] for r in self._reports) + 1
-            except (json.JSONDecodeError, OSError):
-                pass
-
-    def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(json.dumps(self._reports, indent=2), encoding="utf-8")
-
-    def list_all(self) -> list[dict[str, Any]]:
-        return list(self._reports)
-
-    def get(self, report_id: int) -> dict[str, Any] | None:
-        for r in self._reports:
-            if r["id"] == report_id:
-                return dict(r)
-        return None
-
-    def add(
-        self,
-        sql: str,
-        tool: str = "run_sql",
-        name: str = "",
-        plotly_spec: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        report: dict[str, Any] = {
-            "id": self._next_id,
-            "sql": sql,
-            "tool": tool,
-            "name": name,
-        }
-        if plotly_spec is not None:
-            report["plotly_spec"] = plotly_spec
-        self._next_id += 1
-        self._reports.append(report)
-        self._save()
-        return report
-
-    def update(self, report_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
-        for r in self._reports:
-            if r["id"] == report_id:
-                for key in ("sql", "name", "plotly_spec"):
-                    if key in fields:
-                        r[key] = fields[key]
-                self._save()
-                return dict(r)
-        return None
-
-    def delete(self, report_id: int) -> None:
-        self._reports = [r for r in self._reports if r["id"] != report_id]
-        self._save()
-
-    def clear(self) -> None:
-        self._reports = []
-        self._next_id = 1
-        self._save()
-
-
-class DashboardStore:
-    """Persist dashboard items as a JSON file."""
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._items: list[dict[str, Any]] = []
-        self._columns: int = 0
-        self._filters: list[dict[str, Any]] = []
-        self._title: str = ""
-        self._next_id = 1
-        if self._path.exists():
-            try:
-                data = json.loads(self._path.read_text(encoding="utf-8"))
-                self._items = data.get("items", [])
-                self._columns = data.get("columns", 0)
-                self._filters = data.get("filters", [])
-                self._title = data.get("title", "") or ""
-                if self._items:
-                    self._next_id = max(item.get("id", 0) for item in self._items) + 1
-            except (json.JSONDecodeError, OSError):
-                pass
-
-    def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(
-            json.dumps(
-                {
-                    "items": self._items,
-                    "columns": self._columns,
-                    "filters": self._filters,
-                    "title": self._title,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-    def get_all(self) -> dict[str, Any]:
-        return {
-            "items": list(self._items),
-            "columns": self._columns,
-            "filters": list(self._filters),
-            "title": self._title,
-        }
-
-    def save_all(
-        self,
-        items: list[dict[str, Any]],
-        columns: int | None = None,
-        filters: list[dict[str, Any]] | None = None,
-        title: str | None = None,
-    ) -> dict[str, Any]:
-        for item in items:
-            if "id" not in item:
-                item["id"] = self._next_id
-                self._next_id += 1
-        self._items = items
-        if columns is not None:
-            self._columns = columns
-        if filters is not None:
-            self._filters = filters
-        if title is not None:
-            self._title = title
-        if self._items:
-            self._next_id = max(item.get("id", 0) for item in self._items) + 1
-        self._save()
-        return self.get_all()
-
-    def clear(self) -> None:
-        self._items = []
-        self._columns = 0
-        self._filters = []
-        self._title = ""
-        self._next_id = 1
-        self._save()
-
-
-def _empty_dashboard() -> dict[str, Any]:
-    return {"items": [], "columns": 0, "filters": [], "title": ""}
 
 
 _DASHBOARD_FILTER_COLUMN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -591,6 +332,22 @@ def _normalize_dashboard_filter_values(values: list[Any], limit: int) -> list[An
 # ---------------------------------------------------------------------------
 
 
+class _UserStores:
+    """One user's stores in the loaded project."""
+
+    def __init__(self, db: ProjectDB, owner: str, query_log_path: str | None) -> None:
+        self.db = db
+        self.conversations = ConversationStore(db, owner)
+        self.bookmarks = BookmarkStore(db, owner)
+        self.dashboard = DashboardStore(db, owner)
+        self.reports = ReportStore(db, owner)
+        self.query_logger = (
+            QueryLogger(path=query_log_path)
+            if query_log_path
+            else QueryLogger(store=QueryLogStore(db, owner))
+        )
+
+
 class AppState:
     """Runtime state for the datasight web application."""
 
@@ -600,13 +357,13 @@ class AppState:
         self.system_prompt: str = ""
         self.model: str = "claude-haiku-5-5"
         self.llm_provider: str = "anthropic"
-        self.conversations: ConversationStore | None = None
-        self.bookmarks: BookmarkStore | None = None
-        self.dashboard: DashboardStore | None = None
-        self.reports: ReportStore | None = None
+        self.db: ProjectDB | None = None
+        # Each user's stores, so every read and write is scoped to request_user().
+        self._user_stores: dict[str, _UserStores] = {}
+        # QUERY_LOG_PATH: one JSONL file for all users, local mode only.
+        self.query_log_path: str | None = None
         self.schema_info: list[dict[str, Any]] = []
         self.example_queries_list: list[dict[str, str]] = []
-        self.query_logger: QueryLogger | None = None
         self.confirm_sql: bool = False
         self.explain_sql: bool = False
         self.clarify_sql: bool = True
@@ -660,11 +417,11 @@ class AppState:
         self.llm_client = None
         self.model = ""
         self.llm_provider = ""
-        self.conversations = None
-        self.bookmarks = None
-        self.dashboard = None
-        self.reports = None
-        self.query_logger = None
+        # Don't close: a chat turn may still be saving through it in a thread.
+        # The connection closes when the last reference goes away.
+        self.db = None
+        self._user_stores = {}
+        self.query_log_path = None
         self._response_cache.clear()
         self._insight_cache.clear()
         self.time_series_configs = []
@@ -674,6 +431,42 @@ class AppState:
         self._ephemeral_messages = {}
         self._session_locks.clear()
         self.pre_tidy_schema = None
+
+    def _stores(self) -> _UserStores | None:
+        """The current user's stores, or None with no project (or an explore session)."""
+        db = self.db
+        if db is None:
+            return None
+        owner = request_user()
+        stores = self._user_stores.get(owner)
+        if stores is None or stores.db is not db:
+            stores = self._user_stores[owner] = _UserStores(db, owner, self.query_log_path)
+        return stores
+
+    @property
+    def conversations(self) -> ConversationStore | None:
+        stores = self._stores()
+        return stores.conversations if stores else None
+
+    @property
+    def bookmarks(self) -> BookmarkStore | None:
+        stores = self._stores()
+        return stores.bookmarks if stores else None
+
+    @property
+    def dashboard(self) -> DashboardStore | None:
+        stores = self._stores()
+        return stores.dashboard if stores else None
+
+    @property
+    def reports(self) -> ReportStore | None:
+        stores = self._stores()
+        return stores.reports if stores else None
+
+    @property
+    def query_logger(self) -> QueryLogger | None:
+        stores = self._stores()
+        return stores.query_logger if stores else None
 
     def rebuild_system_prompt(self) -> None:
         """Rebuild the system prompt after settings change."""
@@ -706,8 +499,9 @@ class AppState:
 
     @staticmethod
     def _cache_key(question: str) -> str:
+        # Per user: a cached answer replays into the asker's conversation.
         normalized = " ".join(question.lower().split())
-        return hashlib.sha256(normalized.encode()).hexdigest()
+        return hashlib.sha256(f"{request_user()}\0{normalized}".encode()).hexdigest()
 
     def cache_get(self, question: str) -> dict[str, Any] | None:
         key = self._cache_key(question)
@@ -1090,29 +884,32 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
             msg = f"Database file not found: {db_path}"
             raise ProjectError(msg)
 
-    state.sql_dialect = settings.database.sql_dialect
+    # Open the user store before touching state, so a failure here leaves the
+    # project unloaded instead of loaded without persistence.
+    try:
+        project_db = open_project_db(project_dir)
+    except (StoreError, sqlite3.Error, OSError) as e:
+        msg = f"Failed to open {project_dir}/.datasight/datasight.db: {e}"
+        raise ProjectError(msg) from e
 
     try:
-        state.sql_runner = create_sql_runner_from_settings(
+        sql_runner = create_sql_runner_from_settings(
             settings.database,
             project_dir,
             sql_cache_max_bytes=settings.app.sql_cache_max_bytes,
         )
     except Exception as e:
+        project_db.close()
         logger.exception("Failed to create SQL runner")
         msg = f"Failed to connect to database: {e}"
         raise ProjectError(msg) from e
 
+    state.sql_dialect = settings.database.sql_dialect
+    state.sql_runner = sql_runner
+    state.db = project_db
     state.project_dir = project_dir
     if not is_hosted():
         add_recent_project(project_dir)
-
-    # Set up project-specific storage
-    datasight_dir = Path(project_dir) / ".datasight"
-    state.conversations = ConversationStore(datasight_dir / "conversations")
-    state.bookmarks = BookmarkStore(datasight_dir / "bookmarks.json")
-    state.dashboard = DashboardStore(datasight_dir / "dashboard.json")
-    state.reports = ReportStore(datasight_dir / "reports.json")
 
     # Load settings
     state.confirm_sql = settings.app.confirm_sql
@@ -1125,11 +922,8 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     state.max_cost_usd_per_turn = settings.app.max_cost_usd_per_turn
     state.output_token_limit = settings.app.max_output_tokens
 
-    log_path = os.environ.get(
-        "QUERY_LOG_PATH",
-        os.path.join(project_dir, ".datasight", "query_log.jsonl"),
-    )
-    state.query_logger = QueryLogger(path=log_path)
+    # A shared file would show every user's queries in /api/query-log.
+    state.query_log_path = None if is_hosted() else os.environ.get("QUERY_LOG_PATH") or None
 
     # Load schema and introspect database
     user_desc = load_schema_description(os.environ.get("SCHEMA_DESCRIPTION_PATH"), project_dir)
@@ -1438,8 +1232,13 @@ async def generate_chat_response(  # noqa: C901
         msg = "LLM not configured. Open Settings to add your API key."
         raise ConfigurationError(msg)
 
+    # Load the conversation off the event loop; get_session_messages then hits the cache.
+    conv = (
+        await asyncio.to_thread(state.conversations.get, session_id)
+        if state.conversations
+        else None
+    )
     messages = state.get_session_messages(session_id)
-    conv = state.conversations.get(session_id) if state.conversations else None
     evt_log_pre = conv["events"] if conv else []
     if truncate_before_turn is not None:
         _truncate_session_at_turn(messages, evt_log_pre, truncate_before_turn)
@@ -1683,7 +1482,8 @@ async def generate_chat_response(  # noqa: C901
         provider=state.llm_provider,
     )
     if state.query_logger:
-        state.query_logger.log_cost(
+        await asyncio.to_thread(
+            state.query_logger.log_cost,
             session_id=session_id,
             user_question=message,
             api_calls=turn_end.api_calls,
@@ -1752,6 +1552,7 @@ async def _handle_sql_confirmation(
     request_id = uuid.uuid4().hex[:12]
     confirm_event = asyncio.Event()
     state.pending_confirms[request_id] = {
+        "owner": request_user(),
         "event": confirm_event,
         "action": None,
         "sql": None,
@@ -2229,10 +2030,6 @@ async def _explore_files(request: Request, state: AppState) -> dict[str, Any]:
         state.rebuild_system_prompt()
 
         # Set up ephemeral storage (in-memory only)
-        state.conversations = None
-        state.bookmarks = None
-        state.dashboard = None
-        state.query_logger = None
         state.example_queries_list = []
 
         logger.info(f"Created ephemeral session with {len(tables_info)} tables")
@@ -2872,7 +2669,7 @@ async def get_query_log(n: int = 50, state: AppState = Depends(get_state)):
     """Return recent query log entries."""
     if state.query_logger is None:
         return {"entries": []}
-    return {"entries": state.query_logger.read_recent(n)}
+    return {"entries": await asyncio.to_thread(state.query_logger.read_recent, n)}
 
 
 @app.post("/api/sql-execute")
@@ -2892,7 +2689,8 @@ async def sql_execute(request: Request, state: AppState = Depends(get_state)):
     except Exception as e:
         elapsed = (time.perf_counter() - started) * 1000
         if state.query_logger is not None:
-            state.query_logger.log(
+            await asyncio.to_thread(
+                state.query_logger.log,
                 session_id=session_id,
                 user_question="(SQL editor)",
                 tool="sql_editor",
@@ -2903,7 +2701,8 @@ async def sql_execute(request: Request, state: AppState = Depends(get_state)):
         return {"html": None, "row_count": 0, "elapsed_ms": elapsed, "error": str(e)}
     elapsed = (time.perf_counter() - started) * 1000
     if state.query_logger is not None:
-        state.query_logger.log(
+        await asyncio.to_thread(
+            state.query_logger.log,
             session_id=session_id,
             user_question="(SQL editor)",
             tool="sql_editor",
@@ -3911,7 +3710,7 @@ async def list_bookmarks(state: AppState = Depends(get_state)):
     """Return all bookmarked queries."""
     if state.bookmarks is None:
         return {"bookmarks": []}
-    return {"bookmarks": state.bookmarks.list_all()}
+    return {"bookmarks": await asyncio.to_thread(state.bookmarks.list_all)}
 
 
 @app.post("/api/bookmarks")
@@ -3925,7 +3724,7 @@ async def add_bookmark(request: Request, state: AppState = Depends(get_state)):
     name = body.get("name", "").strip()
     if not sql:
         return {"error": "sql is required"}
-    bookmark = state.bookmarks.add(sql, tool, name)
+    bookmark = await asyncio.to_thread(state.bookmarks.add, sql, tool, name)
     return {"bookmark": bookmark}
 
 
@@ -3934,7 +3733,7 @@ async def remove_bookmark(bookmark_id: int, state: AppState = Depends(get_state)
     """Remove a bookmarked query."""
     if state.bookmarks is None:
         return {"ok": True}
-    state.bookmarks.delete(bookmark_id)
+    await asyncio.to_thread(state.bookmarks.delete, bookmark_id)
     return {"ok": True}
 
 
@@ -3943,7 +3742,7 @@ async def clear_bookmarks(state: AppState = Depends(get_state)):
     """Remove all bookmarks."""
     if state.bookmarks is None:
         return {"ok": True}
-    state.bookmarks.clear()
+    await asyncio.to_thread(state.bookmarks.clear)
     return {"ok": True}
 
 
@@ -3953,7 +3752,9 @@ async def get_dashboard(request: Request, state: AppState = Depends(get_state)):
     session_id = request.query_params.get("session_id")
     if session_id and state.conversations is not None:
         try:
-            conv = state.conversations.get(validate_session_id(session_id))
+            conv = await asyncio.to_thread(
+                state.conversations.get, validate_session_id(session_id)
+            )
         except InvalidSessionIdError:
             return _empty_dashboard()
         dashboard = conv.get("dashboard")
@@ -3966,7 +3767,7 @@ async def get_dashboard(request: Request, state: AppState = Depends(get_state)):
             }
     if state.dashboard is None:
         return _empty_dashboard()
-    return state.dashboard.get_all()
+    return await asyncio.to_thread(state.dashboard.get_all)
 
 
 @app.post("/api/dashboard")
@@ -3979,15 +3780,20 @@ async def save_dashboard(request: Request, state: AppState = Depends(get_state))
     columns = body.get("columns")
     filters = body.get("filters")
     title = body.get("title")
-    result = state.dashboard.save_all(items, columns, filters, title)
     session_id = body.get("session_id")
+    conv = None
     if session_id and state.conversations is not None:
+        # Load (and ownership-check) the session before saving anything.
         try:
-            conv = state.conversations.get(validate_session_id(str(session_id)))
-            conv["dashboard"] = result
-            await state.save_session(str(session_id))
+            conv = await asyncio.to_thread(
+                state.conversations.get, validate_session_id(str(session_id))
+            )
         except InvalidSessionIdError:
             pass
+    result = await asyncio.to_thread(state.dashboard.save_all, items, columns, filters, title)
+    if conv is not None:
+        conv["dashboard"] = result
+        await state.save_session(str(session_id))
     return result
 
 
@@ -3996,7 +3802,7 @@ async def clear_dashboard(state: AppState = Depends(get_state)):
     """Clear all dashboard items."""
     if state.dashboard is None:
         return {"ok": True}
-    state.dashboard.clear()
+    await asyncio.to_thread(state.dashboard.clear)
     return {"ok": True}
 
 
@@ -4181,7 +3987,7 @@ async def list_reports(state: AppState = Depends(get_state)):
     """Return all saved reports."""
     if state.reports is None:
         return {"reports": []}
-    return {"reports": state.reports.list_all()}
+    return {"reports": await asyncio.to_thread(state.reports.list_all)}
 
 
 @app.post("/api/reports")
@@ -4196,7 +4002,7 @@ async def add_report(request: Request, state: AppState = Depends(get_state)):
     plotly_spec = body.get("plotly_spec")
     if not sql:
         return {"error": "sql is required"}
-    report = state.reports.add(sql, tool, name, plotly_spec)
+    report = await asyncio.to_thread(state.reports.add, sql, tool, name, plotly_spec)
     return {"report": report}
 
 
@@ -4220,7 +4026,7 @@ async def update_report(  # noqa: C901
         fields["plotly_spec"] = body["plotly_spec"]
     if not fields:
         return {"ok": False, "error": "No fields to update"}
-    report = state.reports.get(report_id)
+    report = await asyncio.to_thread(state.reports.get, report_id)
     if report and report["tool"] == "visualize_map":
         # A map runs its layers' SQL; the report's own SQL is only a display copy.
         if "plotly_spec" in fields:
@@ -4230,7 +4036,7 @@ async def update_report(  # noqa: C901
                 return {"ok": False, "error": "A map needs at least one layer with SQL"}
         elif "sql" in fields:
             return {"ok": False, "error": "Edit a map's SQL in its layers"}
-    updated = state.reports.update(report_id, fields)
+    updated = await asyncio.to_thread(state.reports.update, report_id, fields)
     if updated is None:
         return {"ok": False, "error": "Report not found"}
     return {"ok": True, "report": updated}
@@ -4241,7 +4047,7 @@ async def remove_report(report_id: int, state: AppState = Depends(get_state)):
     """Remove a saved report."""
     if state.reports is None:
         return {"ok": True}
-    state.reports.delete(report_id)
+    await asyncio.to_thread(state.reports.delete, report_id)
     return {"ok": True}
 
 
@@ -4250,7 +4056,7 @@ async def clear_reports(state: AppState = Depends(get_state)):
     """Remove all saved reports."""
     if state.reports is None:
         return {"ok": True}
-    state.reports.clear()
+    await asyncio.to_thread(state.reports.clear)
     return {"ok": True}
 
 
@@ -4259,7 +4065,7 @@ async def run_report(report_id: int, state: AppState = Depends(get_state)):
     """Re-execute a saved report against fresh data."""
     if state.reports is None:
         return {"ok": False, "error": "No project loaded"}
-    report = state.reports.get(report_id)
+    report = await asyncio.to_thread(state.reports.get, report_id)
     if report is None:
         return {"ok": False, "error": "Report not found"}
     if state.sql_runner is None:
@@ -4511,7 +4317,7 @@ async def sql_confirm(request_id: str, request: Request, state: AppState = Depen
     edited_sql = body.get("sql")
 
     pending = state.pending_confirms.get(request_id)
-    if not pending:
+    if not pending or pending["owner"] != request_user():
         return {"error": "No pending confirmation with that ID"}
 
     pending["action"] = action
@@ -4526,7 +4332,7 @@ async def clear_conversations(state: AppState = Depends(get_state)):
     """Remove all conversations."""
     if state.conversations is None:
         return {"ok": True}
-    state.conversations.clear_all()
+    await asyncio.to_thread(state.conversations.clear_all)
     return {"ok": True}
 
 
@@ -4535,7 +4341,7 @@ async def list_conversations(state: AppState = Depends(get_state)):
     """Return a list of all conversations with titles."""
     if state.conversations is None:
         return {"conversations": []}
-    return {"conversations": list(reversed(state.conversations.list_all()))}
+    return {"conversations": list(reversed(await asyncio.to_thread(state.conversations.list_all)))}
 
 
 @app.get("/api/conversations/{session_id}")
@@ -4545,7 +4351,7 @@ async def get_conversation(session_id: str, state: AppState = Depends(get_state)
         return SafeJSONResponse(
             {"events": [], "title": "Untitled", "dashboard": _empty_dashboard()}
         )
-    data = state.conversations.get(session_id)
+    data = await asyncio.to_thread(state.conversations.get, session_id)
     dashboard = data.get("dashboard")
     if not isinstance(dashboard, dict):
         dashboard = _empty_dashboard()
@@ -4568,7 +4374,7 @@ async def get_conversation_plotly_spec(
     validate_session_id(session_id)
     if state.conversations is None:
         return SafeJSONResponse({"plotly_spec": None})
-    data = state.conversations.get(session_id)
+    data = await asyncio.to_thread(state.conversations.get, session_id)
     events = data.get("events", [])
     if event_index < 0 or event_index >= len(events):
         return SafeJSONResponse({"plotly_spec": None})
@@ -4648,7 +4454,7 @@ async def clear_session(request: Request, state: AppState = Depends(get_state)):
     session_id = body.get("session_id", "default")
     if state.conversations is None:
         return {"ok": True}
-    state.conversations.delete(session_id)
+    await asyncio.to_thread(state.conversations.delete, session_id)
     return {"ok": True}
 
 
@@ -4679,7 +4485,7 @@ async def export_session(session_id: str, request: Request, state: AppState = De
             return HTMLResponse(content="<p>No conversation data available.</p>", status_code=200)
         return PlainTextResponse(content="No conversation data available.", status_code=404)
 
-    data = state.conversations.get(session_id)
+    data = await asyncio.to_thread(state.conversations.get, session_id)
     events = data.get("events", [])
     title = data.get("title", "datasight session")
 
@@ -4731,7 +4537,7 @@ async def export_session(session_id: str, request: Request, state: AppState = De
                 if state.sql_runner is None or state.conversations is None:
                     return PlainTextResponse(content="SQL runner not initialized", status_code=400)
                 # The project may have changed while waiting for the lock.
-                data = state.conversations.get(session_id)
+                data = await asyncio.to_thread(state.conversations.get, session_id)
                 async with uncached_read_only(state.sql_runner) as runner:
                     html = await export_session_interactive(
                         list(data.get("events", [])),

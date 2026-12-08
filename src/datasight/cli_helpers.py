@@ -14,9 +14,13 @@ from the CLI package breaks the back-edge for callers that switch over.
 from __future__ import annotations
 
 import os
+import sqlite3
 from textwrap import dedent
 
+import click
+
 from datasight.settings import Settings, load_global_env
+from datasight.user_store import ProjectDB, StoreError, open_project_db
 
 
 def format_epilog(text: str) -> str:
@@ -65,3 +69,19 @@ def resolve_db_path(settings: Settings, project_dir: str) -> str:
     from datasight.config import join_project_path
 
     return join_project_path(project_dir, settings.database.path)
+
+
+def open_cli_project_db(project_dir: str, *, read_only: bool = False) -> ProjectDB:
+    """Open a project's user store for a CLI command.
+
+    A project with legacy JSON files fails with the ``datasight migrate``
+    command to run. Commands that only read pass ``read_only`` so they work on projects the
+    caller can't write to, and don't create a database where there is none.
+    """
+    try:
+        return open_project_db(project_dir, read_only=read_only)
+    except StoreError as e:
+        raise click.ClickException(str(e)) from e
+    except (sqlite3.Error, OSError) as e:
+        msg = f"Cannot open {project_dir}/.datasight/datasight.db: {e}"
+        raise click.ClickException(msg) from e

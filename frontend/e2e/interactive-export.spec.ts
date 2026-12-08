@@ -52,16 +52,12 @@ test.beforeAll(() => {
     }),
   );
   exported = path.join(projectDir, "session.html");
-  execFileSync(
-    "uv",
-    ["run", "--no-sync", "datasight", "export", "s1", "--format", "interactive"].concat([
-      "--project-dir",
-      projectDir,
-      "-o",
-      exported,
-    ]),
-    { env: { ...process.env, DB_MODE: "sqlite", DB_PATH: "empty.sqlite" } },
-  );
+  const datasight = (...args: string[]) =>
+    execFileSync("uv", ["run", "--no-sync", "datasight", ...args, "--project-dir", projectDir], {
+      env: { ...process.env, DB_MODE: "sqlite", DB_PATH: "empty.sqlite" },
+    });
+  datasight("migrate");
+  datasight("export", "s1", "--format", "interactive", "-o", exported);
 });
 
 test.afterAll(() => rmSync(projectDir, { recursive: true, force: true }));

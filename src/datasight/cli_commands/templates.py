@@ -7,15 +7,35 @@ from typing import Any
 
 import rich_click as click
 
-from datasight.cli_helpers import format_epilog, resolve_settings
+from datasight.cli_helpers import format_epilog, open_cli_project_db, resolve_settings
+from datasight.dashboard_template import (
+    TemplateError,
+    apply_template,
+    build_template,
+    delete_template,
+    list_templates,
+    load_template,
+    resolve_variables,
+    save_template,
+)
+from datasight.user_store import DashboardStore, ProjectDB, TemplateStore
+from datasight.web.hosted import local_user
 
 _PROJECT_DIR_OPT = click.option(
     "--project-dir",
     "project_dir",
     type=click.Path(exists=True, file_okay=False),
     default=".",
-    help="Project directory containing .datasight/templates/ (default: cwd).",
+    help="Project directory (default: cwd).",
 )
+
+
+def _owner_opt(help_text: str):
+    return click.option("--owner", default=None, help=f"{help_text} Defaults to the current user.")
+
+
+def _open_db(project_dir: str, *, read_only: bool) -> ProjectDB:
+    return open_cli_project_db(str(Path(project_dir).resolve()), read_only=read_only)
 
 
 @click.group(
@@ -37,16 +57,12 @@ def templates():
     """
 
 
-def _load_project_dashboard(project_dir: str) -> dict[str, Any]:
-    path = Path(project_dir).resolve() / ".datasight" / "dashboard.json"
-    if not path.exists():
-        msg = f"No dashboard found at {path}. Build a dashboard in the web UI first."
+def _load_project_dashboard(db: ProjectDB, owner: str) -> dict[str, Any]:
+    dashboard = DashboardStore(db, owner).get_all()
+    if not dashboard["items"]:
+        msg = f"No dashboard found for {owner}. Build a dashboard in the web UI first."
         raise click.ClickException(msg)
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as err:
-        msg = f"Dashboard JSON is invalid: {err}"
-        raise click.ClickException(msg) from err
+    return dashboard
 
 
 def _resolve_project_duckdb(project_dir: str) -> Path | None:
@@ -130,6 +146,7 @@ def _resolve_project_duckdb(project_dir: str) -> Path | None:
     ),
 )
 @click.option("--overwrite", is_flag=True, help="Replace an existing template.")
+@_owner_opt("User whose dashboard to save, and who owns the template.")
 def template_save(
     name: str,
     project_dir: str,
@@ -138,18 +155,13 @@ def template_save(
     variables: tuple[str, ...],
     variable_regexes: tuple[str, ...],
     overwrite: bool,
+    owner: str | None,
 ):
     """Save the current project dashboard as a reusable template.
 
     The dashboard must already exist in the project, usually from building
     and saving cards in the web UI.
     """
-    from datasight.dashboard_template import (
-        TemplateError,
-        build_template,
-        save_template,
-    )
-
     var_defs: dict[str, dict[str, str]] = {}
     for raw in variables:
         if "=" not in raw:
@@ -173,7 +185,9 @@ def template_save(
             raise click.ClickException(msg)
         var_defs.setdefault(key, {"name": key, "default": ""})["from_filename"] = regex
 
-    dashboard = _load_project_dashboard(project_dir)
+    owner = owner or local_user()
+    db = _open_db(project_dir, read_only=False)
+    dashboard = _load_project_dashboard(db, owner)
     try:
         template_obj = build_template(
             name,
@@ -182,11 +196,11 @@ def template_save(
             description=description,
             variables=list(var_defs.values()) or None,
         )
-        path = save_template(template_obj, project_dir, overwrite=overwrite)
+        save_template(template_obj, TemplateStore(db, owner), overwrite=overwrite)
     except TemplateError as err:
         raise click.ClickException(str(err)) from err
 
-    click.echo(f"Saved template {name!r} to {path}")
+    click.echo(f"Saved template {name!r} for {owner}")
     click.echo(f"  required_tables: {', '.join(template_obj['required_tables'])}")
     click.echo(f"  cards: {len(template_obj['items'])}")
     if template_obj.get("variables"):
@@ -206,21 +220,19 @@ def template_save(
 )
 @_PROJECT_DIR_OPT
 def template_list(project_dir: str):
-    """List dashboard templates saved in this project."""
+    """List dashboard templates saved in this project, by every user."""
     from rich import box
     from rich.console import Console
     from rich.table import Table
 
-    from datasight.dashboard_template import list_templates, project_template_dir
-
-    directory = project_template_dir(project_dir)
-    entries = list_templates(project_dir)
+    entries = list_templates(TemplateStore(_open_db(project_dir, read_only=True), None))
     if not entries:
-        click.echo(f"No templates in {directory}.")
+        click.echo(f"No templates in {project_dir}.")
         return
 
     table = Table(box=box.ROUNDED)
     table.add_column("Name", no_wrap=True)
+    table.add_column("Owner", no_wrap=True)
     table.add_column("Required tables", overflow="fold")
     table.add_column("Cards", justify="right", no_wrap=True)
     table.add_column("Description", overflow="fold")
@@ -228,13 +240,14 @@ def template_list(project_dir: str):
     for entry in entries:
         table.add_row(
             entry["name"],
+            entry["owner"],
             ", ".join(entry["required_tables"]) or "[dim]—[/dim]",
             str(entry["cards"]),
             entry["description"] or "[dim]—[/dim]",
         )
 
     Console().print(table)
-    click.echo(f"\n{len(entries)} template(s) in {directory}")
+    click.echo(f"\n{len(entries)} template(s) in {project_dir}")
 
 
 @click.command(
@@ -249,12 +262,12 @@ def template_list(project_dir: str):
 )
 @click.argument("name")
 @_PROJECT_DIR_OPT
-def template_show(name: str, project_dir: str):
+@_owner_opt("User whose template to show.")
+def template_show(name: str, project_dir: str, owner: str | None):
     """Print a saved template as JSON."""
-    from datasight.dashboard_template import TemplateError, load_template
-
+    store = TemplateStore(_open_db(project_dir, read_only=True), owner or local_user())
     try:
-        data = load_template(name, project_dir)
+        data = load_template(name, store)
     except TemplateError as err:
         raise click.ClickException(str(err)) from err
     click.echo(json.dumps(data, indent=2))
@@ -319,6 +332,7 @@ def template_show(name: str, project_dir: str):
     is_flag=True,
     help="Stop on the first failure instead of continuing.",
 )
+@_owner_opt("User whose template to apply.")
 def template_apply(  # noqa: C901
     name: str,
     project_dir: str,
@@ -327,6 +341,7 @@ def template_apply(  # noqa: C901
     export_dir: str | None,
     var_overrides: tuple[str, ...],
     fail_fast: bool,
+    owner: str | None,
 ):
     """Apply a saved template to parquet files and export HTML dashboards.
 
@@ -339,15 +354,9 @@ def template_apply(  # noqa: C901
     """
     import glob
 
-    from datasight.dashboard_template import (
-        TemplateError,
-        apply_template,
-        load_template,
-        resolve_variables,
-    )
-
+    store = TemplateStore(_open_db(project_dir, read_only=True), owner or local_user())
     try:
-        template_obj = load_template(name, project_dir)
+        template_obj = load_template(name, store)
     except TemplateError as err:
         raise click.ClickException(str(err)) from err
 
@@ -573,12 +582,12 @@ def template_apply(  # noqa: C901
 )
 @click.argument("name")
 @_PROJECT_DIR_OPT
-def template_delete(name: str, project_dir: str):
+@_owner_opt("User whose template to delete.")
+def template_delete(name: str, project_dir: str, owner: str | None):
     """Delete a saved template."""
-    from datasight.dashboard_template import TemplateError, delete_template
-
+    store = TemplateStore(_open_db(project_dir, read_only=False), owner or local_user())
     try:
-        removed = delete_template(name, project_dir)
+        removed = delete_template(name, store)
     except TemplateError as err:
         raise click.ClickException(str(err)) from err
     if not removed:

@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 import datasight.web.app as web_app
 from tests._llm_fakes import StreamFromCreate
 from datasight.llm import LLMResponse, TextBlock, ToolUseBlock, Usage
+from datasight.web.hosted import local_user
 
 from tests._env_helpers import scrub_datasight_env
 
@@ -972,6 +973,7 @@ def test_sql_confirm_approve_edit(isolated_web_state: None) -> None:
 
     rid = "req42"
     web_app._state.pending_confirms[rid] = {
+        "owner": local_user(),
         "event": asyncio.Event(),
         "action": None,
         "sql": None,

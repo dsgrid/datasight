@@ -2,10 +2,16 @@
 
 import json
 
+import pytest
 from click.testing import CliRunner
 
+from tests._store_helpers import seed_reports
 from datasight.cli import cli
-from datasight.web.app import ReportStore
+from datasight.user_store import ProjectDB, ReportStore
+
+
+def _store(tmp_path, owner="alice"):
+    return ReportStore(ProjectDB(tmp_path / "datasight.db"), owner)
 
 
 # ---------------------------------------------------------------------------
@@ -17,7 +23,7 @@ class TestReportStore:
     """Unit tests for ReportStore persistence layer."""
 
     def test_add_and_list(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         report = store.add("SELECT 1", "run_sql", "test report")
         assert report["id"] == 1
         assert report["sql"] == "SELECT 1"
@@ -26,25 +32,25 @@ class TestReportStore:
         assert len(store.list_all()) == 1
 
     def test_add_with_plotly_spec(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         spec = {"data": [{"type": "bar", "x": [1], "y": [2]}]}
         report = store.add("SELECT x, y FROM t", "visualize_data", "chart", spec)
         assert report["plotly_spec"] == spec
 
     def test_add_without_plotly_spec(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         report = store.add("SELECT 1")
         assert "plotly_spec" not in report
 
     def test_get_existing(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         added = store.add("SELECT 1")
         fetched = store.get(added["id"])
         assert fetched is not None
         assert fetched["sql"] == "SELECT 1"
 
     def test_get_returns_copy(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         added = store.add("SELECT 1")
         fetched = store.get(added["id"])
         assert fetched is not None
@@ -54,11 +60,11 @@ class TestReportStore:
         assert refetched["sql"] == "SELECT 1"
 
     def test_get_nonexistent(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         assert store.get(999) is None
 
     def test_update_sql(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         added = store.add("SELECT 1", name="orig")
         updated = store.update(added["id"], {"sql": "SELECT 2"})
         assert updated is not None
@@ -66,7 +72,7 @@ class TestReportStore:
         assert updated["name"] == "orig"
 
     def test_update_name(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         added = store.add("SELECT 1", name="orig")
         updated = store.update(added["id"], {"name": "renamed"})
         assert updated is not None
@@ -74,7 +80,7 @@ class TestReportStore:
         assert updated["sql"] == "SELECT 1"
 
     def test_update_plotly_spec(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         added = store.add("SELECT 1", "visualize_data", "chart", {"data": []})
         new_spec = {"data": [{"type": "scatter"}]}
         updated = store.update(added["id"], {"plotly_spec": new_spec})
@@ -82,7 +88,7 @@ class TestReportStore:
         assert updated["plotly_spec"] == new_spec
 
     def test_update_multiple_fields(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         added = store.add("SELECT 1", name="orig")
         updated = store.update(added["id"], {"sql": "SELECT 2", "name": "new"})
         assert updated is not None
@@ -90,22 +96,21 @@ class TestReportStore:
         assert updated["name"] == "new"
 
     def test_update_nonexistent(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         assert store.update(999, {"sql": "SELECT 1"}) is None
 
     def test_update_persists(self, tmp_path):
-        path = tmp_path / "reports.json"
-        store = ReportStore(path)
+        store = _store(tmp_path)
         added = store.add("SELECT 1", name="orig")
         store.update(added["id"], {"sql": "SELECT 2"})
         # Reload from disk
-        store2 = ReportStore(path)
+        store2 = _store(tmp_path)
         result = store2.get(added["id"])
         assert result is not None
         assert result["sql"] == "SELECT 2"
 
     def test_delete(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         r1 = store.add("SELECT 1")
         r2 = store.add("SELECT 2")
         store.delete(r1["id"])
@@ -114,53 +119,56 @@ class TestReportStore:
         assert len(store.list_all()) == 1
 
     def test_clear(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         store.add("SELECT 1")
         store.add("SELECT 2")
         store.clear()
         assert len(store.list_all()) == 0
 
     def test_auto_increment_ids(self, tmp_path):
-        store = ReportStore(tmp_path / "reports.json")
+        store = _store(tmp_path)
         r1 = store.add("SELECT 1")
         r2 = store.add("SELECT 2")
         assert r2["id"] == r1["id"] + 1
 
     def test_persistence_across_instances(self, tmp_path):
-        path = tmp_path / "reports.json"
-        store1 = ReportStore(path)
+        store1 = _store(tmp_path)
         store1.add("SELECT 1", name="first")
         store1.add("SELECT 2", name="second")
 
-        store2 = ReportStore(path)
+        store2 = _store(tmp_path)
         reports = store2.list_all()
         assert len(reports) == 2
         assert reports[0]["name"] == "first"
         assert reports[1]["name"] == "second"
 
     def test_id_continues_after_reload(self, tmp_path):
-        path = tmp_path / "reports.json"
-        store1 = ReportStore(path)
+        store1 = _store(tmp_path)
         store1.add("SELECT 1")
         store1.add("SELECT 2")
 
-        store2 = ReportStore(path)
+        store2 = _store(tmp_path)
         r3 = store2.add("SELECT 3")
         assert r3["id"] == 3
 
-    def test_corrupted_file_handled(self, tmp_path):
-        path = tmp_path / "reports.json"
-        path.write_text("not valid json", encoding="utf-8")
-        store = ReportStore(path)
-        assert len(store.list_all()) == 0
-        store.add("SELECT 1")
-        assert len(store.list_all()) == 1
+    def test_owners_see_and_change_only_their_own(self, tmp_path):
+        alice = _store(tmp_path, "alice")
+        bob = _store(tmp_path, "bob")
+        mine = alice.add("SELECT 1")
+        assert bob.list_all() == []
+        assert bob.get(mine["id"]) is None
+        assert bob.update(mine["id"], {"sql": "SELECT 2"}) is None
+        bob.delete(mine["id"])
+        bob.clear()
+        assert alice.get(mine["id"])["sql"] == "SELECT 1"
 
-    def test_creates_parent_dirs(self, tmp_path):
-        path = tmp_path / "nested" / "dir" / "reports.json"
-        store = ReportStore(path)
-        store.add("SELECT 1")
-        assert path.exists()
+    def test_read_only_view_across_owners(self, tmp_path):
+        _store(tmp_path, "alice").add("SELECT 1")
+        _store(tmp_path, "bob").add("SELECT 2")
+        everyone = _store(tmp_path, None)
+        assert [r["owner"] for r in everyone.list_all()] == ["alice", "bob"]
+        with pytest.raises(PermissionError):
+            everyone.add("SELECT 3")
 
 
 # ---------------------------------------------------------------------------
@@ -169,11 +177,7 @@ class TestReportStore:
 
 
 def _seed_reports(project_dir):
-    """Seed a reports.json with test data and return the path."""
-    from pathlib import Path
-
-    ds_dir = Path(project_dir) / ".datasight"
-    ds_dir.mkdir(exist_ok=True)
+    """Seed the project with three saved reports, IDs 1-3."""
     reports = [
         {
             "id": 1,
@@ -194,8 +198,7 @@ def _seed_reports(project_dir):
             "name": "recent orders",
         },
     ]
-    (ds_dir / "reports.json").write_text(json.dumps(reports), encoding="utf-8")
-    return ds_dir / "reports.json"
+    seed_reports(project_dir, reports)
 
 
 class TestReportListCLI:
@@ -226,13 +229,9 @@ class TestReportListCLI:
         assert "visualize_data" in result.output
 
     def test_list_truncates_long_sql(self, tmp_path):
-        from pathlib import Path
-
-        ds_dir = Path(str(tmp_path)) / ".datasight"
-        ds_dir.mkdir()
         long_sql = "SELECT " + ", ".join(f"col{i}" for i in range(50)) + " FROM big_table"
         reports = [{"id": 1, "sql": long_sql, "tool": "run_sql", "name": "long query"}]
-        (ds_dir / "reports.json").write_text(json.dumps(reports), encoding="utf-8")
+        seed_reports(tmp_path, reports)
 
         runner = CliRunner()
         result = runner.invoke(cli, ["report", "list", "--project-dir", str(tmp_path)])
@@ -244,15 +243,16 @@ class TestReportDeleteCLI:
     """Tests for ``datasight report delete``."""
 
     def test_delete_existing(self, tmp_path):
-        reports_path = _seed_reports(tmp_path)
+        _seed_reports(tmp_path)
         runner = CliRunner()
         result = runner.invoke(cli, ["report", "delete", "1", "--project-dir", str(tmp_path)])
         assert result.exit_code == 0
         assert "deleted" in result.output
 
-        remaining = json.loads(reports_path.read_text(encoding="utf-8"))
-        assert len(remaining) == 2
-        assert all(r["id"] != 1 for r in remaining)
+        remaining = ReportStore(ProjectDB(tmp_path / ".datasight" / "datasight.db"), None)
+        ids = [r["id"] for r in remaining.list_all()]
+        assert len(ids) == 2
+        assert 1 not in ids
 
     def test_delete_nonexistent(self, tmp_path):
         _seed_reports(tmp_path)

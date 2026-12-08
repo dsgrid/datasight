@@ -60,6 +60,7 @@ datasight [OPTIONS] COMMAND [ARGS]...
 - `generate`: Generate schema_description.md, queries.yaml, measures.yaml, and time_series.yaml from your database.
 - `run`: Start the datasight web UI.
 - `session`: Export and import shareable datasight session archives.
+- `migrate`: Move user content from .datasight/ files into datasight.db.
 - `verify`: Verify LLM-generated SQL against expected results.
 - `ask`: Ask a question about your data from the command line.
 - `profile`: Profile your dataset - row counts, date coverage, and column statistics.
@@ -429,6 +430,36 @@ datasight session import [OPTIONS] ARCHIVE_PATH
 | `--project-dir` | Project directory containing .datasight/ state (default: cwd). Default: `.`. |
 | `--session-id` | Import under this session ID instead of the archived ID. |
 | `--overwrite` | Replace an existing session with the same ID. |
+
+### `datasight migrate`
+
+Move user content from .datasight/ files into datasight.db.
+
+Earlier versions kept conversations, bookmarks, reports, the dashboard,
+dashboard templates and the query log as files under .datasight/. They are
+imported in one transaction under OWNER, keeping their IDs, and the
+files then move to .datasight/legacy-json/. To roll back, delete
+.datasight/datasight.db and move the files back.
+
+Examples:
+
+```
+datasight migrate --dry-run
+datasight migrate --project-dir /data/eia --owner jdoe
+```
+
+```bash
+datasight migrate [OPTIONS]
+```
+
+**Parameters**
+
+| Name | Details |
+| --- | --- |
+| `--project-dir` | Project directory whose .datasight/ JSON files to migrate. Default: `.`. |
+| `--owner` | User who owns the migrated content. Defaults to the current user. |
+| `--dry-run` | Report what would be migrated; write nothing. |
+| `--skip-bad` | Migrate the readable files and leave unreadable ones in place. |
 
 ### `datasight verify`
 
@@ -1225,7 +1256,7 @@ datasight export [OPTIONS] [SESSION_ID]
 | `--max-rows-per-result` | Interactive-only: larger results stay static. Default: `1000000`. |
 | `--max-embed-mb` | Interactive-only: total embedded data; results past it stay static. Default: `50`. |
 | `--include` | Bundle-only: comma-separated artifacts to include. Choices: html,sql,python,csv,charts,metadata. Default: all. |
-| `--project-dir` | Project directory containing .datasight/conversations/. Default: `.`. |
+| `--project-dir` | Project directory containing .datasight/datasight.db. Default: `.`. |
 | `--exclude` | Comma-separated turn indices to exclude (0-based, each turn is a Q&A pair). |
 | `--list-sessions` | List available sessions and exit. |
 
@@ -1255,7 +1286,7 @@ datasight log [OPTIONS]
 
 | Name | Details |
 | --- | --- |
-| `--project-dir` | Project directory containing query_log.jsonl. Default: `.`. |
+| `--project-dir` | Project directory whose query log to show (default: cwd). Default: `.`. |
 | `--tail` | Show last N entries (default: 20). Default: `20`. |
 | `--errors` | Show only failed queries. |
 | `--full` | Show full SQL and user question. |
@@ -1381,7 +1412,7 @@ datasight templates [OPTIONS] COMMAND [ARGS]...
 **Subcommands**
 
 - `save`: Save the current project dashboard as a reusable template.
-- `list`: List dashboard templates saved in this project.
+- `list`: List dashboard templates saved in this project, by every user.
 - `show`: Print a saved template as JSON.
 - `apply`: Apply a saved template to parquet files and export HTML dashboards.
 - `delete`: Delete a saved template.
@@ -1411,16 +1442,17 @@ datasight templates save [OPTIONS] NAME
 | Name | Details |
 | --- | --- |
 | `NAME` |   |
-| `--project-dir` | Project directory containing .datasight/templates/ (default: cwd). Default: `.`. |
+| `--project-dir` | Project directory (default: cwd). Default: `.`. |
 | `--description` | Template description. |
 | `--table` | Table the template requires. Repeat once per table. When omitted, tables are inferred from each card's SQL. |
 | `--var` | Declare a template variable: --var NAME=VALUE. Every occurrence of VALUE in each card's SQL is rewritten to {{NAME}}, and NAME becomes a placeholder that must be resolved at apply time. |
 | `--var-from-filename` | Attach a filename-extraction regex to a variable: --var-from-filename NAME=REGEX. At apply time the regex is run against each input parquet's filename and its first capture group (or whole match) becomes the variable value. Use with --var to also set the save-time literal and default. |
 | `--overwrite` | Replace an existing template. |
+| `--owner` | User whose dashboard to save, and who owns the template. Defaults to the current user. |
 
 #### `datasight templates list`
 
-List dashboard templates saved in this project.
+List dashboard templates saved in this project, by every user.
 
 Example:
 
@@ -1436,7 +1468,7 @@ datasight templates list [OPTIONS]
 
 | Name | Details |
 | --- | --- |
-| `--project-dir` | Project directory containing .datasight/templates/ (default: cwd). Default: `.`. |
+| `--project-dir` | Project directory (default: cwd). Default: `.`. |
 
 #### `datasight templates show`
 
@@ -1457,7 +1489,8 @@ datasight templates show [OPTIONS] NAME
 | Name | Details |
 | --- | --- |
 | `NAME` |   |
-| `--project-dir` | Project directory containing .datasight/templates/ (default: cwd). Default: `.`. |
+| `--project-dir` | Project directory (default: cwd). Default: `.`. |
+| `--owner` | User whose template to show. Defaults to the current user. |
 
 #### `datasight templates apply`
 
@@ -1492,12 +1525,13 @@ datasight templates apply [OPTIONS] NAME
 | Name | Details |
 | --- | --- |
 | `NAME` |   |
-| `--project-dir` | Project directory containing .datasight/templates/ (default: cwd). Default: `.`. |
+| `--project-dir` | Project directory (default: cwd). Default: `.`. |
 | `--table` | Map a required table to a parquet file: --table NAME=PATH. Repeat per table. One mapping may use a glob to iterate the template across many files. Tables not mapped here are looked up in the project's DuckDB. |
 | `--output` | HTML output path for a single-shot run (no globbing). |
 | `--export-dir` | Directory for per-file HTML output when a --table mapping globs. |
 | `--var` | Override a template variable: --var NAME=VALUE. Takes precedence over the variable's filename-derived value and default. |
 | `--fail-fast` | Stop on the first failure instead of continuing. |
+| `--owner` | User whose template to apply. Defaults to the current user. |
 
 #### `datasight templates delete`
 
@@ -1518,4 +1552,5 @@ datasight templates delete [OPTIONS] NAME
 | Name | Details |
 | --- | --- |
 | `NAME` |   |
-| `--project-dir` | Project directory containing .datasight/templates/ (default: cwd). Default: `.`. |
+| `--project-dir` | Project directory (default: cwd). Default: `.`. |
+| `--owner` | User whose template to delete. Defaults to the current user. |
