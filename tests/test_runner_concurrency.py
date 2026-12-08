@@ -6,7 +6,7 @@ import time
 import pytest
 
 from datasight.exceptions import QueryError, QueryTimeoutError
-from datasight.runner import DuckDBRunner
+from datasight.runner import DuckDBRunner, SQLiteRunner
 
 SLOW_SQL = "SELECT count(*) FROM range(100000000000) a, range(10) b"
 
@@ -73,5 +73,19 @@ async def test_hosted_mode_limits_file_access(tmp_path, monkeypatch):
         ):
             with pytest.raises(QueryError):
                 await runner.run_sql(sql)
+    finally:
+        runner.close()
+
+
+async def test_hosted_mode_refuses_sqlite_attach(tmp_path, monkeypatch):
+    import sqlite3
+
+    db_path = tmp_path / "project.sqlite"
+    sqlite3.connect(db_path).close()
+    monkeypatch.setenv("DATASIGHT_HOSTED", "1")
+    runner = SQLiteRunner(str(db_path))
+    try:
+        with pytest.raises(QueryError):
+            await runner.run_sql(f"ATTACH DATABASE '{tmp_path / 'other.sqlite'}' AS other")
     finally:
         runner.close()

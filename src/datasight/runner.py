@@ -377,6 +377,9 @@ class SQLiteRunner:
             # One connection, shared by threads: run one query at a time.
             # ponytail: serializes SQLite queries; a connection per query if that is slow.
             self._lock = threading.Lock()
+            if _hosted():
+                # Users run arbitrary SQL: ATTACH would open any file the server can.
+                self._conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
             self._conn.row_factory = sqlite3.Row
             logger.info(f"Connected to SQLite: {self._database_path}")
         except sqlite3.Error as e:
