@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import math
 import os
 import re
 import time
@@ -135,6 +134,7 @@ from datasight.user_store import (
     StoreError,
     _empty_dashboard,
     open_project_db,
+    sanitize_non_finite,
 )
 from datasight.web.hosted import (
     current_user,
@@ -167,26 +167,10 @@ async def lifespan(application: FastAPI):  # noqa: ARG001
     yield
 
 
-def _sanitize_non_finite(value: Any) -> Any:
-    # Starlette's JSONResponse encodes with allow_nan=False, which rejects NaN
-    # and ±Inf. Persisted event logs (written with default json.dumps) and
-    # pandas-derived payloads can carry these values into responses, so we
-    # replace them with None before encoding.
-    if isinstance(value, dict):
-        return {k: _sanitize_non_finite(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_non_finite(v) for v in value]
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if pd.isna(value):
-        return None
-    return value
-
-
 class SafeJSONResponse(JSONResponse):
     def render(self, content: Any) -> bytes:
         return json.dumps(
-            _sanitize_non_finite(content),
+            sanitize_non_finite(content),
             ensure_ascii=False,
             allow_nan=False,
             indent=None,

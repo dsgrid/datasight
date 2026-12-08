@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 from loguru import logger
 
 DB_NAME = "datasight.db"
@@ -77,19 +78,24 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _sanitize_non_finite(value: Any) -> Any:
-    """Replace NaN/inf (not valid JSON) with None, recursively."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
+def sanitize_non_finite(value: Any) -> Any:
+    """Replace NaN, ±inf and pandas missing values (not valid JSON) with None.
+
+    Recurses into dicts, lists and tuples (tuples become lists, as in JSON).
+    """
     if isinstance(value, dict):
-        return {k: _sanitize_non_finite(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_sanitize_non_finite(v) for v in value]
+        return {k: sanitize_non_finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_non_finite(v) for v in value]
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if pd.isna(value):
+        return None
     return value
 
 
 def _dumps(data: Any) -> str:
-    return json.dumps(_sanitize_non_finite(data), allow_nan=False)
+    return json.dumps(sanitize_non_finite(data), allow_nan=False)
 
 
 class ProjectDB:
@@ -461,6 +467,25 @@ def _read_json(path: Path, expected: type, bad: list[tuple[Path, str]]) -> Any:
     return data
 
 
+def _read_item_list(path: Path, bad: list[tuple[Path, str]]) -> list[dict[str, Any]] | None:
+    """A bookmarks or reports list, or None (reported in ``bad``) if unusable."""
+    items = _read_json(path, list, bad)
+    if items is None:
+        return None
+    if not all(isinstance(i, dict) for i in items):
+        bad.append((path, "expected a JSON list of objects"))
+        return None
+    # Rows keep their IDs, which SQLite stores as unique integers.
+    ids = [i["id"] for i in items if i.get("id") is not None]
+    if not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
+        bad.append((path, "expected integer IDs"))
+        return None
+    if len(ids) != len(set(ids)):
+        bad.append((path, "duplicate IDs"))
+        return None
+    return items
+
+
 def migrate_legacy_json(
     project_dir: str | Path,
     *,
@@ -492,11 +517,7 @@ def migrate_legacy_json(
 
     def read_list(name: str) -> list[dict[str, Any]] | None:
         path = datasight_dir / name
-        items = _read_json(path, list, bad) if path.is_file() else None
-        if items is not None and not all(isinstance(i, dict) for i in items):
-            bad.append((path, "expected a JSON list of objects"))
-            return None
-        return items
+        return _read_item_list(path, bad) if path.is_file() else None
 
     bookmarks = read_list("bookmarks.json")
     reports = read_list("reports.json")
@@ -542,6 +563,7 @@ def _write_new_db(
     Returns False, publishing nothing, if another migration published first.
     """
     target = datasight_dir / DB_NAME
+    datasight_dir.mkdir(parents=True, exist_ok=True)  # a project may have none yet
     fd, tmp_name = tempfile.mkstemp(prefix=DB_NAME + ".", suffix=".tmp", dir=datasight_dir)
     os.close(fd)
     tmp = Path(tmp_name)

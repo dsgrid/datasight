@@ -189,3 +189,39 @@ def test_migration_never_replaces_a_published_database(tmp_path):
     assert not _write_new_db(ds, "alice", [], BOOKMARKS, [], None)
     assert _db(root).owners() == ["bob"]
     assert sorted(p.name for p in ds.iterdir() if ".tmp" in p.name) == []
+
+
+def test_saved_conversations_turn_missing_and_infinite_values_into_null(tmp_path):
+    import pandas as pd
+
+    alice = ConversationStore(_db(tmp_path), "alice")
+    alice.get("s3").update(
+        {**CONVERSATION, "plot": {"y": [pd.NA, (1.0, float("inf"))], "x": float("nan")}}
+    )
+    alice.save("s3")
+    saved = json.loads(_db(tmp_path).query("SELECT data FROM conversations")[0]["data"])
+    assert saved["plot"] == {"y": [None, [1.0, None]], "x": None}
+
+
+def test_migrating_a_project_without_datasight_dir(tmp_path):
+    report = migrate_legacy_json(tmp_path, owner="alice")
+    assert report.counts["conversations"] == 0
+    assert (tmp_path / ".datasight" / "datasight.db").exists()
+
+
+@pytest.mark.parametrize(
+    ("bookmarks", "reason"),
+    [
+        ([{"id": "invalid", "sql": "SELECT 1"}], "expected integer IDs"),
+        ([{"id": True, "sql": "SELECT 1"}], "expected integer IDs"),
+        ([{"id": 1, "sql": "SELECT 1"}, {"id": 1, "sql": "SELECT 2"}], "duplicate IDs"),
+    ],
+)
+def test_migration_skips_lists_with_unusable_ids(tmp_path, bookmarks, reason):
+    root = _legacy_project(tmp_path)
+    (root / ".datasight" / "bookmarks.json").write_text(json.dumps(bookmarks), encoding="utf-8")
+    dry = migrate_legacy_json(root, owner="alice", dry_run=True, skip_bad=True)
+    assert [(p.name, why) for p, why in dry.bad_files] == [("bookmarks.json", reason)]
+    migrate_legacy_json(root, owner="alice", skip_bad=True)
+    assert ReportStore(_db(root), "alice").list_all()
+    assert (root / ".datasight" / "bookmarks.json").exists()
