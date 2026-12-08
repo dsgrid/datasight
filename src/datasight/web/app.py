@@ -1924,6 +1924,31 @@ async def get_recipes(state: AppState = Depends(get_state)):
     return {"recipes": recipes, "cached": cached}
 
 
+def _log_summary_cost(state: AppState, usage: Any) -> None:
+    """Log a summary's cost like a chat turn's, so it counts toward budgets."""
+    if not state.query_logger:
+        return
+    cost = build_cost_data(
+        state.model,
+        1,
+        usage.input_tokens,
+        usage.output_tokens,
+        cache_creation_input_tokens=usage.cache_creation_input_tokens,
+        cache_read_input_tokens=usage.cache_read_input_tokens,
+        provider=state.llm_provider,
+    )
+    state.query_logger.log_cost(
+        session_id="",
+        user_question="(dataset summary)",
+        api_calls=1,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cache_creation_input_tokens=usage.cache_creation_input_tokens,
+        cache_read_input_tokens=usage.cache_read_input_tokens,
+        estimated_cost=cost.get("estimated_cost"),
+    )
+
+
 @app.get("/api/summarize")
 async def summarize_dataset(state: AppState = Depends(get_state)):
     """Generate an LLM-powered summary of the dataset."""
@@ -1973,6 +1998,8 @@ Be concise and helpful. Use markdown formatting.
                 async for item in stream:
                     if isinstance(item, str):
                         yield f"event: token\ndata: {json.dumps({'text': item})}\n\n"
+                    else:
+                        _log_summary_cost(state, item.usage)
             yield "event: done\ndata: {}\n\n"
         except Exception as e:
             logger.exception("Summarize error")
@@ -4625,18 +4652,25 @@ def _throttled_stream(
     """Stream an LLM turn; in hosted mode, refuse it (429) or queue it behind others."""
     if not is_hosted():
         return StreamingResponse(events(), media_type="text/event-stream")
-    query_log = state.query_logger.path if state.query_logger else None
-    refusal = _turn_limiter.refusal(state.user, query_log)
+    # The budget spans projects: every catalog project's default log, and this one's.
+    # ponytail: a custom QUERY_LOG_PATH counts only once its project is loaded.
+    logs = [Path(p, ".datasight", "query_log.jsonl") for p in project_catalog()]
+    if state.query_logger:
+        logs.append(Path(state.query_logger.path))
+    refusal = _turn_limiter.admit(state.user, logs)
     if refusal:
         return JSONResponse({"error": refusal}, status_code=429)
 
     async def limited() -> AsyncGenerator[str, None]:
-        position = _turn_limiter.queue_position()
-        if position:
-            yield f"event: queued\ndata: {json.dumps({'position': position})}\n\n"
-        async with _turn_limiter.turn(state.user), aclosing(events()) as stream:
-            async for event in stream:
-                yield event
+        try:
+            position = _turn_limiter.queue_position()
+            if position:
+                yield f"event: queued\ndata: {json.dumps({'position': position})}\n\n"
+            async with _turn_limiter.turn(), aclosing(events()) as stream:
+                async for event in stream:
+                    yield event
+        finally:
+            _turn_limiter.release(state.user)
 
     return StreamingResponse(limited(), media_type="text/event-stream")
 

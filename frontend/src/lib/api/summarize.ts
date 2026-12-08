@@ -6,6 +6,7 @@
  */
 
 import { chatStore } from "$lib/stores/chat.svelte";
+import { showQueued, showRefusal } from "./chat";
 
 const HEADER = "**Dataset Summary**\n\n";
 
@@ -22,6 +23,16 @@ export async function summarizeDataset(): Promise<void> {
 
   try {
     const resp = await fetch("/api/summarize", { signal: controller.signal });
+    if (await showRefusal(resp)) {
+      // Drop the empty summary header along with the typing indicator.
+      chatStore.messages = chatStore.messages.filter(
+        (m) => !(m.type === "assistant_message" && m.content === HEADER),
+      );
+      chatStore.currentAssistantText = "";
+      chatStore.isStreaming = false;
+      chatStore.abortController = null;
+      return;
+    }
     if (!resp.ok) throw new Error(`Summarize API error: ${resp.status}`);
 
     const reader = resp.body!.getReader();
@@ -42,6 +53,12 @@ export async function summarizeDataset(): Promise<void> {
         if (line.startsWith("event: ")) {
           eventType = line.slice(7).trim();
         } else if (line.startsWith("data: ")) {
+          if (eventType === "queued") {
+            // Keep the typing indicator: the summary is waiting, not done.
+            showQueued(JSON.parse(line.slice(6)));
+            eventType = "";
+            continue;
+          }
           if (!typingRemoved) {
             chatStore.messages = chatStore.messages.filter(
               (m) => m.type !== "typing",

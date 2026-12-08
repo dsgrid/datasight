@@ -3,6 +3,7 @@
 import asyncio
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -10,22 +11,30 @@ import datasight.web.app as web_app
 from datasight.web.throttle import TurnLimiter
 
 
-async def test_one_turn_at_a_time_per_user():
+def test_one_turn_at_a_time_per_user():
     limiter = TurnLimiter()
-    async with limiter.turn("alice"):
-        assert "already" in (limiter.refusal("alice", None) or "")
-        assert limiter.refusal("bob", None) is None
-    assert limiter.refusal("alice", None) is None
+    assert limiter.admit("alice") is None
+    # Admission reserves at once, so an overlapping request is refused.
+    assert "already" in (limiter.admit("alice") or "")
+    assert limiter.admit("bob") is None
+    limiter.release("alice")
+    assert limiter.admit("alice") is None
 
 
-async def test_turns_per_minute(monkeypatch):
+def test_a_reservation_whose_stream_never_ran_expires(monkeypatch):
+    limiter = TurnLimiter()
+    assert limiter.admit("alice") is None
+    limiter._active["alice"] -= 31 * 60
+    assert limiter.admit("alice") is None
+
+
+def test_turns_per_minute(monkeypatch):
     monkeypatch.setenv("DATASIGHT_TURNS_PER_MINUTE", "2")
     limiter = TurnLimiter()
     for _ in range(2):
-        assert limiter.refusal("alice", None) is None
-        async with limiter.turn("alice"):
-            pass
-    assert "2 questions per minute" in (limiter.refusal("alice", None) or "")
+        assert limiter.admit("alice") is None
+        limiter.release("alice")
+    assert "2 questions per minute" in (limiter.admit("alice") or "")
 
 
 def test_daily_budget_from_query_log(tmp_path, monkeypatch):
@@ -42,11 +51,25 @@ def test_daily_budget_from_query_log(tmp_path, monkeypatch):
     cost("alice", 5.0, timestamp="2020-01-01T00:00:00+00:00")
     cost("bob", 5.0)
     limiter = TurnLimiter()
-    assert limiter.refusal("alice", log) is None
+    assert limiter.admit("alice", [log]) is None
+    limiter.release("alice")
     cost("alice", 0.5)  # read incrementally on the next check
-    assert "budget" in (limiter.refusal("alice", log) or "")
-    assert "budget" in (limiter.refusal("bob", log) or "")
-    assert limiter.refusal("carol", log) is None
+    assert "budget" in (limiter.admit("alice", [log]) or "")
+    assert "budget" in (limiter.admit("bob", [log]) or "")
+    assert limiter.admit("carol", [log]) is None
+
+
+def test_daily_budget_spans_project_logs(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATASIGHT_MAX_COST_USD_PER_USER_PER_DAY", "1.00")
+    today = datetime.now(timezone.utc).isoformat()
+    logs = [tmp_path / "a.jsonl", tmp_path / "b.jsonl"]
+    for log in logs:
+        entry = {"type": "cost", "user": "alice", "timestamp": today, "estimated_cost": 0.6}
+        log.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    limiter = TurnLimiter()
+    assert limiter.admit("alice", logs[:1] * 2) is None  # a log listed twice counts once
+    limiter.release("alice")
+    assert "budget" in (limiter.admit("alice", logs) or "")
 
 
 async def test_turns_queue_when_slots_are_full(monkeypatch):
@@ -56,7 +79,7 @@ async def test_turns_queue_when_slots_are_full(monkeypatch):
     release = asyncio.Event()
 
     async def hold(user):
-        async with limiter.turn(user):
+        async with limiter.turn():
             await release.wait()
 
     first = asyncio.create_task(hold("alice"))
@@ -71,14 +94,13 @@ async def test_turns_queue_when_slots_are_full(monkeypatch):
     release.set()
     await first
     assert limiter.queue_position() == 0
-    assert limiter.refusal("bob", None) is None
 
 
 def test_hosted_chat_returns_429_while_a_turn_runs(monkeypatch, tmp_path):
     monkeypatch.setenv("DATASIGHT_HOSTED", "1")
     monkeypatch.setenv("DATASIGHT_PROJECTS", str(tmp_path))
     limiter = TurnLimiter()
-    limiter._active.add("alice")
+    assert limiter.admit("alice") is None
     monkeypatch.setattr(web_app, "_turn_limiter", limiter)
     with TestClient(web_app.app) as client:
         response = client.post(
@@ -89,3 +111,41 @@ def test_hosted_chat_returns_429_while_a_turn_runs(monkeypatch, tmp_path):
     web_app._user_states.clear()
     assert response.status_code == 429
     assert "already" in response.json()["error"]
+
+
+def test_hosted_summary_logs_its_cost_and_frees_the_turn(monkeypatch, project_dir):
+    from typing import cast
+
+    from datasight.llm import LLMClient, LLMResponse, TextBlock, Usage
+    from tests._llm_fakes import StreamFromCreate
+
+    class SummaryLLM(StreamFromCreate):
+        async def create_message(self, **kwargs):  # noqa: ARG002
+            return LLMResponse(
+                content=[TextBlock(text="Generation by fuel type.")],
+                stop_reason="end_turn",
+                usage=Usage(input_tokens=100, output_tokens=50),
+            )
+
+    monkeypatch.setenv("DATASIGHT_HOSTED", "1")
+    monkeypatch.setenv("DATASIGHT_PROJECTS", project_dir)
+    limiter = TurnLimiter()
+    monkeypatch.setattr(web_app, "_turn_limiter", limiter)
+    alice = {"X-Datasight-User": "alice"}
+    try:
+        with TestClient(web_app.app) as client:
+            client.post("/api/projects/load", headers=alice, json={"path": project_dir})
+            web_app._user_states["alice"].llm_client = cast(LLMClient, SummaryLLM())
+            response = client.get("/api/summarize", headers=alice)
+    finally:
+        for state in web_app._user_states.values():
+            state.clear_project()
+        web_app._user_states.clear()
+        for shared in web_app._shared_projects.values():
+            shared["sql_runner"].close()
+        web_app._shared_projects.clear()
+    assert "event: done" in response.text
+    assert limiter.admit("alice") is None  # the summary's turn was released
+    log = Path(project_dir, ".datasight", "query_log.jsonl").read_text(encoding="utf-8")
+    costs = [json.loads(line) for line in log.splitlines() if '"cost"' in line]
+    assert [(c["user"], c["user_question"]) for c in costs] == [("alice", "(dataset summary)")]

@@ -69,3 +69,21 @@ describe("summarizeDataset", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
+
+describe("summarizeDataset when the hosted server refuses", () => {
+  it("shows the server's reason instead of an empty summary", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ error: "You have used today's LLM budget of $5.00." }), {
+        status: 429,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    await summarizeDataset();
+
+    expect(chatStore.messages).toEqual([
+      { type: "error", error: "You have used today's LLM budget of $5.00." },
+    ]);
+    expect(chatStore.isStreaming).toBe(false);
+  });
+});

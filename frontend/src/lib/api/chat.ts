@@ -74,6 +74,10 @@ interface ErrorData {
   error: string;
 }
 
+interface QueuedData {
+  position: number;
+}
+
 type SSEData =
   | ToolStartData
   | ToolResultData
@@ -83,6 +87,7 @@ type SSEData =
   | ProvenanceData
   | SuggestionsData
   | SqlConfirmData
+  | QueuedData
   | ErrorData;
 
 function isPlotlySpecRef(value: unknown): value is PlotlySpecRef {
@@ -280,12 +285,9 @@ function handleSSEEvent(eventType: SSEEventType, data: SSEData): void {
       // Visual feedback handled by the SqlConfirmDialog component
       break;
 
-    case "queued": {
-      // Hosted server at capacity: the question waits for a free slot.
-      const { position } = data as { position: number };
-      toastStore.show(`Server busy: your question is number ${position} in line.`);
+    case "queued":
+      showQueued(data as QueuedData);
       break;
-    }
 
     case "error": {
       const d = data as ErrorData;
@@ -293,6 +295,24 @@ function handleSSEEvent(eventType: SSEEventType, data: SSEData): void {
       break;
     }
   }
+}
+
+/** Hosted server at capacity: the turn waits for a free slot. */
+export function showQueued({ position }: QueuedData): void {
+  toastStore.show(`Server busy: your question is number ${position} in line.`);
+}
+
+/** Show a hosted-mode refusal (HTTP 429: a turn already running, per-minute
+ *  limit or daily budget) as a chat error; returns whether ``resp`` was one. */
+export async function showRefusal(resp: Response): Promise<boolean> {
+  if (resp.status !== 429) return false;
+  const detail = (await resp.json().catch(() => null)) as { error?: string } | null;
+  chatStore.messages = chatStore.messages.filter((m) => m.type !== "typing");
+  chatStore.pushMessage({
+    type: "error",
+    error: detail?.error ?? "Too many requests. Try again shortly.",
+  });
+  return true;
 }
 
 export interface SendMessageOptions {
@@ -338,14 +358,7 @@ export async function sendMessage(
       signal: controller.signal,
     });
 
-    if (resp.status === 429) {
-      // Hosted-mode limit (one question at a time, per-minute or daily budget).
-      const detail = (await resp.json().catch(() => null)) as { error?: string } | null;
-      chatStore.messages = chatStore.messages.filter((m) => m.type !== "typing");
-      chatStore.pushMessage({
-        type: "error",
-        error: detail?.error ?? "Too many requests. Try again shortly.",
-      });
+    if (await showRefusal(resp)) {
       chatStore.isStreaming = false;
       chatStore.abortController = null;
       return;

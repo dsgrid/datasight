@@ -6,7 +6,8 @@ Operator settings (environment variables):
   all users; further turns wait in line.
 - ``DATASIGHT_TURNS_PER_MINUTE`` (default 10): turns one user may start per minute.
 - ``DATASIGHT_MAX_COST_USD_PER_USER_PER_DAY`` (default: no limit): estimated LLM
-  cost one user may spend per UTC day, summed from the query log.
+  cost one user may spend per UTC day, summed from the query logs of every
+  project the caller names.
 
 Every user may also run only one turn at a time.
 
@@ -21,7 +22,7 @@ import json
 import os
 import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,29 +70,54 @@ class _CostTally:
         return self._costs.get((user, day), 0.0)
 
 
+# A reservation whose stream never started (the client left before the body
+# was sent) is released after this long.
+_STALE_RESERVATION_SECONDS = 30 * 60
+
+
 class TurnLimiter:
     def __init__(self) -> None:
-        self._active: set[str] = set()
+        self._active: dict[str, float] = {}  # user -> when their turn was admitted
         self._starts: dict[str, deque[float]] = {}
         self._tallies: dict[Path, _CostTally] = {}
         self._slots: asyncio.Semaphore | None = None
         self._waiting = 0
 
-    def refusal(self, user: str, query_log: Path | None) -> str | None:
-        """Why ``user`` may not start a turn now, or None if they may."""
-        if user in self._active:
+    def admit(self, user: str, query_logs: Iterable[Path] = ()) -> str | None:
+        """Reserve a turn for ``user``, or return why they may not start one.
+
+        Checking and reserving happen in one synchronous step, so two requests
+        can't both pass. Call :meth:`release` when an admitted turn ends.
+        """
+        refusal = self._refusal(user, query_logs)
+        if refusal is None:
+            now = time.monotonic()
+            self._active[user] = now
+            self._starts.setdefault(user, deque()).append(now)
+        return refusal
+
+    def release(self, user: str) -> None:
+        self._active.pop(user, None)
+
+    def _refusal(self, user: str, query_logs: Iterable[Path]) -> str | None:
+        now = time.monotonic()
+        admitted = self._active.get(user)
+        if admitted is not None and now - admitted < _STALE_RESERVATION_SECONDS:
             return "You already have a question running. Wait for it to finish."
         per_minute = _env_number("DATASIGHT_TURNS_PER_MINUTE", 10)
         starts = self._starts.setdefault(user, deque())
-        now = time.monotonic()
         while starts and now - starts[0] > 60:
             starts.popleft()
         if per_minute and len(starts) >= per_minute:
             return f"You can ask {per_minute:g} questions per minute. Try again shortly."
         budget = _env_number("DATASIGHT_MAX_COST_USD_PER_USER_PER_DAY", None)
-        if budget is not None and query_log is not None:
-            tally = self._tallies.setdefault(query_log, _CostTally())
-            if tally.cost(query_log, user, _today()) >= budget:
+        if budget is not None:
+            today = _today()
+            spent = sum(
+                self._tallies.setdefault(log, _CostTally()).cost(log, user, today)
+                for log in set(query_logs)
+            )
+            if spent >= budget:
                 return f"You have used today's LLM budget of ${budget:.2f}."
         return None
 
@@ -106,20 +132,15 @@ class TurnLimiter:
         return self._waiting + 1 if self._get_slots().locked() else 0
 
     @asynccontextmanager
-    async def turn(self, user: str) -> AsyncIterator[None]:
-        """Run one turn for ``user``, waiting for a free slot first."""
-        self._active.add(user)
-        self._starts.setdefault(user, deque()).append(time.monotonic())
+    async def turn(self) -> AsyncIterator[None]:
+        """Run one admitted turn, waiting for a free slot first."""
         slots = self._get_slots()
+        self._waiting += 1
         try:
-            self._waiting += 1
-            try:
-                await slots.acquire()
-            finally:
-                self._waiting -= 1
-            try:
-                yield
-            finally:
-                slots.release()
+            await slots.acquire()
         finally:
-            self._active.discard(user)
+            self._waiting -= 1
+        try:
+            yield
+        finally:
+            slots.release()
