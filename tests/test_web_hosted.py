@@ -113,6 +113,12 @@ def test_hosted_users_cannot_see_each_others_content(hosted):
         assert client.get("/api/conversations", headers=BOB).json()["conversations"] == []
         assert client.get("/api/conversations/s1", headers=BOB).status_code == 404
         assert client.post("/api/export/s1", headers=BOB, json={}).status_code == 404
+        # Saving against another user's session is refused before anything is written.
+        refused = client.post(
+            "/api/dashboard", headers=BOB, json={"items": [{"type": "note"}], "session_id": "s1"}
+        )
+        assert refused.status_code == 404
+        assert client.get("/api/dashboard", headers=BOB).json()["items"] == []
         chat = client.post("/api/chat", headers=BOB, json={"message": "hi", "session_id": "s1"})
         assert "not found" in chat.text
 

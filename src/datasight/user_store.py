@@ -93,6 +93,10 @@ class StoreError(Exception):
     """A project's user store cannot be opened or migrated."""
 
 
+class NotOwnerError(PermissionError):
+    """The content belongs to another user (or the store is a read-only view)."""
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -203,7 +207,7 @@ class _OwnedStore:
     def _writable_owner(self) -> str:
         if self.owner is None:
             msg = "This store is a read-only view across owners"
-            raise PermissionError(msg)
+            raise NotOwnerError(msg)
         return self.owner
 
     def _owner_clause(self) -> tuple[str, tuple[Any, ...]]:
@@ -231,7 +235,7 @@ class ConversationStore(_OwnedStore):
     def get(self, session_id: str) -> dict[str, Any]:
         """Return the conversation, or a new empty one, for ``session_id``.
 
-        Raises PermissionError if another owner has it.
+        Raises NotOwnerError if another owner has it.
         """
         if session_id not in self._cache:
             rows = self._db.query(
@@ -239,7 +243,7 @@ class ConversationStore(_OwnedStore):
             )
             if rows and self.owner is not None and rows[0]["owner"] != self.owner:
                 msg = f"Conversation {session_id} not found"
-                raise PermissionError(msg)
+                raise NotOwnerError(msg)
             loaded = (
                 json.loads(rows[0]["data"])
                 if rows
@@ -280,7 +284,7 @@ class ConversationStore(_OwnedStore):
         )
         if cursor.rowcount == 0:
             msg = f"Session {session_id} belongs to another user"
-            raise PermissionError(msg)
+            raise NotOwnerError(msg)
 
     def delete(self, session_id: str) -> None:
         owner = self._writable_owner()

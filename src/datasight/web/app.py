@@ -130,6 +130,7 @@ from datasight.user_store import (
     BookmarkStore,
     ConversationStore,
     DashboardStore,
+    NotOwnerError,
     ProjectDB,
     QueryLogStore,
     ReportStore,
@@ -194,8 +195,8 @@ app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
 app.middleware("http")(identity_middleware)
 
 
-@app.exception_handler(PermissionError)
-async def _not_yours(request: Request, exc: PermissionError) -> JSONResponse:
+@app.exception_handler(NotOwnerError)
+async def _not_yours(request: Request, exc: NotOwnerError) -> JSONResponse:
     """Another user's content: answer as if it doesn't exist."""
     return JSONResponse({"error": str(exc)}, status_code=404)
 
@@ -3779,17 +3780,20 @@ async def save_dashboard(request: Request, state: AppState = Depends(get_state))
     columns = body.get("columns")
     filters = body.get("filters")
     title = body.get("title")
-    result = await asyncio.to_thread(state.dashboard.save_all, items, columns, filters, title)
     session_id = body.get("session_id")
+    conv = None
     if session_id and state.conversations is not None:
+        # Load (and ownership-check) the session before saving anything.
         try:
             conv = await asyncio.to_thread(
                 state.conversations.get, validate_session_id(str(session_id))
             )
-            conv["dashboard"] = result
-            await state.save_session(str(session_id))
         except InvalidSessionIdError:
             pass
+    result = await asyncio.to_thread(state.dashboard.save_all, items, columns, filters, title)
+    if conv is not None:
+        conv["dashboard"] = result
+        await state.save_session(str(session_id))
     return result
 
 
