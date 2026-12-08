@@ -29,7 +29,9 @@ def _conversations(project_dir: str):
     from datasight.cli_helpers import open_cli_project_db
     from datasight.user_store import ConversationStore
 
-    return ConversationStore(open_cli_project_db(str(Path(project_dir).resolve())), None)
+    return ConversationStore(
+        open_cli_project_db(str(Path(project_dir).resolve()), read_only=True), None
+    )
 
 
 def _load_session(project_dir: str, session_id: str) -> dict[str, Any]:

@@ -225,3 +225,25 @@ def test_migration_skips_lists_with_unusable_ids(tmp_path, bookmarks, reason):
     migrate_legacy_json(root, owner="alice", skip_bad=True)
     assert ReportStore(_db(root), "alice").list_all()
     assert (root / ".datasight" / "bookmarks.json").exists()
+
+
+def test_read_only_open_creates_nothing(tmp_path):
+    db = open_project_db(tmp_path, auto_migrate_owner="me", read_only=True)
+    assert ConversationStore(db, None).list_all() == []
+    assert not (tmp_path / ".datasight").exists()
+
+
+def test_read_only_open_works_in_unwritable_directory(tmp_path):
+    db = open_project_db(tmp_path, auto_migrate_owner="me")
+    ReportStore(db, "me").add("SELECT 3", "visualize_data", "r")
+    db.close()
+    ds = tmp_path / ".datasight"
+    ds.chmod(0o555)
+    try:
+        ro = open_project_db(tmp_path, auto_migrate_owner="me", read_only=True)
+        assert len(ReportStore(ro, None).list_all()) == 1
+        ro.close()
+        result = CliRunner().invoke(cli, ["report", "list", "--project-dir", str(tmp_path)])
+        assert result.exit_code == 0, result.output
+    finally:
+        ds.chmod(0o755)

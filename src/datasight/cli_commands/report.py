@@ -57,7 +57,7 @@ def report_list(project_dir):
     from datasight.user_store import ReportStore
 
     project_dir = str(Path(project_dir).resolve())
-    store = ReportStore(open_cli_project_db(project_dir), None)
+    store = ReportStore(open_cli_project_db(project_dir, read_only=True), None)
     reports = store.list_all()
 
     if not reports:
@@ -135,7 +135,7 @@ def report_run(report_id, project_dir, output_format, chart_format, output_path)
     project_dir = str(Path(project_dir).resolve())
     settings, _ = cli.resolve_settings(project_dir)
 
-    store = ReportStore(open_cli_project_db(project_dir), None)
+    store = ReportStore(open_cli_project_db(project_dir, read_only=True), None)
     report_data = store.get(report_id)
     if report_data is None:
         click.echo(f"Report {report_id} not found.", err=True)

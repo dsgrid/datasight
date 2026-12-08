@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 import uuid
 from collections import OrderedDict
@@ -393,8 +394,8 @@ class AppState:
         self.llm_client = None
         self.model = ""
         self.llm_provider = ""
-        if self.db is not None:
-            self.db.close()
+        # Don't close: a chat turn may still be saving through it in a thread.
+        # The connection closes when the last reference goes away.
         self.db = None
         self.conversations = None
         self.bookmarks = None
@@ -826,30 +827,35 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
             msg = f"Database file not found: {db_path}"
             raise ProjectError(msg)
 
-    state.sql_dialect = settings.database.sql_dialect
+    # Open the user store before touching state, so a failure here leaves the
+    # project unloaded instead of loaded without persistence.
+    try:
+        project_db = open_project_db(
+            project_dir, auto_migrate_owner=None if is_hosted() else local_user()
+        )
+    except (StoreError, sqlite3.Error, OSError) as e:
+        msg = f"Failed to open {project_dir}/.datasight/datasight.db: {e}"
+        raise ProjectError(msg) from e
 
     try:
-        state.sql_runner = create_sql_runner_from_settings(
+        sql_runner = create_sql_runner_from_settings(
             settings.database,
             project_dir,
             sql_cache_max_bytes=settings.app.sql_cache_max_bytes,
         )
     except Exception as e:
+        project_db.close()
         logger.exception("Failed to create SQL runner")
         msg = f"Failed to connect to database: {e}"
         raise ProjectError(msg) from e
 
+    state.sql_dialect = settings.database.sql_dialect
+    state.sql_runner = sql_runner
+    state.db = project_db
     state.project_dir = project_dir
     if not is_hosted():
         add_recent_project(project_dir)
 
-    # Set up project-specific storage
-    try:
-        state.db = open_project_db(
-            project_dir, auto_migrate_owner=None if is_hosted() else local_user()
-        )
-    except StoreError as e:
-        raise ProjectError(str(e)) from e
     owner = local_user()
     state.conversations = ConversationStore(state.db, owner)
     state.bookmarks = BookmarkStore(state.db, owner)

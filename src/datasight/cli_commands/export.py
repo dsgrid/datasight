@@ -103,7 +103,7 @@ def export(  # noqa: C901
     from datasight.cli_helpers import open_cli_project_db
     from datasight.user_store import ConversationStore
 
-    conversations = ConversationStore(open_cli_project_db(project_dir), None)
+    conversations = ConversationStore(open_cli_project_db(project_dir, read_only=True), None)
 
     if list_sessions or session_id == "list":
         sessions = [

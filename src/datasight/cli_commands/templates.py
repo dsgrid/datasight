@@ -43,7 +43,7 @@ def _load_project_dashboard(project_dir: str, owner: str | None = None) -> dict[
     from datasight.web.hosted import local_user
 
     owner = owner or local_user()
-    db = open_cli_project_db(str(Path(project_dir).resolve()))
+    db = open_cli_project_db(str(Path(project_dir).resolve()), read_only=True)
     dashboard = DashboardStore(db, owner).get_all()
     if not dashboard["items"]:
         msg = f"No dashboard found for {owner}. Build a dashboard in the web UI first."

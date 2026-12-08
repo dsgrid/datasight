@@ -67,12 +67,16 @@ def resolve_db_path(settings: Settings, project_dir: str) -> str:
     return join_project_path(project_dir, settings.database.path)
 
 
-def open_cli_project_db(project_dir: str):
+def open_cli_project_db(project_dir: str, *, read_only: bool = False):
     """Open a project's user store for a CLI command, importing legacy JSON files first.
 
     Outside hosted mode, legacy files are imported under the local user. In
     hosted mode the command fails with the ``datasight migrate`` command to run.
+    Commands that only read pass ``read_only`` so they work on projects the
+    caller can't write to, and don't create a database where there is none.
     """
+    import sqlite3
+
     import click
 
     from datasight.user_store import StoreError, open_project_db
@@ -80,7 +84,12 @@ def open_cli_project_db(project_dir: str):
 
     try:
         return open_project_db(
-            project_dir, auto_migrate_owner=None if is_hosted() else local_user()
+            project_dir,
+            auto_migrate_owner=None if is_hosted() else local_user(),
+            read_only=read_only,
         )
     except StoreError as e:
         raise click.ClickException(str(e)) from e
+    except (sqlite3.Error, OSError) as e:
+        msg = f"Cannot open {project_dir}/.datasight/datasight.db: {e}"
+        raise click.ClickException(msg) from e

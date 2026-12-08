@@ -98,16 +98,39 @@ def _dumps(data: Any) -> str:
     return json.dumps(sanitize_non_finite(data), allow_nan=False)
 
 
-class ProjectDB:
-    """One SQLite connection to a project's ``datasight.db``, shared by threads."""
+def _connect_read_only(path: Path) -> sqlite3.Connection:
+    """Open ``path`` without writing to it or its directory.
 
-    def __init__(self, path: str | Path) -> None:
+    A WAL database needs a ``-shm`` file, which SQLite can't create in a
+    directory the caller can't write to. Then fall back to ``immutable=1``,
+    which skips locking and can miss writes not yet checkpointed by another
+    process; acceptable for listing.
+    """
+    uri = path.resolve().as_uri()
+    try:
+        conn = sqlite3.connect(f"{uri}?mode=ro", uri=True, check_same_thread=False)
+        conn.execute("PRAGMA user_version").fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        return sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True, check_same_thread=False)
+
+
+class ProjectDB:
+    """One SQLite connection to a project's ``datasight.db``, shared by threads.
+
+    ``read_only`` opens an existing database without creating or changing it.
+    """
+
+    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        if read_only:
+            self._conn = _connect_read_only(self.path)
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(self.path, check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         version = self._conn.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
@@ -117,6 +140,8 @@ class ProjectDB:
                 f"supports up to {SCHEMA_VERSION}. Upgrade datasight."
             )
             raise StoreError(msg)
+        if read_only:
+            return
         with self._conn:
             self._conn.executescript(_SCHEMA)
             self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
@@ -423,12 +448,18 @@ def has_legacy_json(project_dir: str | Path) -> bool:
     return bool(_legacy_sources(Path(project_dir) / ".datasight"))
 
 
-def open_project_db(project_dir: str | Path, *, auto_migrate_owner: str | None) -> ProjectDB:
+def open_project_db(
+    project_dir: str | Path, *, auto_migrate_owner: str | None, read_only: bool = False
+) -> ProjectDB:
     """Open ``datasight.db``, first importing legacy JSON files if there are any.
 
     With ``auto_migrate_owner`` set, legacy files are imported under that owner.
     Without it (hosted mode), legacy files are an error: importing them under a
     service account would hide them from their real owner.
+
+    With ``read_only``, an existing database is opened without writing to it,
+    and a project with no database and no legacy files gets an empty in-memory
+    store instead of a new file. Legacy files are still migrated first.
     """
     if not db_path(project_dir).exists() and has_legacy_json(project_dir):
         if auto_migrate_owner is None:
@@ -441,6 +472,10 @@ def open_project_db(project_dir: str | Path, *, auto_migrate_owner: str | None) 
         logger.info(f"Migrated .datasight JSON files into {DB_NAME}: {report.summary()}")
         for path, error in report.bad_files:
             logger.warning(f"Left unreadable file in place: {path} ({error})")
+    if read_only:
+        if not db_path(project_dir).exists():
+            return ProjectDB(":memory:")
+        return ProjectDB(db_path(project_dir), read_only=True)
     return ProjectDB(db_path(project_dir))
 
 
