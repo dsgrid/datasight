@@ -119,7 +119,7 @@ Requires the `spark` extra: `pip install 'datasight[spark]'`.
 | `SCHEMA_INCLUDE_MAX_BYTES` | `20000` | Per-URL size cap for `[include:…](url)` directives inside the schema description. Set to `0` to skip include resolution entirely — useful when fetched pages push the prompt past a small-context model's token limit. |
 | `SCHEMA_INCLUDE_ALLOW_PRIVATE_HOSTS` | `false` | Opt-in switch that disables the SSRF guard on `[include:…](url)` directives, allowing fetches from `localhost`, private IP ranges, and `.internal`/`.local` hostnames. Leave off unless a project intentionally references an internal documentation server. |
 | `PORT` | `8084` | Web UI port |
-| `QUERY_LOG_PATH` | unset (log to `.datasight/datasight.db`) | Write the SQL query log to this JSONL file instead of the project database. Logging is always on for project sessions ([guide](../use/how-to/review-query-log.md)) |
+| `QUERY_LOG_PATH` | unset (log to `.datasight/datasight.db`) | Write the SQL query log to this JSONL file instead of the project database (ignored in hosted mode). Logging is always on for project sessions ([guide](../use/how-to/review-query-log.md)) |
 | `CLARIFY_SQL` | `true` | Ask clarifying questions for ambiguous queries ([guide](query-confidence-toggles.md)) |
 | `CONFIRM_SQL` | `false` | Require user approval before executing SQL ([guide](query-confidence-toggles.md)) |
 | `EXPLAIN_SQL` | `false` | Show plain-English SQL explanations ([guide](query-confidence-toggles.md)) |

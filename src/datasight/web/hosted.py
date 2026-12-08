@@ -16,6 +16,7 @@ from __future__ import annotations
 import getpass
 import os
 import re
+from contextvars import ContextVar
 from pathlib import Path
 
 from fastapi import Request
@@ -45,6 +46,11 @@ def is_hosted() -> bool:
 
 def user_header() -> str:
     return os.environ.get("DATASIGHT_USER_HEADER", "").strip() or DEFAULT_USER_HEADER
+
+
+# The caller of the request being handled. Set by identity_middleware; the
+# request's tasks and worker threads inherit it.
+_request_user: ContextVar[str | None] = ContextVar("datasight_request_user", default=None)
 
 
 def local_user() -> str:
@@ -77,6 +83,7 @@ async def identity_middleware(request: Request, call_next):
     """Set ``request.state.user``; in hosted mode, require it and refuse local-only routes."""
     if not is_hosted():
         request.state.user = local_user()
+        _request_user.set(request.state.user)
         return await call_next(request)
 
     path = request.url.path
@@ -89,9 +96,25 @@ async def identity_middleware(request: Request, call_next):
     if _blocked(request.method, path):
         return JSONResponse({"error": "Not available in hosted mode"}, status_code=403)
     request.state.user = user
+    _request_user.set(user)
     return await call_next(request)
 
 
 def current_user(request: Request) -> str:
     """The caller, as set by :func:`identity_middleware`."""
     return getattr(request.state, "user", None) or local_user()
+
+
+def request_user() -> str:
+    """Owner of user content for the code running now.
+
+    In hosted mode this is the request's caller, and outside a request it is
+    an error, so content can't silently land under the server's account.
+    """
+    user = _request_user.get()
+    if user is not None:
+        return user
+    if is_hosted():
+        msg = "No user for this request"
+        raise PermissionError(msg)
+    return local_user()

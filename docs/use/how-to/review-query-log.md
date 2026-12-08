@@ -87,7 +87,8 @@ datasight log --project-dir ./my-project
 Set the `QUERY_LOG_PATH` environment variable to write entries to a JSONL
 file (one JSON object per line) instead of the project database.
 `datasight log` reads only the project database, so it does not show
-entries written to the file:
+entries written to the file. A hosted server ignores `QUERY_LOG_PATH`, so
+users never see each other's queries:
 
 ```bash
 QUERY_LOG_PATH=/var/log/datasight/queries.jsonl datasight run

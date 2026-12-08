@@ -143,6 +143,25 @@ def test_migrated_db_takes_directory_permissions(tmp_path):
     assert (root / ".datasight" / "datasight.db").stat().st_mode & 0o777 == 0o664
 
 
+def test_new_db_takes_directory_permissions(tmp_path):
+    (tmp_path / ".datasight").mkdir(mode=0o775)
+    (tmp_path / ".datasight").chmod(0o775)
+    _db(tmp_path).close()
+    assert (tmp_path / ".datasight" / "datasight.db").stat().st_mode & 0o777 == 0o664
+
+
+def test_current_db_opens_without_write_access(tmp_path):
+    _db(tmp_path).close()
+    path = tmp_path / ".datasight" / "datasight.db"
+    path.chmod(0o444)
+    try:
+        db = _db(tmp_path)  # another user who can only read it
+        assert ConversationStore(db, "bob").list_all() == []
+        db.close()
+    finally:
+        path.chmod(0o644)
+
+
 def test_migrate_command(tmp_path):
     root = _legacy_project(tmp_path)
     result = CliRunner().invoke(cli, ["migrate", "--project-dir", str(root), "--owner", "jdoe"])
@@ -159,9 +178,11 @@ def test_conversations_are_owned(tmp_path):
 
     bob = ConversationStore(db, "bob")
     assert bob.list_all() == []
-    assert bob.get("s1") == CONVERSATION  # readable
+    with pytest.raises(PermissionError, match="not found"):
+        bob.get("s1")
     with pytest.raises(PermissionError):
-        bob.save("s1")
+        bob.put("s1", {"title": "Mine now", "messages": [], "events": []})
+    assert ConversationStore(db, None).get("s1") == CONVERSATION  # admin view
     bob.delete("s1")
     bob.clear_all()
     assert alice.exists("s1")

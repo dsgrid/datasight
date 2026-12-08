@@ -143,8 +143,8 @@ from datasight.web.hosted import (
     identity_middleware,
     in_catalog,
     is_hosted,
-    local_user,
     project_catalog,
+    request_user,
 )
 from datasight.sql_validation import build_measure_rule_map, build_schema_map, validate_sql
 from datasight.tidy import _detect_period_groups, analyze_tidy_patterns
@@ -192,6 +192,12 @@ _STATIC_DIR = _BASE_DIR / "static"
 
 app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
 app.middleware("http")(identity_middleware)
+
+
+@app.exception_handler(PermissionError)
+async def _not_yours(request: Request, exc: PermissionError) -> JSONResponse:
+    """Another user's content: answer as if it doesn't exist."""
+    return JSONResponse({"error": str(exc)}, status_code=404)
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +331,22 @@ def _normalize_dashboard_filter_values(values: list[Any], limit: int) -> list[An
 # ---------------------------------------------------------------------------
 
 
+class _UserStores:
+    """One user's stores in the loaded project."""
+
+    def __init__(self, db: ProjectDB, owner: str, query_log_path: str | None) -> None:
+        self.db = db
+        self.conversations = ConversationStore(db, owner)
+        self.bookmarks = BookmarkStore(db, owner)
+        self.dashboard = DashboardStore(db, owner)
+        self.reports = ReportStore(db, owner)
+        self.query_logger = (
+            QueryLogger(path=query_log_path)
+            if query_log_path
+            else QueryLogger(store=QueryLogStore(db, owner))
+        )
+
+
 class AppState:
     """Runtime state for the datasight web application."""
 
@@ -335,13 +357,12 @@ class AppState:
         self.model: str = "claude-haiku-5-5"
         self.llm_provider: str = "anthropic"
         self.db: ProjectDB | None = None
-        self.conversations: ConversationStore | None = None
-        self.bookmarks: BookmarkStore | None = None
-        self.dashboard: DashboardStore | None = None
-        self.reports: ReportStore | None = None
+        # Each user's stores, so every read and write is scoped to request_user().
+        self._user_stores: dict[str, _UserStores] = {}
+        # QUERY_LOG_PATH: one JSONL file for all users, local mode only.
+        self.query_log_path: str | None = None
         self.schema_info: list[dict[str, Any]] = []
         self.example_queries_list: list[dict[str, str]] = []
-        self.query_logger: QueryLogger | None = None
         self.confirm_sql: bool = False
         self.explain_sql: bool = False
         self.clarify_sql: bool = True
@@ -398,11 +419,8 @@ class AppState:
         # Don't close: a chat turn may still be saving through it in a thread.
         # The connection closes when the last reference goes away.
         self.db = None
-        self.conversations = None
-        self.bookmarks = None
-        self.dashboard = None
-        self.reports = None
-        self.query_logger = None
+        self._user_stores = {}
+        self.query_log_path = None
         self._response_cache.clear()
         self._insight_cache.clear()
         self.time_series_configs = []
@@ -412,6 +430,42 @@ class AppState:
         self._ephemeral_messages = {}
         self._session_locks.clear()
         self.pre_tidy_schema = None
+
+    def _stores(self) -> _UserStores | None:
+        """The current user's stores, or None with no project (or an explore session)."""
+        db = self.db
+        if db is None:
+            return None
+        owner = request_user()
+        stores = self._user_stores.get(owner)
+        if stores is None or stores.db is not db:
+            stores = self._user_stores[owner] = _UserStores(db, owner, self.query_log_path)
+        return stores
+
+    @property
+    def conversations(self) -> ConversationStore | None:
+        stores = self._stores()
+        return stores.conversations if stores else None
+
+    @property
+    def bookmarks(self) -> BookmarkStore | None:
+        stores = self._stores()
+        return stores.bookmarks if stores else None
+
+    @property
+    def dashboard(self) -> DashboardStore | None:
+        stores = self._stores()
+        return stores.dashboard if stores else None
+
+    @property
+    def reports(self) -> ReportStore | None:
+        stores = self._stores()
+        return stores.reports if stores else None
+
+    @property
+    def query_logger(self) -> QueryLogger | None:
+        stores = self._stores()
+        return stores.query_logger if stores else None
 
     def rebuild_system_prompt(self) -> None:
         """Rebuild the system prompt after settings change."""
@@ -444,8 +498,9 @@ class AppState:
 
     @staticmethod
     def _cache_key(question: str) -> str:
+        # Per user: a cached answer replays into the asker's conversation.
         normalized = " ".join(question.lower().split())
-        return hashlib.sha256(normalized.encode()).hexdigest()
+        return hashlib.sha256(f"{request_user()}\0{normalized}".encode()).hexdigest()
 
     def cache_get(self, question: str) -> dict[str, Any] | None:
         key = self._cache_key(question)
@@ -855,12 +910,6 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     if not is_hosted():
         add_recent_project(project_dir)
 
-    owner = local_user()
-    state.conversations = ConversationStore(state.db, owner)
-    state.bookmarks = BookmarkStore(state.db, owner)
-    state.dashboard = DashboardStore(state.db, owner)
-    state.reports = ReportStore(state.db, owner)
-
     # Load settings
     state.confirm_sql = settings.app.confirm_sql
     state.explain_sql = settings.app.explain_sql
@@ -872,12 +921,8 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     state.max_cost_usd_per_turn = settings.app.max_cost_usd_per_turn
     state.output_token_limit = settings.app.max_output_tokens
 
-    log_path = os.environ.get("QUERY_LOG_PATH")
-    state.query_logger = (
-        QueryLogger(path=log_path)
-        if log_path
-        else QueryLogger(store=QueryLogStore(state.db, owner))
-    )
+    # A shared file would show every user's queries in /api/query-log.
+    state.query_log_path = None if is_hosted() else os.environ.get("QUERY_LOG_PATH") or None
 
     # Load schema and introspect database
     user_desc = load_schema_description(os.environ.get("SCHEMA_DESCRIPTION_PATH"), project_dir)
@@ -1506,6 +1551,7 @@ async def _handle_sql_confirmation(
     request_id = uuid.uuid4().hex[:12]
     confirm_event = asyncio.Event()
     state.pending_confirms[request_id] = {
+        "owner": request_user(),
         "event": confirm_event,
         "action": None,
         "sql": None,
@@ -1983,10 +2029,6 @@ async def _explore_files(request: Request, state: AppState) -> dict[str, Any]:
         state.rebuild_system_prompt()
 
         # Set up ephemeral storage (in-memory only)
-        state.conversations = None
-        state.bookmarks = None
-        state.dashboard = None
-        state.query_logger = None
         state.example_queries_list = []
 
         logger.info(f"Created ephemeral session with {len(tables_info)} tables")
@@ -4271,7 +4313,7 @@ async def sql_confirm(request_id: str, request: Request, state: AppState = Depen
     edited_sql = body.get("sql")
 
     pending = state.pending_confirms.get(request_id)
-    if not pending:
+    if not pending or pending["owner"] != request_user():
         return {"error": "No pending confirmation with that ID"}
 
     pending["action"] = action

@@ -1415,18 +1415,17 @@ def test_run_report_returns_plotly_spec(monkeypatch):
             },
         )()
 
-    original_reports = web_app._state.reports
     original_runner = web_app._state.sql_runner
+    stub_reports = _typed_stub(StubReports())
 
     monkeypatch.setattr(web_app, "execute_tool", fake_execute_tool)
-    web_app._state.reports = _typed_stub(StubReports())
+    monkeypatch.setattr(web_app.AppState, "reports", property(lambda self: stub_reports))
     web_app._state.sql_runner = _typed_stub(StubRunner())
 
     try:
         with TestClient(web_app.app) as client:
             response = client.post("/api/reports/1/run")
     finally:
-        web_app._state.reports = original_reports
         web_app._state.sql_runner = original_runner
 
     assert response.status_code == 200
@@ -1458,7 +1457,7 @@ def test_sql_execute_returns_error_for_empty_sql():
     assert body["row_count"] == 0
 
 
-def test_sql_execute_runs_query_and_returns_html():
+def test_sql_execute_runs_query_and_returns_html(monkeypatch):
     """Successful execution should return row_count, elapsed, and rendered HTML."""
 
     class StubRunner:
@@ -1467,11 +1466,9 @@ def test_sql_execute_runs_query_and_returns_html():
 
     original_project_loaded = web_app._state.project_loaded
     original_sql_runner = web_app._state.sql_runner
-    original_query_logger = web_app._state.query_logger
-
     web_app._state.project_loaded = True
     web_app._state.sql_runner = _typed_stub(StubRunner())
-    web_app._state.query_logger = None
+    monkeypatch.setattr(web_app.AppState, "query_logger", property(lambda self: None))
 
     try:
         with TestClient(web_app.app) as client:
@@ -1482,7 +1479,6 @@ def test_sql_execute_runs_query_and_returns_html():
     finally:
         web_app._state.project_loaded = original_project_loaded
         web_app._state.sql_runner = original_sql_runner
-        web_app._state.query_logger = original_query_logger
 
     assert response.status_code == 200
     body = response.json()

@@ -6,11 +6,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 import datasight.web.app as web_app
+from datasight.user_store import ConversationStore
 from datasight.web.hosted import valid_user
 
 from tests._env_helpers import scrub_datasight_env
 
 ALICE = {"X-Datasight-User": "alice"}
+BOB = {"X-Datasight-User": "bob"}
 
 
 @pytest.fixture(autouse=True)
@@ -87,6 +89,35 @@ def test_hosted_lists_catalog_and_loads_only_catalog_projects(hosted, tmp_path_f
 
         loaded = client.post("/api/projects/load", headers=ALICE, json={"path": hosted})
         assert loaded.json()["success"] is True
+
+
+def test_hosted_users_cannot_see_each_others_content(hosted):
+    with TestClient(web_app.app) as client:
+        assert client.post("/api/projects/load", headers=ALICE, json={"path": hosted}).json()[
+            "success"
+        ]
+        client.post("/api/bookmarks", headers=ALICE, json={"sql": "SELECT 1", "name": "mine"})
+        client.post("/api/dashboard", headers=ALICE, json={"items": [{"type": "note"}]})
+        db = web_app._state.db
+        assert db is not None
+        ConversationStore(db, "alice").put(
+            "s1", {"title": "Coal", "messages": [], "events": [{"event": "user_message"}]}
+        )
+
+        assert len(client.get("/api/bookmarks", headers=ALICE).json()["bookmarks"]) == 1
+        assert len(client.get("/api/conversations", headers=ALICE).json()["conversations"]) == 1
+        assert client.get("/api/conversations/s1", headers=ALICE).json()["title"] == "Coal"
+
+        assert client.get("/api/bookmarks", headers=BOB).json()["bookmarks"] == []
+        assert client.get("/api/dashboard", headers=BOB).json()["items"] == []
+        assert client.get("/api/conversations", headers=BOB).json()["conversations"] == []
+        assert client.get("/api/conversations/s1", headers=BOB).status_code == 404
+        assert client.post("/api/export/s1", headers=BOB, json={}).status_code == 404
+        chat = client.post("/api/chat", headers=BOB, json={"message": "hi", "session_id": "s1"})
+        assert "not found" in chat.text
+
+    assert ConversationStore(db, None).list_all()[0]["owner"] == "alice"
+    assert ConversationStore(db, "alice").get("s1")["events"] == [{"event": "user_message"}]
 
 
 def test_hosted_catalog_check_expands_home(hosted, monkeypatch):

@@ -147,7 +147,12 @@ class ProjectDB:
             self._conn = _connect_read_only(self.path)
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            is_new = str(self.path) != ":memory:" and not self.path.exists()
             self._conn = sqlite3.connect(self.path, check_same_thread=False)
+            if is_new:
+                # Before any write, so -wal and -shm get the same mode: everyone
+                # who can write the project directory can use the database.
+                self.path.chmod(stat.S_IMODE(self.path.parent.stat().st_mode) & 0o666)
             self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=5000")
@@ -159,7 +164,9 @@ class ProjectDB:
                 f"supports up to {SCHEMA_VERSION}. Upgrade datasight."
             )
             raise StoreError(msg)
-        if read_only:
+        # Only an older database is written here, so a user who can read
+        # but not write a current one can still open it.
+        if read_only or version == SCHEMA_VERSION:
             return
         with self._conn:
             self._conn.executescript(_SCHEMA)
@@ -222,9 +229,17 @@ class ConversationStore(_OwnedStore):
         return self.owner_of(session_id) is not None
 
     def get(self, session_id: str) -> dict[str, Any]:
-        """Return the conversation, or a new empty one, for ``session_id``."""
+        """Return the conversation, or a new empty one, for ``session_id``.
+
+        Raises PermissionError if another owner has it.
+        """
         if session_id not in self._cache:
-            rows = self._db.query("SELECT data FROM conversations WHERE id = ?", (session_id,))
+            rows = self._db.query(
+                "SELECT owner, data FROM conversations WHERE id = ?", (session_id,)
+            )
+            if rows and self.owner is not None and rows[0]["owner"] != self.owner:
+                msg = f"Conversation {session_id} not found"
+                raise PermissionError(msg)
             loaded = (
                 json.loads(rows[0]["data"])
                 if rows
