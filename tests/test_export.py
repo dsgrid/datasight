@@ -10,6 +10,7 @@ from pathlib import Path
 
 import duckdb
 
+from tests._store_helpers import seed_conversation
 from datasight.export import (
     export_dashboard_html,
     export_session_bundle,
@@ -691,15 +692,13 @@ def test_cli_export_format_bundle_writes_zip_archive(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
     project_dir = tmp_path / "proj"
-    (project_dir / ".datasight" / "conversations").mkdir(parents=True)
+    project_dir.mkdir()
     db_path = project_dir / "data.duckdb"
     duckdb.connect(str(db_path)).close()
     (project_dir / ".env").write_text(f"DB_MODE=duckdb\nDB_PATH={db_path}\n")
 
     events, _ = _python_export_events()
-    (project_dir / ".datasight" / "conversations" / "abc123.json").write_text(
-        json.dumps({"title": "Live", "messages": [], "events": events})
-    )
+    seed_conversation(project_dir, "abc123", {"title": "Live", "messages": [], "events": events})
 
     out_path = tmp_path / "session.zip"
     runner = CliRunner()
@@ -734,9 +733,9 @@ def test_cli_export_bundle_rejects_empty_include(tmp_path):
     from datasight.cli import cli
 
     project_dir = tmp_path / "proj"
-    (project_dir / ".datasight" / "conversations").mkdir(parents=True)
-    (project_dir / ".datasight" / "conversations" / "abc123.json").write_text(
-        json.dumps({"title": "Live", "messages": [], "events": _make_events()})
+    project_dir.mkdir()
+    seed_conversation(
+        project_dir, "abc123", {"title": "Live", "messages": [], "events": _make_events()}
     )
 
     runner = CliRunner()
@@ -760,7 +759,6 @@ def test_cli_export_bundle_rejects_empty_include(tmp_path):
 def test_cli_export_format_py_writes_runnable_script(tmp_path, monkeypatch):
     """CLI: `datasight export <id> --format py` writes a parseable script
     whose DB_PATH points at the project's database."""
-    import json
     import re
 
     from click.testing import CliRunner
@@ -772,16 +770,14 @@ def test_cli_export_format_py_writes_runnable_script(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
     project_dir = tmp_path / "proj"
-    (project_dir / ".datasight" / "conversations").mkdir(parents=True)
+    project_dir.mkdir()
     db_path = project_dir / "data.duckdb"
     duckdb.connect(str(db_path)).close()
     # The settings loader reads .env from the project directory.
     (project_dir / ".env").write_text(f"DB_MODE=duckdb\nDB_PATH={db_path}\n")
 
     events, _ = _python_export_events()
-    (project_dir / ".datasight" / "conversations" / "abc123.json").write_text(
-        json.dumps({"title": "Live", "messages": [], "events": events})
-    )
+    seed_conversation(project_dir, "abc123", {"title": "Live", "messages": [], "events": events})
 
     out_path = tmp_path / "session.py"
     runner = CliRunner()

@@ -19,6 +19,7 @@ import os
 import shutil
 import tempfile
 import sqlite3
+import stat
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -26,7 +27,6 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from loguru import logger
 
 DB_NAME = "datasight.db"
 LEGACY_DIR_NAME = "legacy-json"
@@ -225,11 +225,13 @@ class ConversationStore(_OwnedStore):
         """Return the conversation, or a new empty one, for ``session_id``."""
         if session_id not in self._cache:
             rows = self._db.query("SELECT data FROM conversations WHERE id = ?", (session_id,))
-            self._cache[session_id] = (
+            loaded = (
                 json.loads(rows[0]["data"])
                 if rows
                 else {"title": "Untitled", "messages": [], "events": []}
             )
+            # setdefault: if two threads load at once, both get the same dict.
+            return self._cache.setdefault(session_id, loaded)
         return self._cache[session_id]
 
     def put(self, session_id: str, data: dict[str, Any]) -> None:
@@ -237,18 +239,28 @@ class ConversationStore(_OwnedStore):
         self._cache[session_id] = data
         self.save(session_id)
 
-    def save(self, session_id: str) -> None:
+    def replace(self, session_id: str, data: dict[str, Any]) -> None:
+        """Save ``data`` as ``session_id``, taking it over from whoever owns it.
+
+        One upsert, so a failure leaves the existing conversation intact.
+        """
+        self._cache[session_id] = data
+        self.save(session_id, take_over=True)
+
+    def save(self, session_id: str, *, take_over: bool = False) -> None:
         owner = self._writable_owner()
         data = self._cache.get(session_id)
         if not data:
             return
         now = _now()
         # The owner check is part of the upsert, so two first saves can't race.
+        update = "owner = excluded.owner, created_at = excluded.created_at, " if take_over else ""
+        where = "" if take_over else " WHERE conversations.owner = excluded.owner"
         cursor = self._db.execute(
             "INSERT INTO conversations (id, owner, title, data, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
-            "title = excluded.title, data = excluded.data, updated_at = excluded.updated_at "
-            "WHERE conversations.owner = excluded.owner",
+            f"VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET {update}"
+            "title = excluded.title, data = excluded.data, updated_at = excluded.updated_at"
+            + where,
             (session_id, owner, str(data.get("title") or ""), _dumps(data), now, now),
         )
         if cursor.rowcount == 0:
@@ -546,30 +558,24 @@ def has_legacy_json(project_dir: str | Path) -> bool:
     return bool(_legacy_sources(Path(project_dir) / ".datasight"))
 
 
-def open_project_db(
-    project_dir: str | Path, *, auto_migrate_owner: str | None, read_only: bool = False
-) -> ProjectDB:
-    """Open ``datasight.db``, first importing legacy JSON files if there are any.
+def open_project_db(project_dir: str | Path, *, read_only: bool = False) -> ProjectDB:
+    """Open ``datasight.db``.
 
-    With ``auto_migrate_owner`` set, legacy files are imported under that owner.
-    Without it (hosted mode), legacy files are an error: importing them under a
-    service account would hide them from their real owner.
+    A project that still has JSON files from an earlier datasight and no
+    database is an error: ``datasight migrate`` must import them first, so the
+    user chooses the owner and nothing writes to the project unasked.
 
     With ``read_only``, an existing database is opened without writing to it,
-    and a project with no database and no legacy files gets an empty in-memory
-    store instead of a new file. Legacy files are still migrated first.
+    and a project with no database gets an empty in-memory store instead of a
+    new file.
     """
     if not db_path(project_dir).exists() and has_legacy_json(project_dir):
-        if auto_migrate_owner is None:
-            msg = (
-                f"{project_dir} has user content in JSON files from an earlier datasight. "
-                f"Run 'datasight migrate --project-dir {project_dir} --owner <user>' first."
-            )
-            raise StoreError(msg)
-        report = migrate_legacy_json(project_dir, owner=auto_migrate_owner, skip_bad=True)
-        logger.info(f"Migrated .datasight JSON files into {DB_NAME}: {report.summary()}")
-        for path, error in report.bad_files:
-            logger.warning(f"Left unreadable file in place: {path} ({error})")
+        msg = (
+            f"{project_dir} has user content in JSON files from an earlier datasight. "
+            f"Run 'datasight migrate --project-dir {project_dir}' to import it "
+            "(add '--owner <user>' to assign it to someone other than you)."
+        )
+        raise StoreError(msg)
     if read_only:
         if not db_path(project_dir).exists():
             return ProjectDB(":memory:")
@@ -752,6 +758,10 @@ def _write_new_db(
     fd, tmp_name = tempfile.mkstemp(prefix=DB_NAME + ".", suffix=".tmp", dir=datasight_dir)
     os.close(fd)
     tmp = Path(tmp_name)
+    # mkstemp makes the file 0600; give it the directory's read/write bits
+    # (0755 -> 0644, a group-shared 0775 -> 0664) so other users can open it.
+    # SQLite gives the -wal and -shm files the same mode.
+    tmp.chmod(stat.S_IMODE(datasight_dir.stat().st_mode) & 0o666)
     now = _now()
     db = ProjectDB(tmp)
     try:

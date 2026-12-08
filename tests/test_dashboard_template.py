@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from tests._store_helpers import seed_dashboard
 from datasight import dashboard_template as dt
 from datasight.cli import cli
 from datasight.user_store import TemplateStore, open_project_db
@@ -24,15 +25,7 @@ def project(tmp_path):
 
 def _store(project_dir: Path) -> TemplateStore:
     """The current user's templates, as the CLI opens them."""
-    return TemplateStore(
-        open_project_db(project_dir, auto_migrate_owner=local_user()), local_user()
-    )
-
-
-def _write_dashboard(project_dir: Path, dashboard: dict) -> None:
-    dsdir = project_dir / ".datasight"
-    dsdir.mkdir(parents=True, exist_ok=True)
-    (dsdir / "dashboard.json").write_text(json.dumps(dashboard), encoding="utf-8")
+    return TemplateStore(open_project_db(project_dir), local_user())
 
 
 def _write_env(project_dir: Path, db_path: Path) -> None:
@@ -157,11 +150,10 @@ def test_load_template_migrates_v1_source_table(project):
         "columns": 2,
         "filters": [],
     }
-    # A template file from before the SQLite store is imported on first open.
-    template_dir = project / ".datasight" / "templates"
-    template_dir.mkdir(parents=True)
-    (template_dir / "legacy.json").write_text(json.dumps(legacy), encoding="utf-8")
-    loaded = dt.load_template("legacy", _store(project))
+    # A v1 template saved before required_tables existed is upgraded on load.
+    store = _store(project)
+    store.put("legacy", legacy)
+    loaded = dt.load_template("legacy", store)
     assert loaded["required_tables"] == ["generation_fuel"]
 
 
@@ -191,7 +183,7 @@ def test_list_templates_empty(project):
 
 
 def test_templates_are_per_owner(project, sample_dashboard):
-    db = open_project_db(project, auto_migrate_owner="alice")
+    db = open_project_db(project)
     dt.save_template(dt.build_template("gen", sample_dashboard), TemplateStore(db, "alice"))
     dt.save_template(dt.build_template("gen", sample_dashboard), TemplateStore(db, "bob"))
     assert [e["owner"] for e in dt.list_templates(TemplateStore(db, None))] == ["alice", "bob"]
@@ -225,7 +217,7 @@ def test_load_template_missing(project):
 
 
 def test_cli_save_and_list(project, sample_dashboard):
-    _write_dashboard(project, sample_dashboard)
+    seed_dashboard(project, sample_dashboard)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -260,7 +252,7 @@ def test_cli_save_fails_without_dashboard(project):
 
 
 def test_cli_save_rejects_existing(project, sample_dashboard):
-    _write_dashboard(project, sample_dashboard)
+    seed_dashboard(project, sample_dashboard)
     runner = CliRunner()
     args = ["templates", "save", "dup", "--project-dir", str(project)]
     assert runner.invoke(cli, args).exit_code == 0
@@ -273,7 +265,7 @@ def test_cli_save_rejects_existing(project, sample_dashboard):
 
 
 def test_cli_save_accepts_explicit_tables(project):
-    _write_dashboard(
+    seed_dashboard(
         project,
         {
             "items": [{"id": 1, "type": "note", "title": "hi"}],
@@ -302,7 +294,7 @@ def test_cli_save_accepts_explicit_tables(project):
 
 
 def test_cli_show_and_delete(project, sample_dashboard):
-    _write_dashboard(project, sample_dashboard)
+    seed_dashboard(project, sample_dashboard)
 
     runner = CliRunner()
     runner.invoke(cli, ["templates", "save", "showme", "--project-dir", str(project)])
@@ -771,7 +763,7 @@ async def test_apply_template_substitutes_variables(tmp_path, generation_parquet
 
 
 def test_cli_save_records_variables_and_rewrites_sql(project):
-    _write_dashboard(
+    seed_dashboard(
         project,
         {
             "items": [

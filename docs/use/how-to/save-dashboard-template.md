@@ -216,9 +216,9 @@ Templates are plain JSON. A minimal example:
 }
 ```
 
-`items`, `columns`, and `filters` share the shape of a project's
-`.datasight/dashboard.json`, so saving a template is effectively
-copying that file and tagging it with a name and required tables.
+`items`, `columns`, and `filters` share the shape of a project's saved
+dashboard, so saving a template is effectively copying the dashboard
+and tagging it with a name and required tables.
 
 Older v1 templates with a single `source_table` field are migrated
 on load — no re-save is required.

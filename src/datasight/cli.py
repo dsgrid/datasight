@@ -38,7 +38,7 @@ from datasight.query_log import QueryLogger
 from datasight.runner import is_s3_path
 from datasight.settings import Settings, load_global_env
 from datasight.user_store import QueryLogStore, StoreError, open_project_db
-from datasight.web.hosted import is_hosted, local_user
+from datasight.web.hosted import local_user
 
 
 # One-line log format that shows the module name but not the function or
@@ -115,7 +115,7 @@ def _ask_query_logger(project_dir: str):
     """The query logger for ``datasight ask``: ``QUERY_LOG_PATH``, else the project's store.
 
     Logging is best effort: an S3 project, or one whose store can't be opened
-    (a read-only directory, legacy files in hosted mode), drops the log.
+    (a read-only directory, legacy files not yet migrated), drops the log.
     """
     log_path = os.environ.get("QUERY_LOG_PATH")
     if log_path:
@@ -123,7 +123,7 @@ def _ask_query_logger(project_dir: str):
     if is_s3_path(project_dir):
         return QueryLogger(path=os.devnull)
     try:
-        db = open_project_db(project_dir, auto_migrate_owner=None if is_hosted() else local_user())
+        db = open_project_db(project_dir)
     except (StoreError, sqlite3.Error, OSError) as e:
         logger.warning(f"Query log disabled: {e}")
         return QueryLogger(path=os.devnull)

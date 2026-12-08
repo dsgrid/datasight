@@ -831,9 +831,7 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     # Open the user store before touching state, so a failure here leaves the
     # project unloaded instead of loaded without persistence.
     try:
-        project_db = open_project_db(
-            project_dir, auto_migrate_owner=None if is_hosted() else local_user()
-        )
+        project_db = open_project_db(project_dir)
     except (StoreError, sqlite3.Error, OSError) as e:
         msg = f"Failed to open {project_dir}/.datasight/datasight.db: {e}"
         raise ProjectError(msg) from e
@@ -1188,8 +1186,13 @@ async def generate_chat_response(  # noqa: C901
         msg = "LLM not configured. Open Settings to add your API key."
         raise ConfigurationError(msg)
 
+    # Load the conversation off the event loop; get_session_messages then hits the cache.
+    conv = (
+        await asyncio.to_thread(state.conversations.get, session_id)
+        if state.conversations
+        else None
+    )
     messages = state.get_session_messages(session_id)
-    conv = state.conversations.get(session_id) if state.conversations else None
     evt_log_pre = conv["events"] if conv else []
     if truncate_before_turn is not None:
         _truncate_session_at_turn(messages, evt_log_pre, truncate_before_turn)
@@ -1433,7 +1436,8 @@ async def generate_chat_response(  # noqa: C901
         provider=state.llm_provider,
     )
     if state.query_logger:
-        state.query_logger.log_cost(
+        await asyncio.to_thread(
+            state.query_logger.log_cost,
             session_id=session_id,
             user_question=message,
             api_calls=turn_end.api_calls,
@@ -2622,7 +2626,7 @@ async def get_query_log(n: int = 50, state: AppState = Depends(get_state)):
     """Return recent query log entries."""
     if state.query_logger is None:
         return {"entries": []}
-    return {"entries": state.query_logger.read_recent(n)}
+    return {"entries": await asyncio.to_thread(state.query_logger.read_recent, n)}
 
 
 @app.post("/api/sql-execute")
@@ -2642,7 +2646,8 @@ async def sql_execute(request: Request, state: AppState = Depends(get_state)):
     except Exception as e:
         elapsed = (time.perf_counter() - started) * 1000
         if state.query_logger is not None:
-            state.query_logger.log(
+            await asyncio.to_thread(
+                state.query_logger.log,
                 session_id=session_id,
                 user_question="(SQL editor)",
                 tool="sql_editor",
@@ -2653,7 +2658,8 @@ async def sql_execute(request: Request, state: AppState = Depends(get_state)):
         return {"html": None, "row_count": 0, "elapsed_ms": elapsed, "error": str(e)}
     elapsed = (time.perf_counter() - started) * 1000
     if state.query_logger is not None:
-        state.query_logger.log(
+        await asyncio.to_thread(
+            state.query_logger.log,
             session_id=session_id,
             user_question="(SQL editor)",
             tool="sql_editor",
@@ -3661,7 +3667,7 @@ async def list_bookmarks(state: AppState = Depends(get_state)):
     """Return all bookmarked queries."""
     if state.bookmarks is None:
         return {"bookmarks": []}
-    return {"bookmarks": state.bookmarks.list_all()}
+    return {"bookmarks": await asyncio.to_thread(state.bookmarks.list_all)}
 
 
 @app.post("/api/bookmarks")
@@ -3675,7 +3681,7 @@ async def add_bookmark(request: Request, state: AppState = Depends(get_state)):
     name = body.get("name", "").strip()
     if not sql:
         return {"error": "sql is required"}
-    bookmark = state.bookmarks.add(sql, tool, name)
+    bookmark = await asyncio.to_thread(state.bookmarks.add, sql, tool, name)
     return {"bookmark": bookmark}
 
 
@@ -3684,7 +3690,7 @@ async def remove_bookmark(bookmark_id: int, state: AppState = Depends(get_state)
     """Remove a bookmarked query."""
     if state.bookmarks is None:
         return {"ok": True}
-    state.bookmarks.delete(bookmark_id)
+    await asyncio.to_thread(state.bookmarks.delete, bookmark_id)
     return {"ok": True}
 
 
@@ -3693,7 +3699,7 @@ async def clear_bookmarks(state: AppState = Depends(get_state)):
     """Remove all bookmarks."""
     if state.bookmarks is None:
         return {"ok": True}
-    state.bookmarks.clear()
+    await asyncio.to_thread(state.bookmarks.clear)
     return {"ok": True}
 
 
@@ -3703,7 +3709,9 @@ async def get_dashboard(request: Request, state: AppState = Depends(get_state)):
     session_id = request.query_params.get("session_id")
     if session_id and state.conversations is not None:
         try:
-            conv = state.conversations.get(validate_session_id(session_id))
+            conv = await asyncio.to_thread(
+                state.conversations.get, validate_session_id(session_id)
+            )
         except InvalidSessionIdError:
             return _empty_dashboard()
         dashboard = conv.get("dashboard")
@@ -3716,7 +3724,7 @@ async def get_dashboard(request: Request, state: AppState = Depends(get_state)):
             }
     if state.dashboard is None:
         return _empty_dashboard()
-    return state.dashboard.get_all()
+    return await asyncio.to_thread(state.dashboard.get_all)
 
 
 @app.post("/api/dashboard")
@@ -3729,11 +3737,13 @@ async def save_dashboard(request: Request, state: AppState = Depends(get_state))
     columns = body.get("columns")
     filters = body.get("filters")
     title = body.get("title")
-    result = state.dashboard.save_all(items, columns, filters, title)
+    result = await asyncio.to_thread(state.dashboard.save_all, items, columns, filters, title)
     session_id = body.get("session_id")
     if session_id and state.conversations is not None:
         try:
-            conv = state.conversations.get(validate_session_id(str(session_id)))
+            conv = await asyncio.to_thread(
+                state.conversations.get, validate_session_id(str(session_id))
+            )
             conv["dashboard"] = result
             await state.save_session(str(session_id))
         except InvalidSessionIdError:
@@ -3746,7 +3756,7 @@ async def clear_dashboard(state: AppState = Depends(get_state)):
     """Clear all dashboard items."""
     if state.dashboard is None:
         return {"ok": True}
-    state.dashboard.clear()
+    await asyncio.to_thread(state.dashboard.clear)
     return {"ok": True}
 
 
@@ -3931,7 +3941,7 @@ async def list_reports(state: AppState = Depends(get_state)):
     """Return all saved reports."""
     if state.reports is None:
         return {"reports": []}
-    return {"reports": state.reports.list_all()}
+    return {"reports": await asyncio.to_thread(state.reports.list_all)}
 
 
 @app.post("/api/reports")
@@ -3946,7 +3956,7 @@ async def add_report(request: Request, state: AppState = Depends(get_state)):
     plotly_spec = body.get("plotly_spec")
     if not sql:
         return {"error": "sql is required"}
-    report = state.reports.add(sql, tool, name, plotly_spec)
+    report = await asyncio.to_thread(state.reports.add, sql, tool, name, plotly_spec)
     return {"report": report}
 
 
@@ -3970,7 +3980,7 @@ async def update_report(  # noqa: C901
         fields["plotly_spec"] = body["plotly_spec"]
     if not fields:
         return {"ok": False, "error": "No fields to update"}
-    report = state.reports.get(report_id)
+    report = await asyncio.to_thread(state.reports.get, report_id)
     if report and report["tool"] == "visualize_map":
         # A map runs its layers' SQL; the report's own SQL is only a display copy.
         if "plotly_spec" in fields:
@@ -3980,7 +3990,7 @@ async def update_report(  # noqa: C901
                 return {"ok": False, "error": "A map needs at least one layer with SQL"}
         elif "sql" in fields:
             return {"ok": False, "error": "Edit a map's SQL in its layers"}
-    updated = state.reports.update(report_id, fields)
+    updated = await asyncio.to_thread(state.reports.update, report_id, fields)
     if updated is None:
         return {"ok": False, "error": "Report not found"}
     return {"ok": True, "report": updated}
@@ -3991,7 +4001,7 @@ async def remove_report(report_id: int, state: AppState = Depends(get_state)):
     """Remove a saved report."""
     if state.reports is None:
         return {"ok": True}
-    state.reports.delete(report_id)
+    await asyncio.to_thread(state.reports.delete, report_id)
     return {"ok": True}
 
 
@@ -4000,7 +4010,7 @@ async def clear_reports(state: AppState = Depends(get_state)):
     """Remove all saved reports."""
     if state.reports is None:
         return {"ok": True}
-    state.reports.clear()
+    await asyncio.to_thread(state.reports.clear)
     return {"ok": True}
 
 
@@ -4009,7 +4019,7 @@ async def run_report(report_id: int, state: AppState = Depends(get_state)):
     """Re-execute a saved report against fresh data."""
     if state.reports is None:
         return {"ok": False, "error": "No project loaded"}
-    report = state.reports.get(report_id)
+    report = await asyncio.to_thread(state.reports.get, report_id)
     if report is None:
         return {"ok": False, "error": "Report not found"}
     if state.sql_runner is None:
@@ -4276,7 +4286,7 @@ async def clear_conversations(state: AppState = Depends(get_state)):
     """Remove all conversations."""
     if state.conversations is None:
         return {"ok": True}
-    state.conversations.clear_all()
+    await asyncio.to_thread(state.conversations.clear_all)
     return {"ok": True}
 
 
@@ -4285,7 +4295,7 @@ async def list_conversations(state: AppState = Depends(get_state)):
     """Return a list of all conversations with titles."""
     if state.conversations is None:
         return {"conversations": []}
-    return {"conversations": list(reversed(state.conversations.list_all()))}
+    return {"conversations": list(reversed(await asyncio.to_thread(state.conversations.list_all)))}
 
 
 @app.get("/api/conversations/{session_id}")
@@ -4295,7 +4305,7 @@ async def get_conversation(session_id: str, state: AppState = Depends(get_state)
         return SafeJSONResponse(
             {"events": [], "title": "Untitled", "dashboard": _empty_dashboard()}
         )
-    data = state.conversations.get(session_id)
+    data = await asyncio.to_thread(state.conversations.get, session_id)
     dashboard = data.get("dashboard")
     if not isinstance(dashboard, dict):
         dashboard = _empty_dashboard()
@@ -4318,7 +4328,7 @@ async def get_conversation_plotly_spec(
     validate_session_id(session_id)
     if state.conversations is None:
         return SafeJSONResponse({"plotly_spec": None})
-    data = state.conversations.get(session_id)
+    data = await asyncio.to_thread(state.conversations.get, session_id)
     events = data.get("events", [])
     if event_index < 0 or event_index >= len(events):
         return SafeJSONResponse({"plotly_spec": None})
@@ -4398,7 +4408,7 @@ async def clear_session(request: Request, state: AppState = Depends(get_state)):
     session_id = body.get("session_id", "default")
     if state.conversations is None:
         return {"ok": True}
-    state.conversations.delete(session_id)
+    await asyncio.to_thread(state.conversations.delete, session_id)
     return {"ok": True}
 
 
@@ -4429,7 +4439,7 @@ async def export_session(session_id: str, request: Request, state: AppState = De
             return HTMLResponse(content="<p>No conversation data available.</p>", status_code=200)
         return PlainTextResponse(content="No conversation data available.", status_code=404)
 
-    data = state.conversations.get(session_id)
+    data = await asyncio.to_thread(state.conversations.get, session_id)
     events = data.get("events", [])
     title = data.get("title", "datasight session")
 
@@ -4481,7 +4491,7 @@ async def export_session(session_id: str, request: Request, state: AppState = De
                 if state.sql_runner is None or state.conversations is None:
                     return PlainTextResponse(content="SQL runner not initialized", status_code=400)
                 # The project may have changed while waiting for the lock.
-                data = state.conversations.get(session_id)
+                data = await asyncio.to_thread(state.conversations.get, session_id)
                 async with uncached_read_only(state.sql_runner) as runner:
                     html = await export_session_interactive(
                         list(data.get("events", [])),

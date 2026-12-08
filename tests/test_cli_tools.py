@@ -2028,7 +2028,7 @@ def test_build_cost_data_zero_elapsed_omits_rate_fields():
 
 
 def _project_query_log(project_dir: str) -> list[dict]:
-    db = open_project_db(project_dir, auto_migrate_owner=None, read_only=True)
+    db = open_project_db(project_dir, read_only=True)
     return QueryLogStore(db, None).recent(1000)
 
 

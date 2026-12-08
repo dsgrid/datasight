@@ -75,7 +75,7 @@ from datasight.cli_helpers import format_epilog
     "--project-dir",
     type=click.Path(exists=True),
     default=".",
-    help="Project directory containing .datasight/conversations/.",
+    help="Project directory containing .datasight/datasight.db.",
 )
 @click.option(
     "--exclude",

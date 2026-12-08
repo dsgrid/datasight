@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from tests._store_helpers import seed_conversation, seed_query_log
 from datasight.cli import cli
 
 # Env vars that leak across test isolation via load_dotenv (override=False).
@@ -471,8 +472,8 @@ def test_export_requires_session_id_without_list_sessions(tmp_path):
 
 def test_export_session_not_found(tmp_path):
     (tmp_path / ".env").write_text("LLM_PROVIDER=ollama\n", encoding="utf-8")
-    # Create the conv dir but no matching session
-    (tmp_path / ".datasight" / "conversations").mkdir(parents=True)
+    # A project with a session, but not the requested one
+    seed_conversation(tmp_path, "other", {"title": "T", "events": [], "messages": []})
     runner = CliRunner()
     result = runner.invoke(cli, ["export", "nonexistent", "--project-dir", str(tmp_path)])
     assert result.exit_code != 0
@@ -481,9 +482,6 @@ def test_export_session_not_found(tmp_path):
 
 def test_export_session_success(tmp_path):
     (tmp_path / ".env").write_text("LLM_PROVIDER=ollama\n", encoding="utf-8")
-    conv_dir = tmp_path / ".datasight" / "conversations"
-    conv_dir.mkdir(parents=True)
-    session_file = conv_dir / "sess1.json"
     session_data = {
         "title": "Test Session",
         "events": [
@@ -491,7 +489,7 @@ def test_export_session_success(tmp_path):
             {"event": "assistant_message", "data": {"message": "hi"}},
         ],
     }
-    session_file.write_text(json.dumps(session_data), encoding="utf-8")
+    seed_conversation(tmp_path, "sess1", session_data)
     output_path = tmp_path / "out.html"
     runner = CliRunner()
     result = runner.invoke(
@@ -511,16 +509,13 @@ def test_export_session_success(tmp_path):
 
 def test_export_list_sessions_shows_table(tmp_path):
     (tmp_path / ".env").write_text("LLM_PROVIDER=ollama\n", encoding="utf-8")
-    conv_dir = tmp_path / ".datasight" / "conversations"
-    conv_dir.mkdir(parents=True)
-    (conv_dir / "sess1.json").write_text(
-        json.dumps(
-            {
-                "title": "Session 1",
-                "events": [{"event": "user_message", "data": {"message": "hi"}}],
-            }
-        ),
-        encoding="utf-8",
+    seed_conversation(
+        tmp_path,
+        "sess1",
+        {
+            "title": "Session 1",
+            "events": [{"event": "user_message", "data": {"message": "hi"}}],
+        },
     )
     runner = CliRunner()
     result = runner.invoke(cli, ["export", "list", "--project-dir", str(tmp_path)])
@@ -530,11 +525,10 @@ def test_export_list_sessions_shows_table(tmp_path):
 
 def test_export_invalid_exclude(tmp_path):
     (tmp_path / ".env").write_text("LLM_PROVIDER=ollama\n", encoding="utf-8")
-    conv_dir = tmp_path / ".datasight" / "conversations"
-    conv_dir.mkdir(parents=True)
-    (conv_dir / "sess1.json").write_text(
-        json.dumps({"title": "T", "events": [{"event": "user_message", "data": {"m": "x"}}]}),
-        encoding="utf-8",
+    seed_conversation(
+        tmp_path,
+        "sess1",
+        {"title": "T", "events": [{"event": "user_message", "data": {"m": "x"}}]},
     )
     runner = CliRunner()
     result = runner.invoke(
@@ -547,9 +541,7 @@ def test_export_invalid_exclude(tmp_path):
 
 def test_export_empty_events(tmp_path):
     (tmp_path / ".env").write_text("LLM_PROVIDER=ollama\n", encoding="utf-8")
-    conv_dir = tmp_path / ".datasight" / "conversations"
-    conv_dir.mkdir(parents=True)
-    (conv_dir / "empty.json").write_text(json.dumps({"events": []}), encoding="utf-8")
+    seed_conversation(tmp_path, "empty", {"events": []})
     runner = CliRunner()
     result = runner.invoke(cli, ["export", "empty", "--project-dir", str(tmp_path)])
     assert result.exit_code != 0
@@ -569,10 +561,7 @@ def test_log_missing_file(tmp_path):
 
 
 def _write_query_log(tmp_path, entries):
-    log_path = tmp_path / ".datasight" / "query_log.jsonl"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
-    return log_path
+    seed_query_log(tmp_path, entries)
 
 
 def test_log_table_output(tmp_path):

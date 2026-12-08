@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 from click.testing import CliRunner
 
+from tests._store_helpers import seed_query_log, seed_reports
 from datasight.cli import cli
 from datasight.llm import TextBlock
 
@@ -655,15 +656,22 @@ def test_log_empty(tv_project):
 
 
 def test_log_with_entries(tv_project_isolated):
-    """Seed a query_log.jsonl then view it with `datasight log`."""
-    log_dir = Path(tv_project_isolated) / ".datasight"
-    log_dir.mkdir(exist_ok=True)
-    log_file = log_dir / "query_log.jsonl"
-    log_file.write_text(
-        '{"timestamp":"2024-01-01T00:00:00+00:00","session_id":"s1",'
-        '"user_question":"count","tool":"run_sql","sql":"SELECT 1",'
-        '"execution_time_ms":1.0,"row_count":1,"column_count":1,"error":null}\n',
-        encoding="utf-8",
+    """Seed the query log then view it with `datasight log`."""
+    seed_query_log(
+        tv_project_isolated,
+        [
+            {
+                "timestamp": "2024-01-01T00:00:00+00:00",
+                "session_id": "s1",
+                "user_question": "count",
+                "tool": "run_sql",
+                "sql": "SELECT 1",
+                "execution_time_ms": 1.0,
+                "row_count": 1,
+                "column_count": 1,
+                "error": None,
+            }
+        ],
     )
     runner = CliRunner()
     result = runner.invoke(cli, ["log", "--project-dir", tv_project_isolated])
@@ -709,8 +717,6 @@ def test_report_delete_missing(tv_project):
 
 def test_report_run_saved_report(tv_project_isolated):
     """Seed a saved report, then run it."""
-    datasight_dir = Path(tv_project_isolated) / ".datasight"
-    datasight_dir.mkdir(parents=True, exist_ok=True)
     reports = [
         {
             "id": 1,
@@ -719,7 +725,7 @@ def test_report_run_saved_report(tv_project_isolated):
             "sql": "SELECT state, COUNT(*) AS n FROM hourly_consumption GROUP BY state LIMIT 5",
         }
     ]
-    (datasight_dir / "reports.json").write_text(json.dumps(reports), encoding="utf-8")
+    seed_reports(tv_project_isolated, reports)
 
     runner = CliRunner()
     result = runner.invoke(cli, ["report", "list", "--project-dir", tv_project_isolated])

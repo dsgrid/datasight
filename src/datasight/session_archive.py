@@ -3,7 +3,7 @@
 A session archive is a zip file with this layout::
 
     manifest.json              # format/version/exported_at/session_id/title
-    session/conversation.json  # the .datasight/conversations/<id>.json file,
+    session/conversation.json  # the conversation's JSON from datasight.db,
                                # which already embeds the per-session dashboard
                                # under conversation["dashboard"]
 
@@ -272,9 +272,7 @@ def import_session_archive(
                 "Pass --overwrite to replace it."
             )
             raise ValueError(msg)
-        if current is not None:
-            ConversationStore(db, current).delete(target_session_id)
-        conversations.put(target_session_id, conversation)
+        conversations.replace(target_session_id, conversation)
     finally:
         db.close()
 

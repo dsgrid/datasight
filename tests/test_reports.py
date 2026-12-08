@@ -5,6 +5,7 @@ import json
 import pytest
 from click.testing import CliRunner
 
+from tests._store_helpers import seed_reports
 from datasight.cli import cli
 from datasight.user_store import ProjectDB, ReportStore
 
@@ -176,11 +177,7 @@ class TestReportStore:
 
 
 def _seed_reports(project_dir):
-    """Seed a reports.json with test data and return the path."""
-    from pathlib import Path
-
-    ds_dir = Path(project_dir) / ".datasight"
-    ds_dir.mkdir(exist_ok=True)
+    """Seed the project with three saved reports, IDs 1-3."""
     reports = [
         {
             "id": 1,
@@ -201,8 +198,7 @@ def _seed_reports(project_dir):
             "name": "recent orders",
         },
     ]
-    (ds_dir / "reports.json").write_text(json.dumps(reports), encoding="utf-8")
-    return ds_dir / "reports.json"
+    seed_reports(project_dir, reports)
 
 
 class TestReportListCLI:
@@ -233,13 +229,9 @@ class TestReportListCLI:
         assert "visualize_data" in result.output
 
     def test_list_truncates_long_sql(self, tmp_path):
-        from pathlib import Path
-
-        ds_dir = Path(str(tmp_path)) / ".datasight"
-        ds_dir.mkdir()
         long_sql = "SELECT " + ", ".join(f"col{i}" for i in range(50)) + " FROM big_table"
         reports = [{"id": 1, "sql": long_sql, "tool": "run_sql", "name": "long query"}]
-        (ds_dir / "reports.json").write_text(json.dumps(reports), encoding="utf-8")
+        seed_reports(tmp_path, reports)
 
         runner = CliRunner()
         result = runner.invoke(cli, ["report", "list", "--project-dir", str(tmp_path)])

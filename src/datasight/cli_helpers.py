@@ -21,7 +21,6 @@ import click
 
 from datasight.settings import Settings, load_global_env
 from datasight.user_store import ProjectDB, StoreError, open_project_db
-from datasight.web.hosted import is_hosted, local_user
 
 
 def format_epilog(text: str) -> str:
@@ -73,19 +72,14 @@ def resolve_db_path(settings: Settings, project_dir: str) -> str:
 
 
 def open_cli_project_db(project_dir: str, *, read_only: bool = False) -> ProjectDB:
-    """Open a project's user store for a CLI command, importing legacy JSON files first.
+    """Open a project's user store for a CLI command.
 
-    Outside hosted mode, legacy files are imported under the local user. In
-    hosted mode the command fails with the ``datasight migrate`` command to run.
-    Commands that only read pass ``read_only`` so they work on projects the
+    A project with legacy JSON files fails with the ``datasight migrate``
+    command to run. Commands that only read pass ``read_only`` so they work on projects the
     caller can't write to, and don't create a database where there is none.
     """
     try:
-        return open_project_db(
-            project_dir,
-            auto_migrate_owner=None if is_hosted() else local_user(),
-            read_only=read_only,
-        )
+        return open_project_db(project_dir, read_only=read_only)
     except StoreError as e:
         raise click.ClickException(str(e)) from e
     except (sqlite3.Error, OSError) as e:

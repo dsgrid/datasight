@@ -225,7 +225,7 @@ def export_session_html(
     ----------
     events:
         List of event dicts from a conversation (same format as stored
-        in ``.datasight/conversations/<id>.json``).
+        in ``.datasight/datasight.db``).
     title:
         Page title.
     exclude_indices:
@@ -591,7 +591,7 @@ def export_session_python(
     Parameters
     ----------
     events:
-        Event log from a session (same shape as stored in ``conversations/``).
+        Event log from a session (same shape as stored in ``datasight.db``).
     title:
         Used in the script's docstring for traceability.
     db_path:

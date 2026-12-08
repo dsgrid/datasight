@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from tests._store_helpers import seed_conversation, seed_dashboard
 from datasight.cli import cli
 from datasight.user_store import ConversationStore, DashboardStore, ProjectDB
 from datasight.web.hosted import local_user
@@ -152,10 +153,7 @@ def test_import_does_not_touch_active_dashboard_or_env(tmp_path: Path) -> None:
         "filters": [],
         "title": "My active dashboard",
     }
-    (target_dir / ".datasight").mkdir()
-    (target_dir / ".datasight" / "dashboard.json").write_text(
-        json.dumps(existing_dashboard), encoding="utf-8"
-    )
+    seed_dashboard(target_dir, existing_dashboard)
     existing_env = "DB_MODE=duckdb\nDB_PATH=database.duckdb\nANTHROPIC_API_KEY=secret\n"
     (target_dir / ".env").write_text(existing_env, encoding="utf-8")
 
@@ -173,9 +171,8 @@ def test_import_does_not_touch_active_dashboard_or_env(tmp_path: Path) -> None:
 def test_import_refuses_existing_session_without_overwrite(tmp_path: Path) -> None:
     project_dir = tmp_path / "project"
     project_dir.mkdir()
-    (project_dir / ".datasight" / "conversations").mkdir(parents=True)
-    (project_dir / ".datasight" / "conversations" / "fuel-review.json").write_text(
-        "{}", encoding="utf-8"
+    seed_conversation(
+        project_dir, "fuel-review", {"title": "Existing", "messages": [], "events": []}
     )
 
     archive = build_session_archive(
@@ -189,11 +186,7 @@ def test_import_refuses_existing_session_without_overwrite(tmp_path: Path) -> No
 def test_import_overwrite_replaces_existing_session(tmp_path: Path) -> None:
     project_dir = tmp_path / "project"
     project_dir.mkdir()
-    conv_dir = project_dir / ".datasight" / "conversations"
-    conv_dir.mkdir(parents=True)
-    (conv_dir / "fuel-review.json").write_text(
-        json.dumps({"title": "Old", "events": [], "messages": []}), encoding="utf-8"
-    )
+    seed_conversation(project_dir, "fuel-review", {"title": "Old", "events": [], "messages": []})
 
     archive = build_session_archive(
         session_id="fuel-review",
@@ -281,10 +274,7 @@ def test_validate_session_archive_id_rejects_dotted_ids() -> None:
 
 
 def _write_project(project_dir: Path, *, session_id: str) -> None:
-    conv_dir = project_dir / ".datasight" / "conversations"
-    conv_dir.mkdir(parents=True)
-    convo = _sample_conversation()
-    (conv_dir / f"{session_id}.json").write_text(json.dumps(convo), encoding="utf-8")
+    seed_conversation(project_dir, session_id, _sample_conversation())
 
 
 def test_cli_session_export_import_round_trip(tmp_path: Path) -> None:
@@ -339,7 +329,7 @@ def test_cli_session_export_defaults_filename_to_zip(tmp_path: Path) -> None:
         assert Path("fuel-review-with-a-long-id.zip").exists()
 
 
-def test_cli_session_list_leaves_unreadable_files_in_place(tmp_path: Path) -> None:
+def test_cli_session_list_requires_migrate(tmp_path: Path) -> None:
     project_dir = tmp_path / "project"
     conv_dir = project_dir / ".datasight" / "conversations"
     conv_dir.mkdir(parents=True)
@@ -353,11 +343,12 @@ def test_cli_session_list_leaves_unreadable_files_in_place(tmp_path: Path) -> No
 
     runner = CliRunner()
     result = runner.invoke(cli, ["session", "list", "--project-dir", str(project_dir)])
-    assert result.exit_code == 0, result.output
-    assert "valid" in result.output
-    # The readable file was migrated into the store; the broken one stays put.
+    # Only `datasight migrate` imports legacy files; listing touches nothing.
+    assert result.exit_code != 0
+    assert "datasight migrate" in result.output
     assert (conv_dir / "broken.json").exists()
-    assert not (conv_dir / "valid.json").exists()
+    assert (conv_dir / "valid.json").exists()
+    assert not (project_dir / ".datasight" / "datasight.db").exists()
 
 
 def test_cli_session_import_requires_overwrite_for_existing_session(tmp_path: Path) -> None:
@@ -370,9 +361,9 @@ def test_cli_session_import_requires_overwrite_for_existing_session(tmp_path: Pa
     archive_path = tmp_path / "fuel-review.zip"
     archive_path.write_bytes(archive)
 
-    existing_dir = project_dir / ".datasight" / "conversations"
-    existing_dir.mkdir(parents=True)
-    (existing_dir / "fuel-review.json").write_text("{}", encoding="utf-8")
+    seed_conversation(
+        project_dir, "fuel-review", {"title": "Existing", "messages": [], "events": []}
+    )
 
     runner = CliRunner()
     result = runner.invoke(

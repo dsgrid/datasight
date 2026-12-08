@@ -51,8 +51,8 @@ from datasight.grounding import DriftReport
 from datasight.llm import LLMClient, TextBlock
 
 # Pre-tidy schema snapshot: written by tidy apply, consumed by grounding
-# repair. Lives under ``.datasight/`` (same dir as conversations,
-# query_log.jsonl, etc.) so it survives server restarts and is
+# repair. Lives under ``.datasight/`` (same dir as ``datasight.db``)
+# so it survives server restarts and is
 # accessible to both the CLI and the web endpoint.
 SNAPSHOT_RELATIVE_PATH = Path(".datasight") / "grounding_snapshot.json"
 SNAPSHOT_SCHEMA_VERSION = 1

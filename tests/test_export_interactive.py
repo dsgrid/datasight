@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 from click.testing import CliRunner
 
+from tests._store_helpers import seed_conversation
 from datasight import export, templating
 from datasight.agent import _stable_category_color, resolve_plotly_spec
 from datasight.export import export_session_interactive
@@ -277,10 +278,8 @@ def test_is_read_only_query(sql, dialect, expected):
 def test_cli_interactive_export(project_dir, monkeypatch):
     from datasight.cli import cli
 
-    conversations = Path(project_dir) / ".datasight" / "conversations"
-    conversations.mkdir(parents=True)
-    (conversations / "s1.json").write_text(
-        json.dumps({"title": "T", "events": turn("SELECT COUNT(*) AS n FROM orders")})
+    seed_conversation(
+        project_dir, "s1", {"title": "T", "events": turn("SELECT COUNT(*) AS n FROM orders")}
     )
     out = Path(project_dir) / "out.html"
     args = ["export", "s1", "--format", "interactive", "--project-dir", project_dir]

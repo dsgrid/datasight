@@ -8,6 +8,7 @@ validation, and multi-turn conversations. Used by both the web UI
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -751,7 +752,7 @@ def _build_tool_meta(
     return meta
 
 
-def _log_query(
+async def _log_query(
     query_logger: QueryLogger | None,
     session_id: str,
     user_question: str,
@@ -760,10 +761,14 @@ def _log_query(
     execution_result: SqlExecutionResult,
     turn_id: str = "",
 ) -> None:
-    """Log a query execution if logger is available."""
+    """Log a query execution if logger is available.
+
+    Off the event loop: the log is a SQLite write that can wait on a lock.
+    """
     if not query_logger:
         return
-    query_logger.log(
+    await asyncio.to_thread(
+        query_logger.log,
         session_id=session_id,
         user_question=user_question,
         tool=tool,
@@ -797,7 +802,9 @@ async def _execute_run_sql(
         dialect,
         measure_rules=measure_rules,
     )
-    _log_query(query_logger, session_id, user_question, "run_sql", sql, result, turn_id=turn_id)
+    await _log_query(
+        query_logger, session_id, user_question, "run_sql", sql, result, turn_id=turn_id
+    )
     meta = _build_tool_meta("run_sql", sql, result, dialect=dialect, turn_id=turn_id)
 
     # Handle validation error
@@ -895,7 +902,7 @@ async def _execute_visualize_data(
         dialect,
         measure_rules=measure_rules,
     )
-    _log_query(
+    await _log_query(
         query_logger,
         session_id,
         user_question,
@@ -1023,7 +1030,7 @@ async def _execute_visualize_map(  # noqa: C901
         result = await execute_sql_with_validation(
             layer["sql"], run_sql, schema_map, dialect, measure_rules=measure_rules
         )
-        _log_query(
+        await _log_query(
             query_logger,
             session_id,
             user_question,

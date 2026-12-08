@@ -152,9 +152,9 @@ project directory. This is created automatically and should be added to
 | `.datasight/grounding_snapshot.json` | Schema snapshot written by `datasight tidy apply`. |
 
 Projects from earlier versions kept user content in JSON files under
-`.datasight/`. datasight imports them into `datasight.db` under your user
-name the first time it opens the project; `datasight migrate --owner`
-imports them under another name.
+`.datasight/`. datasight won't open such a project until you import them
+with `datasight migrate`, which assigns them to your user name, or to
+another name with `--owner`.
 
 ## Precedence
 

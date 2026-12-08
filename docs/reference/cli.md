@@ -1256,7 +1256,7 @@ datasight export [OPTIONS] [SESSION_ID]
 | `--max-rows-per-result` | Interactive-only: larger results stay static. Default: `1000000`. |
 | `--max-embed-mb` | Interactive-only: total embedded data; results past it stay static. Default: `50`. |
 | `--include` | Bundle-only: comma-separated artifacts to include. Choices: html,sql,python,csv,charts,metadata. Default: all. |
-| `--project-dir` | Project directory containing .datasight/conversations/. Default: `.`. |
+| `--project-dir` | Project directory containing .datasight/datasight.db. Default: `.`. |
 | `--exclude` | Comma-separated turn indices to exclude (0-based, each turn is a Q&A pair). |
 | `--list-sessions` | List available sessions and exit. |
 

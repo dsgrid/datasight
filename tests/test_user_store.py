@@ -125,12 +125,22 @@ def test_dry_run_writes_nothing(tmp_path):
     assert not (root / ".datasight" / "datasight.db").exists()
 
 
-def test_open_refuses_legacy_files_without_owner(tmp_path):
+def test_open_requires_migrate_command(tmp_path):
     root = _legacy_project(tmp_path)
-    with pytest.raises(StoreError, match="datasight migrate"):
-        open_project_db(root, auto_migrate_owner=None)
-    open_project_db(root, auto_migrate_owner="alice").close()
+    for read_only in (False, True):
+        with pytest.raises(StoreError, match="datasight migrate"):
+            open_project_db(root, read_only=read_only)
+    assert not (root / ".datasight" / "datasight.db").exists()
+    migrate_legacy_json(root, owner="alice")
+    open_project_db(root).close()
     assert ConversationStore(_db(root), "alice").exists("s1")
+
+
+def test_migrated_db_takes_directory_permissions(tmp_path):
+    root = _legacy_project(tmp_path)
+    (root / ".datasight").chmod(0o775)
+    migrate_legacy_json(root, owner="alice")
+    assert (root / ".datasight" / "datasight.db").stat().st_mode & 0o777 == 0o664
 
 
 def test_migrate_command(tmp_path):
@@ -250,19 +260,19 @@ def test_migration_skips_lists_with_unusable_ids(tmp_path, bookmarks, reason):
 
 
 def test_read_only_open_creates_nothing(tmp_path):
-    db = open_project_db(tmp_path, auto_migrate_owner="me", read_only=True)
+    db = open_project_db(tmp_path, read_only=True)
     assert ConversationStore(db, None).list_all() == []
     assert not (tmp_path / ".datasight").exists()
 
 
 def test_read_only_open_works_in_unwritable_directory(tmp_path):
-    db = open_project_db(tmp_path, auto_migrate_owner="me")
+    db = open_project_db(tmp_path)
     ReportStore(db, "me").add("SELECT 3", "visualize_data", "r")
     db.close()
     ds = tmp_path / ".datasight"
     ds.chmod(0o555)
     try:
-        ro = open_project_db(tmp_path, auto_migrate_owner="me", read_only=True)
+        ro = open_project_db(tmp_path, read_only=True)
         assert len(ReportStore(ro, None).list_all()) == 1
         ro.close()
         result = CliRunner().invoke(cli, ["report", "list", "--project-dir", str(tmp_path)])
@@ -279,3 +289,11 @@ def test_query_log_recent_is_per_owner_and_oldest_first(tmp_path):
     assert [e["sql"] for e in QueryLogStore(db, "alice").recent(2)] == ["SELECT 1", "SELECT 2"]
     assert len(QueryLogStore(db, None).recent()) == 4
     assert db.query("SELECT type FROM query_log WHERE owner = 'bob'")[0]["type"] == "cost"
+
+
+def test_replace_takes_over_another_owners_session(tmp_path):
+    db = _db(tmp_path)
+    ConversationStore(db, "alice").put("s1", {"title": "Old", "events": [], "messages": []})
+    ConversationStore(db, "bob").replace("s1", {"title": "New", "events": [], "messages": []})
+    assert ConversationStore(db, None).owner_of("s1") == "bob"
+    assert ConversationStore(_db(tmp_path), "bob").get("s1")["title"] == "New"
