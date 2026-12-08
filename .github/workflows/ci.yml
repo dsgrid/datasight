@@ -111,7 +111,7 @@ jobs:
           fail_ci_if_error: false
           verbose: true
 
-  lambda-image:
+  server-image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -125,26 +125,24 @@ jobs:
       - name: Build wheel
         run: uv build --wheel
 
-      - name: Build Lambda image
+      - name: Build server image
         run: |
           version=$(basename dist/datasight-*.whl | cut -d- -f2)
-          docker build -f docker/Dockerfile --build-arg VERSION="$version" -t datasight-lambda .
+          docker build -f docker/Dockerfile --build-arg VERSION="$version" -t datasight .
 
       - name: Smoke test the image
         run: |
-          docker run --rm --entrypoint datasight datasight-lambda --version
-          # The base image runs the Lambda Runtime Interface Emulator when started locally.
-          docker run -d --name lambda -p 9000:8080 -e AWS_DEFAULT_REGION=us-east-1 datasight-lambda
-          url=http://localhost:9000/2015-03-31/functions/function/invocations
-          event='{"project_dir": "s3://bucket/p", "command": "datasight run"}'
+          docker run --rm datasight datasight --version
+          docker run -d --name server -p 8084:8084 datasight
           for i in $(seq 1 30); do
-            response=$(curl -s -m 60 "$url" -d "$event" || true)
-            echo "$response" | grep -q '"exit_code": 2' && break
+            curl -sf http://localhost:8084/healthz && break
             sleep 2
           done
-          echo "$response"
-          docker rm -f lambda
-          echo "$response" | grep -q '"exit_code": 2'
+          status=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8084/api/project)
+          docker logs server
+          docker rm -f server
+          # Hosted mode refuses API requests without a user.
+          test "$status" = 401
 
   security:
     runs-on: ubuntu-latest

@@ -2029,6 +2029,12 @@ Be concise and helpful. Use markdown formatting.
     return _throttled_stream(state, generate)
 
 
+@app.get("/healthz")
+async def healthz():
+    """Liveness check for load balancers; outside /api/, so it needs no user."""
+    return {"ok": True}
+
+
 @app.get("/api/project")
 async def get_current_project(request: Request, state: AppState = Depends(get_state)):
     """Return current project info, or null if no project is loaded."""

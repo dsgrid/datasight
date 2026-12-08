@@ -103,6 +103,7 @@ def _duckdb_config() -> dict[str, Any]:
     config = {
         "threads": os.environ.get("DUCKDB_THREADS", "").strip(),
         "memory_limit": os.environ.get("DUCKDB_MEMORY_LIMIT", "").strip(),
+        "extension_directory": os.environ.get("DUCKDB_EXTENSION_DIRECTORY", "").strip(),
     }
     return {k: v for k, v in config.items() if v}
 
@@ -158,7 +159,7 @@ def connect_duckdb_s3() -> duckdb.DuckDBPyConnection:
     """Open an in-memory DuckDB connection that can read ``s3://`` paths.
 
     Credentials come from the standard AWS chain (environment variables,
-    profile, or an instance/Lambda role). ``DUCKDB_EXTENSION_DIRECTORY``
+    profile, or an instance or task role). ``DUCKDB_EXTENSION_DIRECTORY``
     points at preinstalled extensions on read-only filesystems.
 
     These always come from the server process, never from a project's .env:

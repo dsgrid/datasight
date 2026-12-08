@@ -232,7 +232,7 @@ datasight ask "Which fuel type had the most net generation in 2024?" \
 ```
 
 - Credentials come from the standard AWS chain: environment variables,
-  `AWS_PROFILE`, or an instance or Lambda role.
+  `AWS_PROFILE`, or an instance or task role.
 - Settings such as `LLM_PROVIDER` and API keys come from environment
   variables; a `.env` inside the S3 project is not read. `DB_PATH`
   (default `database.duckdb`) is resolved relative to the S3 project.
@@ -246,9 +246,6 @@ datasight ask "Which fuel type had the most net generation in 2024?" \
 `--format text` prints only the answer, without result tables.
 `--provenance-file run.json` also writes the question, answer, every SQL
 statement and token usage as JSON, while the answer still goes to stdout.
-
-To serve these questions from AWS Lambda, see
-[Run datasight on AWS Lambda](run-on-aws-lambda.md).
 
 ## Troubleshooting
 
