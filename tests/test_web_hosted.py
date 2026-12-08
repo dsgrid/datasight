@@ -13,12 +13,24 @@ from tests._env_helpers import scrub_datasight_env
 ALICE = {"X-Datasight-User": "alice"}
 
 
+def _drop_hosted_states():
+    for state in web_app._user_states.values():
+        state.clear_project()
+    for shared in web_app._shared_projects.values():
+        shared["sql_runner"].close()
+        shared["db"].close()
+    web_app._user_states.clear()
+    web_app._shared_projects.clear()
+
+
 @pytest.fixture(autouse=True)
 def _clean_state():
     scrub_datasight_env()
     web_app._state.clear_project()
+    _drop_hosted_states()
     yield
     web_app._state.clear_project()
+    _drop_hosted_states()
 
 
 @pytest.fixture()
@@ -127,3 +139,89 @@ def test_hosted_startup_does_not_auto_load_uncataloged_project(
 )
 def test_valid_user(name, ok):
     assert valid_user(name) is ok
+
+
+BOB = {"X-Datasight-User": "bob"}
+
+
+@pytest.fixture()
+def two_users(hosted):
+    with TestClient(web_app.app) as client:
+        for headers in (ALICE, BOB):
+            assert client.post(
+                "/api/projects/load", headers=headers, json={"path": hosted}
+            ).json()["success"]
+        yield client
+
+
+def test_users_get_separate_states_sharing_project_resources(hosted):
+    with TestClient(web_app.app) as client:
+        client.post("/api/projects/load", headers=ALICE, json={"path": hosted})
+        assert client.get("/api/project", headers=BOB).json()["loaded"] is False
+        client.post("/api/projects/load", headers=BOB, json={"path": hosted})
+        client.post("/api/settings", headers=ALICE, json={"explain_sql": True})
+        assert client.get("/api/settings", headers=BOB).json()["explain_sql"] is False
+    alice, bob = web_app._user_states["alice"], web_app._user_states["bob"]
+    assert alice.sql_runner is bob.sql_runner
+    assert alice.db is bob.db
+    assert alice.conversations is not bob.conversations
+
+
+def test_users_read_and_copy_each_others_content(two_users):
+    client = two_users
+    bookmark = client.post(
+        "/api/bookmarks", headers=ALICE, json={"sql": "SELECT 1", "name": "one"}
+    ).json()["bookmark"]
+    report = client.post("/api/reports", headers=ALICE, json={"sql": "SELECT 2"}).json()["report"]
+
+    assert client.get("/api/bookmarks", headers=BOB).json()["bookmarks"] == []
+    theirs = client.get("/api/bookmarks?owner=alice", headers=BOB).json()["bookmarks"]
+    assert [b["sql"] for b in theirs] == ["SELECT 1"]
+    assert client.get("/api/users", headers=BOB).json() == {"users": ["alice", "bob"], "me": "bob"}
+
+    # Bob cannot change Alice's content.
+    client.delete(f"/api/bookmarks/{bookmark['id']}", headers=BOB)
+    assert len(client.get("/api/bookmarks", headers=ALICE).json()["bookmarks"]) == 1
+    patched = client.patch(f"/api/reports/{report['id']}", headers=BOB, json={"name": "x"})
+    assert patched.json()["ok"] is False
+
+    # Bob can run Alice's report and copy her content into his own.
+    assert client.post(f"/api/reports/{report['id']}/run", headers=BOB).json()["ok"] is True
+    client.post(f"/api/bookmarks/{bookmark['id']}/copy", headers=BOB)
+    client.post(f"/api/reports/{report['id']}/copy", headers=BOB)
+    mine = client.get("/api/bookmarks", headers=BOB).json()["bookmarks"]
+    assert [(b["sql"], b["owner"]) for b in mine] == [("SELECT 1", "bob")]
+    assert len(client.get("/api/reports", headers=BOB).json()["reports"]) == 1
+
+
+def test_conversations_are_read_only_to_other_users(two_users):
+    client = two_users
+    alice = web_app._user_states["alice"].conversations
+    assert alice is not None
+    alice.put(
+        "s1",
+        {"title": "Coal", "messages": [], "events": [{"event": "user_message", "data": {}}]},
+    )
+
+    listed = client.get("/api/conversations?owner=alice", headers=BOB).json()["conversations"]
+    assert [c["session_id"] for c in listed] == ["s1"]
+    viewed = client.get("/api/conversations/s1", headers=BOB).json()
+    assert viewed["owner"] == "alice"
+    assert viewed["read_only"] is True
+    assert client.get("/api/conversations/s1", headers=ALICE).json()["read_only"] is False
+
+    reply = client.post("/api/chat", headers=BOB, json={"message": "more?", "session_id": "s1"})
+    assert "belongs to alice" in reply.text
+
+    copied = client.post("/api/conversations/s1/copy", headers=BOB).json()["session_id"]
+    assert client.get(f"/api/conversations/{copied}", headers=BOB).json()["read_only"] is False
+
+
+def test_dashboard_copy_appends_cards(two_users):
+    client = two_users
+    client.post("/api/dashboard", headers=ALICE, json={"items": [{"type": "note", "text": "a"}]})
+    client.post("/api/dashboard", headers=BOB, json={"items": [{"type": "note", "text": "b"}]})
+    assert client.get("/api/dashboard?owner=alice", headers=BOB).json()["items"][0]["text"] == "a"
+    result = client.post("/api/dashboard/copy?owner=alice", headers=BOB).json()
+    assert [i["text"] for i in result["items"]] == ["b", "a"]
+    assert [i["id"] for i in result["items"]] == [1, 2]

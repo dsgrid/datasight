@@ -134,3 +134,16 @@ def test_read_recent_returns_all_when_fewer_than_n(tmp_path):
     )
     entries = logger.read_recent(n=50)
     assert len(entries) == 1
+
+
+def test_user_logger_tags_entries_and_reads_only_its_own(tmp_path):
+    path = tmp_path / "log.jsonl"
+    alice = QueryLogger(path, user="alice")
+    bob = QueryLogger(path, user="bob")
+    for logger_, sql in ((alice, "SELECT 1"), (bob, "SELECT 2"), (alice, "SELECT 3")):
+        logger_.log(
+            session_id="s", user_question="q", tool="run_sql", sql=sql, execution_time_ms=1.0
+        )
+    assert [e["sql"] for e in alice.read_recent()] == ["SELECT 1", "SELECT 3"]
+    assert [e["sql"] for e in alice.read_recent(1)] == ["SELECT 3"]
+    assert {e["user"] for e in QueryLogger(path).read_recent()} == {"alice", "bob"}
