@@ -4,6 +4,7 @@ import asyncio
 import itertools
 import json
 import os
+import sqlite3
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -33,8 +34,11 @@ from datasight.data_profile import (
     format_measure_prompt_context,
 )
 from datasight.llm import DEFAULT_MAX_OUTPUT_TOKENS, create_llm_client
+from datasight.query_log import QueryLogger
 from datasight.runner import is_s3_path
 from datasight.settings import Settings, load_global_env
+from datasight.user_store import QueryLogStore, StoreError, open_project_db
+from datasight.web.hosted import is_hosted, local_user
 
 
 # One-line log format that shows the module name but not the function or
@@ -107,6 +111,25 @@ def validate_settings_for_llm(settings: Settings) -> None:
             sys.exit(1)
 
 
+def _ask_query_logger(project_dir: str):
+    """The query logger for ``datasight ask``: ``QUERY_LOG_PATH``, else the project's store.
+
+    Logging is best effort: an S3 project, or one whose store can't be opened
+    (a read-only directory, legacy files in hosted mode), drops the log.
+    """
+    log_path = os.environ.get("QUERY_LOG_PATH")
+    if log_path:
+        return QueryLogger(path=log_path)
+    if is_s3_path(project_dir):
+        return QueryLogger(path=os.devnull)
+    try:
+        db = open_project_db(project_dir, auto_migrate_owner=None if is_hosted() else local_user())
+    except (StoreError, sqlite3.Error, OSError) as e:
+        logger.warning(f"Query log disabled: {e}")
+        return QueryLogger(path=os.devnull)
+    return QueryLogger(store=QueryLogStore(db, local_user()))
+
+
 async def run_ask_pipeline(
     *,
     question: str,
@@ -126,7 +149,6 @@ async def run_ask_pipeline(
     )
     from datasight.data_profile import format_time_series_prompt_context
     from datasight.prompts import build_system_prompt
-    from datasight.query_log import QueryLogger
     from datasight.schema import filter_tables, format_schema_context, introspect_schema
     from datasight.schema_links import resolve_schema_description_links
     from datasight.sql_validation import build_measure_rule_map, build_schema_map
@@ -222,13 +244,7 @@ async def run_ask_pipeline(
             headless=True,
         )
 
-        # An S3 project is read-only here: without QUERY_LOG_PATH, the log is dropped.
-        log_path = os.environ.get("QUERY_LOG_PATH") or (
-            os.devnull
-            if is_s3_path(project_dir)
-            else os.path.join(project_dir, ".datasight", "query_log.jsonl")
-        )
-        query_logger = QueryLogger(path=log_path)
+        query_logger = _ask_query_logger(project_dir)
         # Microseconds + a short random suffix prevent collisions when several
         # `datasight ask` runs (e.g. a fast batch or test sweep) start within
         # the same wall-clock second.

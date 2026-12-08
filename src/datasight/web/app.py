@@ -131,6 +131,7 @@ from datasight.user_store import (
     ConversationStore,
     DashboardStore,
     ProjectDB,
+    QueryLogStore,
     ReportStore,
     StoreError,
     _empty_dashboard,
@@ -873,11 +874,12 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     state.max_cost_usd_per_turn = settings.app.max_cost_usd_per_turn
     state.output_token_limit = settings.app.max_output_tokens
 
-    log_path = os.environ.get(
-        "QUERY_LOG_PATH",
-        os.path.join(project_dir, ".datasight", "query_log.jsonl"),
+    log_path = os.environ.get("QUERY_LOG_PATH")
+    state.query_logger = (
+        QueryLogger(path=log_path)
+        if log_path
+        else QueryLogger(store=QueryLogStore(state.db, owner))
     )
-    state.query_logger = QueryLogger(path=log_path)
 
     # Load schema and introspect database
     user_desc = load_schema_description(os.environ.get("SCHEMA_DESCRIPTION_PATH"), project_dir)

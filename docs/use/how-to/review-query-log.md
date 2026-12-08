@@ -1,15 +1,15 @@
 # Log and review SQL queries
 
-datasight logs every SQL query the AI generates to a structured file,
+datasight logs every SQL query the AI generates as a structured entry,
 capturing timing, results, and errors. This is useful for auditing,
 debugging, and learning SQL.
 
-Logging is on by default whenever a project is loaded. The log lives at
-`<project>/.datasight/query_log.jsonl` and grows append-only across
-sessions. Ephemeral file-explore sessions (started without a project) do
-not write a log.
+Logging is on by default whenever a project is loaded. The log is stored
+in the `query_log` table of `<project>/.datasight/datasight.db`, with the
+user who ran each query, and grows append-only across sessions. Ephemeral
+file-explore sessions (started without a project) do not write a log.
 
-Each entry is a JSON object on its own line:
+Each entry is a JSON object:
 
 ```json
 {
@@ -55,7 +55,7 @@ Long SQL queries wrap across multiple lines within each row.
 | `--full` | off | Show complete SQL and add a Question column |
 | `--cost` | off | Show LLM cost summary (token counts and estimated cost) |
 | `--sql N` | — | Print raw SQL for query `#N` (shown in the `#` column), ready to copy-paste |
-| `--project-dir` | `.` | Project directory containing `query_log.jsonl` |
+| `--project-dir` | `.` | Project directory whose query log to show |
 
 ### Examples
 
@@ -82,9 +82,12 @@ datasight log --cost
 datasight log --project-dir ./my-project
 ```
 
-## Change the log file path
+## Write the log to a file instead
 
-Override the default path with the `QUERY_LOG_PATH` environment variable:
+Set the `QUERY_LOG_PATH` environment variable to write entries to a JSONL
+file (one JSON object per line) instead of the project database.
+`datasight log` reads only the project database, so it does not show
+entries written to the file:
 
 ```bash
 QUERY_LOG_PATH=/var/log/datasight/queries.jsonl datasight run

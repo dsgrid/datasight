@@ -14,9 +14,14 @@ from the CLI package breaks the back-edge for callers that switch over.
 from __future__ import annotations
 
 import os
+import sqlite3
 from textwrap import dedent
 
+import click
+
 from datasight.settings import Settings, load_global_env
+from datasight.user_store import ProjectDB, StoreError, open_project_db
+from datasight.web.hosted import is_hosted, local_user
 
 
 def format_epilog(text: str) -> str:
@@ -67,7 +72,7 @@ def resolve_db_path(settings: Settings, project_dir: str) -> str:
     return join_project_path(project_dir, settings.database.path)
 
 
-def open_cli_project_db(project_dir: str, *, read_only: bool = False):
+def open_cli_project_db(project_dir: str, *, read_only: bool = False) -> ProjectDB:
     """Open a project's user store for a CLI command, importing legacy JSON files first.
 
     Outside hosted mode, legacy files are imported under the local user. In
@@ -75,13 +80,6 @@ def open_cli_project_db(project_dir: str, *, read_only: bool = False):
     Commands that only read pass ``read_only`` so they work on projects the
     caller can't write to, and don't create a database where there is none.
     """
-    import sqlite3
-
-    import click
-
-    from datasight.user_store import StoreError, open_project_db
-    from datasight.web.hosted import is_hosted, local_user
-
     try:
         return open_project_db(
             project_dir,

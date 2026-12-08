@@ -36,9 +36,10 @@ from datasight.cli_helpers import format_epilog
     help="Migrate the readable files and leave unreadable ones in place.",
 )
 def migrate(project_dir: str, owner: str | None, dry_run: bool, skip_bad: bool) -> None:
-    """Move conversations, bookmarks, reports and the dashboard into datasight.db.
+    """Move user content from .datasight/ files into datasight.db.
 
-    Earlier versions kept them as JSON files under .datasight/. They are
+    Earlier versions kept conversations, bookmarks, reports, the dashboard,
+    dashboard templates and the query log as files under .datasight/. They are
     imported in one transaction under OWNER, keeping their IDs, and the
     files then move to .datasight/legacy-json/. To roll back, delete
     .datasight/datasight.db and move the files back.

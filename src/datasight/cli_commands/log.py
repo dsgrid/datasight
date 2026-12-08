@@ -1,11 +1,11 @@
 """CLI command module."""
 
-import os
 from pathlib import Path
 
 import rich_click as click
 
-from datasight.cli_helpers import format_epilog
+from datasight.cli_helpers import format_epilog, open_cli_project_db
+from datasight.user_store import QueryLogStore
 
 
 @click.command(
@@ -26,7 +26,7 @@ from datasight.cli_helpers import format_epilog
     "--project-dir",
     type=click.Path(exists=True),
     default=".",
-    help="Project directory containing query_log.jsonl.",
+    help="Project directory whose query log to show (default: cwd).",
 )
 @click.option("--tail", "tail_n", type=int, default=20, help="Show last N entries (default: 20).")
 @click.option("--errors", is_flag=True, help="Show only failed queries.")
@@ -51,17 +51,12 @@ def log_cmd(project_dir, tail_n, errors, full, cost, sql_index):  # noqa: C901
     from rich.table import Table
     from rich.text import Text
 
-    from datasight.query_log import QueryLogger
-
     project_dir = str(Path(project_dir).resolve())
-    log_path = os.path.join(project_dir, ".datasight", "query_log.jsonl")
-
-    if not os.path.exists(log_path):
-        click.echo(f"No query log found at {log_path}")
+    db = open_cli_project_db(project_dir, read_only=True)
+    entries = QueryLogStore(db, None).recent(tail_n)
+    if not entries:
+        click.echo(f"No query log entries in {project_dir}")
         return
-
-    ql = QueryLogger(path=log_path)
-    entries = ql.read_recent(tail_n)
 
     if errors:
         entries = [e for e in entries if e.get("error")]

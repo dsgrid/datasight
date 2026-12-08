@@ -1,7 +1,7 @@
 """User content for one project, stored in ``<project>/.datasight/datasight.db``.
 
-Conversations, bookmarks, reports and dashboards live in SQLite tables with
-an ``owner`` column, so several users can share a project. Every table keeps
+Conversations, bookmarks, reports, dashboards, dashboard templates and the
+query log live in SQLite tables with an ``owner`` column, so several users can share a project. Every table keeps
 the same JSON payload the earlier per-file stores wrote, in a ``data`` column.
 
 Store classes are bound to one owner. Writes always go to that owner's rows.
@@ -67,6 +67,25 @@ CREATE TABLE IF NOT EXISTS dashboards (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT NOT NULL,
+    name TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (owner, name)
+);
+CREATE TABLE IF NOT EXISTS query_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT NOT NULL,
+    type TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS query_log_owner ON query_log (owner, created_at);
 """
 
 
@@ -159,7 +178,8 @@ class ProjectDB:
         """Distinct owners with any content, sorted."""
         rows = self.query(
             "SELECT owner FROM conversations UNION SELECT owner FROM bookmarks "
-            "UNION SELECT owner FROM reports UNION SELECT owner FROM dashboards ORDER BY owner"
+            "UNION SELECT owner FROM reports UNION SELECT owner FROM dashboards "
+            "UNION SELECT owner FROM templates UNION SELECT owner FROM query_log ORDER BY owner"
         )
         return [r["owner"] for r in rows]
 
@@ -422,6 +442,83 @@ def _upsert_dashboard(db: ProjectDB, owner: str, data: dict[str, Any]) -> None:
     )
 
 
+class TemplateStore(_OwnedStore):
+    """Dashboard templates, unique by name per owner.
+
+    Rows hold the template dict as saved; validation and normalization stay
+    in :mod:`datasight.dashboard_template`.
+    """
+
+    def list_all(self) -> list[dict[str, Any]]:
+        """Templates as ``{**template, "name", "owner"}``, by name then owner."""
+        where, params = self._owner_clause()
+        rows = self._db.query(
+            f"SELECT owner, name, data FROM templates WHERE {where} ORDER BY name, owner",
+            params,
+        )
+        return [{**json.loads(r["data"]), "name": r["name"], "owner": r["owner"]} for r in rows]
+
+    def get(self, name: str) -> dict[str, Any] | None:
+        where, params = self._owner_clause()
+        rows = self._db.query(
+            f"SELECT data FROM templates WHERE {where} AND name = ? ORDER BY id LIMIT 1",
+            params + (name,),
+        )
+        return json.loads(rows[0]["data"]) if rows else None
+
+    def put(self, name: str, data: dict[str, Any], *, overwrite: bool = False) -> bool:
+        """Save ``data`` as template ``name``. False if it exists and not ``overwrite``."""
+        owner = self._writable_owner()
+        on_conflict = (
+            "DO UPDATE SET title = excluded.title, data = excluded.data, "
+            "updated_at = excluded.updated_at"
+            if overwrite
+            else "DO NOTHING"
+        )
+        now = _now()
+        cursor = self._db.execute(
+            "INSERT INTO templates (owner, name, title, data, created_at, updated_at) "
+            f"VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (owner, name) {on_conflict}",
+            (owner, name, str(data.get("description") or ""), _dumps(data), now, now),
+        )
+        return cursor.rowcount > 0
+
+    def delete(self, name: str) -> bool:
+        owner = self._writable_owner()
+        cursor = self._db.execute(
+            "DELETE FROM templates WHERE owner = ? AND name = ?", (owner, name)
+        )
+        return cursor.rowcount > 0
+
+
+class QueryLogStore(_OwnedStore):
+    """Query log entries: one per SQL run, plus one ``type: "cost"`` entry per turn."""
+
+    def add(self, entry: dict[str, Any]) -> None:
+        owner = self._writable_owner()
+        self._db.execute(
+            "INSERT INTO query_log (owner, type, session_id, data, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                owner,
+                str(entry.get("type") or "sql"),
+                str(entry.get("session_id") or ""),
+                _dumps(entry),
+                str(entry.get("timestamp") or _now()),
+            ),
+        )
+
+    def recent(self, n: int = 50) -> list[dict[str, Any]]:
+        """The last ``n`` entries, oldest first."""
+        where, params = self._owner_clause()
+        rows = self._db.query(
+            f"SELECT data FROM (SELECT id, data FROM query_log WHERE {where} "
+            "ORDER BY id DESC LIMIT ?) ORDER BY id",
+            params + (n,),
+        )
+        return [json.loads(r["data"]) for r in rows]
+
+
 # ---------------------------------------------------------------------------
 # Opening a project's store, and migrating JSON files
 # ---------------------------------------------------------------------------
@@ -431,16 +528,17 @@ def db_path(project_dir: str | Path) -> Path:
     return Path(project_dir) / ".datasight" / DB_NAME
 
 
+_LEGACY_FILES = ("bookmarks.json", "reports.json", "dashboard.json", "query_log.jsonl")
+_LEGACY_DIRS = ("conversations", "templates")
+
+
 def _legacy_sources(datasight_dir: Path) -> list[Path]:
-    """Legacy JSON files and the conversations directory, if present."""
-    found = [
-        datasight_dir / name
-        for name in ("bookmarks.json", "reports.json", "dashboard.json")
-        if (datasight_dir / name).is_file()
-    ]
-    conv_dir = datasight_dir / "conversations"
-    if conv_dir.is_dir() and any(conv_dir.glob("*.json")):
-        found.append(conv_dir)
+    """Legacy files, and directories holding legacy JSON files, if present."""
+    found = [datasight_dir / name for name in _LEGACY_FILES if (datasight_dir / name).is_file()]
+    for name in _LEGACY_DIRS:
+        path = datasight_dir / name
+        if path.is_dir() and any(path.glob("*.json")):
+            found.append(path)
     return found
 
 
@@ -502,6 +600,43 @@ def _read_json(path: Path, expected: type, bad: list[tuple[Path, str]]) -> Any:
     return data
 
 
+def _read_json_dir(
+    directory: Path, bad: list[tuple[Path, str]]
+) -> list[tuple[str, dict[str, Any], Path]]:
+    """``(file stem, object, path)`` for each readable ``*.json`` in ``directory``.
+
+    The stem is the record's key: a session ID or a template name, both
+    validated when the file was written.
+    """
+    found = []
+    if directory.is_dir():
+        for path in sorted(directory.glob("*.json")):
+            data = _read_json(path, dict, bad)
+            if data is not None:
+                found.append((path.stem, data, path))
+    return found
+
+
+def _read_query_log(path: Path, bad: list[tuple[Path, str]]) -> list[dict[str, Any]]:
+    """Entries of a ``query_log.jsonl``, skipping lines that aren't JSON objects."""
+    if not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        bad.append((path, str(e)))
+        return []
+    entries = []
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
 def _read_item_list(path: Path, bad: list[tuple[Path, str]]) -> list[dict[str, Any]] | None:
     """A bookmarks or reports list, or None (reported in ``bad``) if unusable."""
     items = _read_json(path, list, bad)
@@ -542,13 +677,7 @@ def migrate_legacy_json(
         return MigrationReport(already_migrated=True, dry_run=dry_run)
 
     bad: list[tuple[Path, str]] = []
-    conversations: list[tuple[str, dict[str, Any], Path]] = []
-    conv_dir = datasight_dir / "conversations"
-    if conv_dir.is_dir():
-        for path in sorted(conv_dir.glob("*.json")):
-            data = _read_json(path, dict, bad)
-            if data is not None:
-                conversations.append((path.stem, data, path))
+    conversations = _read_json_dir(datasight_dir / "conversations", bad)
 
     def read_list(name: str) -> list[dict[str, Any]] | None:
         path = datasight_dir / name
@@ -559,12 +688,17 @@ def migrate_legacy_json(
     dashboard_path = datasight_dir / "dashboard.json"
     dashboard = _read_json(dashboard_path, dict, bad) if dashboard_path.is_file() else None
 
+    templates = _read_json_dir(datasight_dir / "templates", bad)
+    log_entries = _read_query_log(datasight_dir / "query_log.jsonl", bad)
+
     report = MigrationReport(
         counts={
             "conversations": len(conversations),
             "bookmarks": len(bookmarks or []),
             "reports": len(reports or []),
             "dashboards": 1 if dashboard is not None else 0,
+            "templates": len(templates),
+            "query log entries": len(log_entries),
         },
         bad_files=bad,
         dry_run=dry_run,
@@ -577,11 +711,25 @@ def migrate_legacy_json(
         return report
 
     if not _write_new_db(
-        datasight_dir, owner, conversations, bookmarks or [], reports or [], dashboard
+        datasight_dir,
+        owner,
+        conversations,
+        bookmarks or [],
+        reports or [],
+        dashboard,
+        templates,
+        log_entries,
     ):
         return MigrationReport(already_migrated=True, dry_run=dry_run)
 
-    _move_to_legacy(datasight_dir, [path for _, _, path in conversations], bad)
+    _move_to_legacy(
+        datasight_dir,
+        {
+            "conversations": [path for _, _, path in conversations],
+            "templates": [path for _, _, path in templates],
+        },
+        bad,
+    )
     return report
 
 
@@ -592,6 +740,8 @@ def _write_new_db(
     bookmarks: list[dict[str, Any]],
     reports: list[dict[str, Any]],
     dashboard: dict[str, Any] | None,
+    templates: list[tuple[str, dict[str, Any], Path]],
+    log_entries: list[dict[str, Any]],
 ) -> bool:
     """Write all rows to a temporary database in one transaction, then publish it.
 
@@ -633,6 +783,27 @@ def _write_new_db(
                     "INSERT INTO dashboards VALUES (?, ?, ?, ?, ?)",
                     (owner, str(data.get("title") or ""), _dumps(data), now, now),
                 )
+            for name, data, path in templates:
+                stamp = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+                conn.execute(
+                    "INSERT INTO templates (owner, name, title, data, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (owner, name, str(data.get("description") or ""), _dumps(data), stamp, stamp),
+                )
+            conn.executemany(
+                "INSERT INTO query_log (owner, type, session_id, data, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        owner,
+                        str(entry.get("type") or "sql"),
+                        str(entry.get("session_id") or ""),
+                        _dumps(entry),
+                        str(entry.get("timestamp") or now),
+                    )
+                    for entry in log_entries
+                ],
+            )
         db.close()
         # A hard link publishes atomically and, unlike a rename, never replaces.
         os.link(tmp, target)
@@ -646,16 +817,20 @@ def _write_new_db(
 
 
 def _move_to_legacy(
-    datasight_dir: Path, conversation_paths: list[Path], bad: list[tuple[Path, str]]
+    datasight_dir: Path, imported: dict[str, list[Path]], bad: list[tuple[Path, str]]
 ) -> None:
-    """Move imported files into ``legacy-json/``, leaving unreadable ones in place."""
+    """Move imported files into ``legacy-json/``, leaving unreadable ones in place.
+
+    ``imported`` maps a legacy directory name to the files read from it.
+    """
     bad_paths = {p for p, _ in bad}
     legacy = datasight_dir / LEGACY_DIR_NAME
     legacy.mkdir(exist_ok=True)
-    for path in conversation_paths:
-        (legacy / "conversations").mkdir(exist_ok=True)
-        shutil.move(path, legacy / "conversations" / path.name)
-    for name in ("bookmarks.json", "reports.json", "dashboard.json"):
+    for dir_name, paths in imported.items():
+        for path in paths:
+            (legacy / dir_name).mkdir(exist_ok=True)
+            shutil.move(path, legacy / dir_name / path.name)
+    for name in _LEGACY_FILES:
         path = datasight_dir / name
         if path.is_file() and path not in bad_paths:
             shutil.move(path, legacy / name)

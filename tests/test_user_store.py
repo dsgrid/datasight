@@ -12,8 +12,10 @@ from datasight.user_store import (
     ConversationStore,
     DashboardStore,
     ProjectDB,
+    QueryLogStore,
     ReportStore,
     StoreError,
+    TemplateStore,
     migrate_legacy_json,
     open_project_db,
 )
@@ -34,6 +36,11 @@ DASHBOARD = {
     "filters": [],
     "title": "D",
 }
+TEMPLATE = {"name": "fuel", "description": "Fuel mix", "items": [], "required_tables": ["plants"]}
+LOG_ENTRIES = [
+    {"timestamp": "2026-01-01T00:00:00+00:00", "session_id": "s1", "sql": "SELECT 1"},
+    {"timestamp": "2026-01-01T00:00:01+00:00", "session_id": "s1", "type": "cost"},
+]
 
 
 def _legacy_project(root: Path, *, corrupt: bool = False) -> Path:
@@ -45,7 +52,11 @@ def _legacy_project(root: Path, *, corrupt: bool = False) -> Path:
     (ds / "bookmarks.json").write_text(json.dumps(BOOKMARKS), encoding="utf-8")
     (ds / "reports.json").write_text(json.dumps(REPORTS), encoding="utf-8")
     (ds / "dashboard.json").write_text(json.dumps(DASHBOARD), encoding="utf-8")
-    (ds / "query_log.jsonl").write_text("{}\n", encoding="utf-8")
+    (ds / "templates").mkdir()
+    (ds / "templates" / "fuel.json").write_text(json.dumps(TEMPLATE), encoding="utf-8")
+    lines = [json.dumps(e) for e in LOG_ENTRIES]
+    (ds / "query_log.jsonl").write_text(f"{lines[0]}\nnot json\n{lines[1]}\n", encoding="utf-8")
+    (ds / "grounding_snapshot.json").write_text("{}", encoding="utf-8")
     return root
 
 
@@ -62,13 +73,22 @@ def test_migration_round_trips_every_record(tmp_path):
 
     report = migrate_legacy_json(root, owner="alice", skip_bad=True)
 
-    assert report.counts == {"conversations": 1, "bookmarks": 2, "reports": 1, "dashboards": 1}
+    assert report.counts == {
+        "conversations": 1,
+        "bookmarks": 2,
+        "reports": 1,
+        "dashboards": 1,
+        "templates": 1,
+        "query log entries": 2,
+    }
     assert [p.name for p, _ in report.bad_files] == ["broken.json"]
     db = _db(root)
     assert ConversationStore(db, "alice").get("s1") == CONVERSATION
     assert _strip_owner(BookmarkStore(db, "alice").list_all()) == BOOKMARKS
     assert _strip_owner(ReportStore(db, "alice").list_all()) == REPORTS
     assert DashboardStore(db, "alice").get_all() == DASHBOARD
+    assert TemplateStore(db, "alice").get("fuel") == TEMPLATE
+    assert QueryLogStore(db, None).recent() == LOG_ENTRIES
     # New IDs continue above the imported ones.
     assert BookmarkStore(db, "alice").add("SELECT 9")["id"] == 8
 
@@ -77,8 +97,10 @@ def test_migration_round_trips_every_record(tmp_path):
     assert not (ds / "conversations" / "s1.json").exists()
     assert (ds / "legacy-json" / "conversations" / "s1.json").exists()
     assert (ds / "legacy-json" / "bookmarks.json").exists()
+    assert (ds / "legacy-json" / "templates" / "fuel.json").exists()
+    assert (ds / "legacy-json" / "query_log.jsonl").exists()
     # Files that stay as files are not touched.
-    assert (ds / "query_log.jsonl").exists()
+    assert (ds / "grounding_snapshot.json").exists()
 
 
 def test_migration_refuses_bad_files_without_skip_bad(tmp_path):
@@ -186,7 +208,7 @@ def test_migration_never_replaces_a_published_database(tmp_path):
     store.get("new").update(CONVERSATION)
     store.save("new")  # another migration (or the app) published first
     db.close()
-    assert not _write_new_db(ds, "alice", [], BOOKMARKS, [], None)
+    assert not _write_new_db(ds, "alice", [], BOOKMARKS, [], None, [], [])
     assert _db(root).owners() == ["bob"]
     assert sorted(p.name for p in ds.iterdir() if ".tmp" in p.name) == []
 
@@ -247,3 +269,13 @@ def test_read_only_open_works_in_unwritable_directory(tmp_path):
         assert result.exit_code == 0, result.output
     finally:
         ds.chmod(0o755)
+
+
+def test_query_log_recent_is_per_owner_and_oldest_first(tmp_path):
+    db = _db(tmp_path)
+    for i in range(3):
+        QueryLogStore(db, "alice").add({"session_id": "s", "sql": f"SELECT {i}"})
+    QueryLogStore(db, "bob").add({"session_id": "t", "sql": "SELECT 9", "type": "cost"})
+    assert [e["sql"] for e in QueryLogStore(db, "alice").recent(2)] == ["SELECT 1", "SELECT 2"]
+    assert len(QueryLogStore(db, None).recent()) == 4
+    assert db.query("SELECT type FROM query_log WHERE owner = 'bob'")[0]["type"] == "cost"

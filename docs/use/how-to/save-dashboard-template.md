@@ -6,11 +6,13 @@ useful when you iterate on one generation dataset and then want to run
 the same analysis across many more without rebuilding the dashboard by
 hand.
 
-Templates are project-scoped: they live in
-`<project>/.datasight/templates/<name>.json` and are loaded relative
-to a `--project-dir` (default: current directory). That means they
-ship with the project in git and can rely on the project's own
-database for fixed lookup tables.
+Templates are project-scoped: they are stored in the project's
+`.datasight/datasight.db` and looked up relative to a `--project-dir`
+(default: current directory), so they can rely on the project's own
+database for fixed lookup tables. Each template belongs to the user who
+saved it; template names are unique per user. `datasight templates
+list` shows every user's templates, and `show`, `apply` and `delete`
+take `--owner` to use another user's template.
 
 ## Save the current dashboard
 
@@ -22,9 +24,8 @@ datasight templates save generation-by-fuel \
     --description "Monthly generation share by fuel type"
 ```
 
-The template is written to `.datasight/templates/generation-by-fuel.json`
-inside the project. Pass `--project-dir PATH` to target a different
-project.
+The template is saved in the project under your user name. Pass
+`--project-dir PATH` to target a different project.
 
 ### How required tables are chosen
 
