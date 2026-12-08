@@ -103,6 +103,8 @@
   async function onProjectReady(path?: string) {
     sessionStore.projectLoaded = true;
     if (path) sessionStore.currentProjectPath = path;
+    // Another project may not have the user picked in the last one.
+    sidebarStore.viewOwner = "";
 
     // Load everything in parallel
     await Promise.allSettled([
@@ -176,6 +178,7 @@
       chatStore.messages = replay.messages;
       queriesStore.sessionQueries = replay.queries;
       queriesStore.sessionTotalCost = replay.totalCost;
+      sessionStore.readOnlyOwner = data.read_only ? (data.owner ?? "") : "";
       applyDashboardData(data.dashboard || { items: [], columns: 0, filters: [] });
     } catch {
       // No saved conversation — that's fine

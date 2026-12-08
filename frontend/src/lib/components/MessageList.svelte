@@ -1,6 +1,7 @@
 <script lang="ts">
   import { chatStore } from "$lib/stores/chat.svelte";
   import { settingsStore } from "$lib/stores/settings.svelte";
+  import { sessionStore } from "$lib/stores/session.svelte";
   import type { ChatEvent } from "$lib/stores/chat.svelte";
   import { sendMessage, replayFromEdit } from "$lib/api/chat";
   import { summarizeDataset } from "$lib/api/summarize";
@@ -201,8 +202,8 @@
         role="user"
         content={event.content}
         onCopy={() => navigator.clipboard.writeText(event.content)}
-        onDeleteBlock={() => deleteUserBlock(idx)}
-        onEdit={(newText) => editAndReplay(idx, newText)}
+        onDeleteBlock={sessionStore.readOnlyOwner ? undefined : () => deleteUserBlock(idx)}
+        onEdit={sessionStore.readOnlyOwner ? undefined : (newText) => editAndReplay(idx, newText)}
       />
     {:else if event.type === "assistant_message"}
       <MessageBubble
@@ -270,7 +271,7 @@
       {/if}
     {:else if event.type === "sql_confirm"}
       <SqlConfirmDialog sql={event.sql} requestId={event.requestId} />
-    {:else if event.type === "suggestions"}
+    {:else if event.type === "suggestions" && !sessionStore.readOnlyOwner}
       <SuggestionButtons suggestions={event.suggestions} />
     {:else if event.type === "clarify_options"}
       <ClarifyOptions options={event.options} />

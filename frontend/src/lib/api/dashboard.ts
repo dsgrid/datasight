@@ -56,6 +56,8 @@ export async function copyDashboard(owner: string): Promise<DashboardData> {
     {},
   );
   applyDashboardData(data);
+  // Also save to the open conversation's snapshot, or reopening it restores the old cards.
+  await saveDashboard();
   return data;
 }
 

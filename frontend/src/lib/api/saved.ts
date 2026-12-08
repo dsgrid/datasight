@@ -17,9 +17,8 @@ export interface ConversationData {
   };
 }
 
-/** ``?owner=`` for the user whose content the sidebar shows (none for one's own). */
-function ownerQuery(): string {
-  const owner = sidebarStore.viewOwner;
+/** ``?owner=`` for ``owner`` (none for one's own). */
+function ownerQuery(owner: string): string {
   return owner ? `?owner=${encodeURIComponent(owner)}` : "";
 }
 
@@ -34,6 +33,10 @@ export async function loadUsers(): Promise<string[]> {
 /** List another user's saved content in the sidebar ("" = one's own). */
 export async function viewOwnerContent(owner: string): Promise<void> {
   sidebarStore.viewOwner = owner;
+  // Don't show the previous owner's rows, with the wrong controls, while loading.
+  sidebarStore.bookmarksCache = [];
+  sidebarStore.reportsCache = [];
+  sidebarStore.conversationsCache = [];
   await Promise.allSettled([loadBookmarks(), loadReports(), loadConversations()]);
 }
 
@@ -57,8 +60,10 @@ export async function copyConversation(sessionId: string): Promise<string> {
 // ── Bookmarks ──
 
 export async function loadBookmarks(): Promise<Bookmark[]> {
-  const data = await fetchJson<{ bookmarks: Bookmark[] }>("/api/bookmarks" + ownerQuery());
-  sidebarStore.bookmarksCache = data.bookmarks;
+  const owner = sidebarStore.viewOwner;
+  const data = await fetchJson<{ bookmarks: Bookmark[] }>("/api/bookmarks" + ownerQuery(owner));
+  // A late response for an owner no longer selected is dropped.
+  if (sidebarStore.viewOwner === owner) sidebarStore.bookmarksCache = data.bookmarks;
   return data.bookmarks;
 }
 
@@ -89,8 +94,9 @@ export async function clearBookmarks(): Promise<void> {
 // ── Reports ──
 
 export async function loadReports(): Promise<Report[]> {
-  const data = await fetchJson<{ reports: Report[] }>("/api/reports" + ownerQuery());
-  sidebarStore.reportsCache = data.reports;
+  const owner = sidebarStore.viewOwner;
+  const data = await fetchJson<{ reports: Report[] }>("/api/reports" + ownerQuery(owner));
+  if (sidebarStore.viewOwner === owner) sidebarStore.reportsCache = data.reports;
   return data.reports;
 }
 
@@ -147,10 +153,11 @@ export async function runReport(id: string): Promise<{
 // ── Conversations ──
 
 export async function loadConversations(): Promise<Conversation[]> {
+  const owner = sidebarStore.viewOwner;
   const data = await fetchJson<{ conversations: Conversation[] }>(
-    "/api/conversations" + ownerQuery(),
+    "/api/conversations" + ownerQuery(owner),
   );
-  sidebarStore.conversationsCache = data.conversations;
+  if (sidebarStore.viewOwner === owner) sidebarStore.conversationsCache = data.conversations;
   return data.conversations;
 }
 
