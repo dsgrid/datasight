@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS query_log (
     data TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS query_log_owner ON query_log (owner, created_at);
+CREATE INDEX IF NOT EXISTS query_log_owner ON query_log (owner, id);
 """
 
 
