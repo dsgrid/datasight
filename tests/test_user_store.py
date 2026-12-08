@@ -143,3 +143,49 @@ def test_dashboards_are_per_owner(tmp_path):
     DashboardStore(db, "alice").save_all([{"type": "note"}], columns=2, title="A")
     assert DashboardStore(db, "alice").get_all()["items"] == [{"type": "note", "id": 1}]
     assert DashboardStore(db, "bob").get_all()["items"] == []
+
+
+def test_first_saves_of_a_session_cannot_both_win(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    alice, bob = ConversationStore(db, "alice"), ConversationStore(db, "bob")
+    alice.get("s2").update(CONVERSATION)
+    bob.get("s2").update({**CONVERSATION, "title": "Bob's"})  # both saw no owner
+    alice.save("s2")
+    # Bob checked ownership before Alice's first save landed.
+    monkeypatch.setattr(bob, "owner_of", lambda session_id: None)
+    with pytest.raises(PermissionError):
+        bob.save("s2")
+    assert ConversationStore(db, None).list_all()[0]["title"] == "Coal generation"
+
+
+def test_dashboard_only_sessions_are_listed_on_request(tmp_path):
+    alice = ConversationStore(_db(tmp_path), "alice")
+    alice.get("d1").update({"events": [], "dashboard": {"items": [{"id": 1}]}})
+    alice.save("d1")
+    assert alice.list_all() == []
+    assert [s["session_id"] for s in alice.list_all(with_dashboards=True)] == ["d1"]
+
+
+def test_migration_reports_lists_with_non_object_entries(tmp_path):
+    root = _legacy_project(tmp_path)
+    (root / ".datasight" / "bookmarks.json").write_text("[null]", encoding="utf-8")
+    dry = migrate_legacy_json(root, owner="alice", dry_run=True, skip_bad=True)
+    assert [p.name for p, _ in dry.bad_files] == ["bookmarks.json"]
+    migrate_legacy_json(root, owner="alice", skip_bad=True)
+    assert ReportStore(_db(root), "alice").list_all()
+    assert (root / ".datasight" / "bookmarks.json").exists()  # left in place
+
+
+def test_migration_never_replaces_a_published_database(tmp_path):
+    from datasight.user_store import _write_new_db
+
+    root = _legacy_project(tmp_path)
+    ds = root / ".datasight"
+    db = _db(root)
+    store = ConversationStore(db, "bob")
+    store.get("new").update(CONVERSATION)
+    store.save("new")  # another migration (or the app) published first
+    db.close()
+    assert not _write_new_db(ds, "alice", [], BOOKMARKS, [], None)
+    assert _db(root).owners() == ["bob"]
+    assert sorted(p.name for p in ds.iterdir() if ".tmp" in p.name) == []

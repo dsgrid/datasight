@@ -69,7 +69,7 @@ def session() -> None:
 @_PROJECT_DIR_OPT
 def session_list(project_dir: str) -> None:
     """List saved sessions available for export."""
-    sessions = _conversations(project_dir).list_all()
+    sessions = _conversations(project_dir).list_all(with_dashboards=True)
     if not sessions:
         click.echo("No conversations found.")
         return

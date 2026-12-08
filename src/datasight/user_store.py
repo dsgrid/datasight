@@ -17,6 +17,7 @@ import json
 import math
 import os
 import shutil
+import tempfile
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -190,17 +191,18 @@ class ConversationStore(_OwnedStore):
         data = self._cache.get(session_id)
         if not data:
             return
-        current = self.owner_of(session_id)
-        if current is not None and current != owner:
-            msg = f"Session {session_id} belongs to another user"
-            raise PermissionError(msg)
         now = _now()
-        self._db.execute(
+        # The owner check is part of the upsert, so two first saves can't race.
+        cursor = self._db.execute(
             "INSERT INTO conversations (id, owner, title, data, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
-            "title = excluded.title, data = excluded.data, updated_at = excluded.updated_at",
+            "title = excluded.title, data = excluded.data, updated_at = excluded.updated_at "
+            "WHERE conversations.owner = excluded.owner",
             (session_id, owner, str(data.get("title") or ""), _dumps(data), now, now),
         )
+        if cursor.rowcount == 0:
+            msg = f"Session {session_id} belongs to another user"
+            raise PermissionError(msg)
 
     def delete(self, session_id: str) -> None:
         owner = self._writable_owner()
@@ -214,15 +216,23 @@ class ConversationStore(_OwnedStore):
         self._cache.clear()
         self._db.execute("DELETE FROM conversations WHERE owner = ?", (owner,))
 
-    def list_all(self) -> list[dict[str, Any]]:
-        """Conversations that have events, oldest first."""
+    def list_all(self, *, with_dashboards: bool = False) -> list[dict[str, Any]]:
+        """Conversations that have events, oldest first.
+
+        ``with_dashboards`` also lists sessions that have only a dashboard.
+        """
         where, params = self._owner_clause()
+        has_content = "json_array_length(data, '$.events') > 0"
+        if with_dashboards:
+            has_content += (
+                " OR coalesce(json_extract(data, '$.dashboard'), '{}') NOT IN ('{}', '[]', '')"
+            )
         rows = self._db.query(
             "SELECT id, owner, title, "
             "(SELECT count(*) FROM json_each(data, '$.events') "
             " WHERE json_extract(value, '$.event') = 'user_message') AS message_count "
             f"FROM conversations WHERE {where} "
-            "AND json_array_length(data, '$.events') > 0 ORDER BY created_at, id",
+            f"AND ({has_content}) ORDER BY created_at, id",
             params,
         )
         return [
@@ -482,7 +492,11 @@ def migrate_legacy_json(
 
     def read_list(name: str) -> list[dict[str, Any]] | None:
         path = datasight_dir / name
-        return _read_json(path, list, bad) if path.is_file() else None
+        items = _read_json(path, list, bad) if path.is_file() else None
+        if items is not None and not all(isinstance(i, dict) for i in items):
+            bad.append((path, "expected a JSON list of objects"))
+            return None
+        return items
 
     bookmarks = read_list("bookmarks.json")
     reports = read_list("reports.json")
@@ -506,7 +520,10 @@ def migrate_legacy_json(
     if dry_run:
         return report
 
-    _write_new_db(datasight_dir, owner, conversations, bookmarks or [], reports or [], dashboard)
+    if not _write_new_db(
+        datasight_dir, owner, conversations, bookmarks or [], reports or [], dashboard
+    ):
+        return MigrationReport(already_migrated=True, dry_run=dry_run)
 
     _move_to_legacy(datasight_dir, [path for _, _, path in conversations], bad)
     return report
@@ -519,12 +536,15 @@ def _write_new_db(
     bookmarks: list[dict[str, Any]],
     reports: list[dict[str, Any]],
     dashboard: dict[str, Any] | None,
-) -> None:
-    """Write all rows to a temporary database in one transaction, then rename it."""
+) -> bool:
+    """Write all rows to a temporary database in one transaction, then publish it.
+
+    Returns False, publishing nothing, if another migration published first.
+    """
     target = datasight_dir / DB_NAME
-    tmp = datasight_dir / (DB_NAME + ".tmp")
-    for leftover in (tmp, Path(f"{tmp}-wal"), Path(f"{tmp}-shm")):
-        leftover.unlink(missing_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=DB_NAME + ".", suffix=".tmp", dir=datasight_dir)
+    os.close(fd)
+    tmp = Path(tmp_name)
     now = _now()
     db = ProjectDB(tmp)
     try:
@@ -556,9 +576,16 @@ def _write_new_db(
                     "INSERT INTO dashboards VALUES (?, ?, ?, ?, ?)",
                     (owner, str(data.get("title") or ""), _dumps(data), now, now),
                 )
+        db.close()
+        # A hard link publishes atomically and, unlike a rename, never replaces.
+        os.link(tmp, target)
+        return True
+    except FileExistsError:
+        return False
     finally:
         db.close()
-    os.replace(tmp, target)
+        for path in (tmp, Path(f"{tmp}-wal"), Path(f"{tmp}-shm")):
+            path.unlink(missing_ok=True)
 
 
 def _move_to_legacy(
