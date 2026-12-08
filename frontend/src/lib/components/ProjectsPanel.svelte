@@ -110,10 +110,10 @@
           {loading ? "..." : "Open"}
         </button>
       </div>
-      {#if error}
-        <div class="projects-add-error">{error}</div>
-      {/if}
     </div>
+    {/if}
+    {#if error}
+      <div class="projects-add-error">{error}</div>
     {/if}
   </aside>
 {/if}

@@ -1055,7 +1055,11 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     ProjectError:
         If project validation or loading fails.
     """
-    project_dir = str(Path(project_dir).resolve())
+    project_dir = str(Path(project_dir).expanduser().resolve())
+    # Here, not in the endpoint, so startup auto-load is checked too.
+    if is_hosted() and not in_catalog(project_dir):
+        msg = "Project is not in the catalog"
+        raise ProjectError(msg)
 
     is_valid, error = validate_project_dir(project_dir)
     if not is_valid:
@@ -2103,8 +2107,6 @@ async def load_project_endpoint(request: Request, state: AppState = Depends(get_
     """Load a project directory."""
     body = await request.json()
     project_path = body.get("path", "")
-    if is_hosted() and not in_catalog(project_path):
-        return {"success": False, "error": "Project is not in the catalog"}
 
     async with state.state_lock:
         try:

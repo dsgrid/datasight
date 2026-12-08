@@ -1,5 +1,7 @@
 """Hosted (multi-user) mode: user header, refused routes, project catalog."""
 
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -85,6 +87,29 @@ def test_hosted_lists_catalog_and_loads_only_catalog_projects(hosted, tmp_path_f
 
         loaded = client.post("/api/projects/load", headers=ALICE, json={"path": hosted})
         assert loaded.json()["success"] is True
+
+
+def test_hosted_catalog_check_expands_home(hosted, monkeypatch):
+    project = Path(hosted)
+    monkeypatch.setenv("HOME", str(project.parent))
+    with TestClient(web_app.app) as client:
+        loaded = client.post(
+            "/api/projects/load", headers=ALICE, json={"path": f"~/{project.name}"}
+        )
+    assert loaded.json()["success"] is True
+    assert loaded.json()["path"] == str(project.resolve())
+
+
+def test_hosted_startup_does_not_auto_load_uncataloged_project(
+    hosted, monkeypatch, tmp_path_factory
+):
+    import shutil
+
+    other = tmp_path_factory.mktemp("other") / "project"
+    shutil.copytree(hosted, other)  # a valid project, just not in the catalog
+    monkeypatch.setenv("DATASIGHT_AUTO_LOAD_PROJECT", str(other))
+    with TestClient(web_app.app) as client:
+        assert client.get("/api/project", headers=ALICE).json()["loaded"] is False
 
 
 @pytest.mark.parametrize(
