@@ -794,9 +794,9 @@ def test_report_list_empty(tmp_path):
 
 
 def test_report_list_shows_saved(project_dir):
-    from datasight.web.app import ReportStore
+    from datasight.user_store import ProjectDB, ReportStore
 
-    store = ReportStore(Path(project_dir) / ".datasight" / "reports.json")
+    store = ReportStore(ProjectDB(Path(project_dir) / ".datasight" / "datasight.db"), "alice")
     store.add(sql="SELECT 1 AS x", tool="run_sql", name="My Report")
     runner = CliRunner()
     result = runner.invoke(cli, ["report", "list", "--project-dir", project_dir])
@@ -812,9 +812,9 @@ def test_report_delete_missing(tmp_path):
 
 
 def test_report_delete_success(project_dir):
-    from datasight.web.app import ReportStore
+    from datasight.user_store import ProjectDB, ReportStore
 
-    store = ReportStore(Path(project_dir) / ".datasight" / "reports.json")
+    store = ReportStore(ProjectDB(Path(project_dir) / ".datasight" / "datasight.db"), "alice")
     saved = store.add(sql="SELECT 1", tool="run_sql", name="Del Me")
     runner = CliRunner()
     result = runner.invoke(
@@ -835,9 +835,9 @@ def test_report_run_missing(tmp_path):
 
 
 def test_report_run_executes(project_dir):
-    from datasight.web.app import ReportStore
+    from datasight.user_store import ProjectDB, ReportStore
 
-    store = ReportStore(Path(project_dir) / ".datasight" / "reports.json")
+    store = ReportStore(ProjectDB(Path(project_dir) / ".datasight" / "datasight.db"), "alice")
     saved = store.add(
         sql="SELECT COUNT(*) AS n FROM products", tool="run_sql", name="Product count"
     )
@@ -849,9 +849,9 @@ def test_report_run_executes(project_dir):
 
 
 def test_report_run_csv(project_dir):
-    from datasight.web.app import ReportStore
+    from datasight.user_store import ProjectDB, ReportStore
 
-    store = ReportStore(Path(project_dir) / ".datasight" / "reports.json")
+    store = ReportStore(ProjectDB(Path(project_dir) / ".datasight" / "datasight.db"), "alice")
     saved = store.add(sql="SELECT id FROM products ORDER BY id", tool="run_sql", name="ids")
     runner = CliRunner()
     result = runner.invoke(

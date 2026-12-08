@@ -126,11 +126,22 @@ from datasight.grounding_repair import (
     write_repair_atomic,
     write_snapshot,
 )
+from datasight.user_store import (
+    BookmarkStore,
+    ConversationStore,
+    DashboardStore,
+    ProjectDB,
+    ReportStore,
+    StoreError,
+    _empty_dashboard,
+    open_project_db,
+)
 from datasight.web.hosted import (
     current_user,
     identity_middleware,
     in_catalog,
     is_hosted,
+    local_user,
     project_catalog,
 )
 from datasight.sql_validation import build_measure_rule_map, build_schema_map, validate_sql
@@ -217,269 +228,6 @@ def validate_session_id(session_id: str) -> str:
         msg = f"Invalid session_id: {session_id!r}"
         raise InvalidSessionIdError(msg)
     return session_id
-
-
-# ---------------------------------------------------------------------------
-# Conversation persistence
-# ---------------------------------------------------------------------------
-
-
-class ConversationStore:
-    """Persist conversations as JSON files in a directory."""
-
-    def __init__(self, directory: Path) -> None:
-        self._dir = directory
-        self._dir.mkdir(parents=True, exist_ok=True)
-        self._cache: dict[str, dict[str, Any]] = {}
-        self._load_all()
-
-    def _path(self, session_id: str) -> Path:
-        validate_session_id(session_id)
-        return self._dir / f"{session_id}.json"
-
-    def _load_all(self) -> None:
-        for f in self._dir.glob("*.json"):
-            try:
-                data = json.loads(f.read_text(encoding="utf-8"))
-                self._cache[f.stem] = data
-            except (json.JSONDecodeError, OSError):
-                continue
-
-    def get(self, session_id: str) -> dict[str, Any]:
-        if session_id not in self._cache:
-            self._cache[session_id] = {
-                "title": "Untitled",
-                "messages": [],
-                "events": [],
-            }
-        return self._cache[session_id]
-
-    def save(self, session_id: str) -> None:
-        data = self._cache.get(session_id)
-        if not data:
-            return
-        self._path(session_id).write_text(
-            json.dumps(_sanitize_non_finite(data), allow_nan=False),
-            encoding="utf-8",
-        )
-
-    def delete(self, session_id: str) -> None:
-        self._cache.pop(session_id, None)
-        path = self._path(session_id)
-        if path.exists():
-            path.unlink()
-
-    def clear_all(self) -> None:
-        for sid in list(self._cache.keys()):
-            self.delete(sid)
-
-    def list_all(self) -> list[dict[str, Any]]:
-        result = []
-        for sid, data in self._cache.items():
-            events = data.get("events", [])
-            if not events:
-                continue
-            result.append(
-                {
-                    "session_id": sid,
-                    "title": data.get("title", "Untitled"),
-                    "message_count": sum(
-                        1 for e in events if e["event"] == EventType.USER_MESSAGE
-                    ),
-                }
-            )
-        return result
-
-
-class BookmarkStore:
-    """Persist bookmarked queries as a JSON file."""
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._bookmarks: list[dict[str, Any]] = []
-        self._next_id = 1
-        if self._path.exists():
-            try:
-                self._bookmarks = json.loads(self._path.read_text(encoding="utf-8"))
-                if self._bookmarks:
-                    self._next_id = max(b["id"] for b in self._bookmarks) + 1
-            except (json.JSONDecodeError, OSError):
-                pass
-
-    def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(json.dumps(self._bookmarks, indent=2), encoding="utf-8")
-
-    def list_all(self) -> list[dict[str, Any]]:
-        return list(self._bookmarks)
-
-    def add(self, sql: str, tool: str = "run_sql", name: str = "") -> dict[str, Any]:
-        for b in self._bookmarks:
-            if b["sql"] == sql:
-                return b
-        bookmark = {"id": self._next_id, "sql": sql, "tool": tool, "name": name}
-        self._next_id += 1
-        self._bookmarks.append(bookmark)
-        self._save()
-        return bookmark
-
-    def delete(self, bookmark_id: int) -> None:
-        self._bookmarks = [b for b in self._bookmarks if b["id"] != bookmark_id]
-        self._save()
-
-    def clear(self) -> None:
-        self._bookmarks = []
-        self._next_id = 1
-        self._save()
-
-
-class ReportStore:
-    """Persist saved reports (rerunnable query + visualization) as a JSON file."""
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._reports: list[dict[str, Any]] = []
-        self._next_id = 1
-        if self._path.exists():
-            try:
-                self._reports = json.loads(self._path.read_text(encoding="utf-8"))
-                if self._reports:
-                    self._next_id = max(r["id"] for r in self._reports) + 1
-            except (json.JSONDecodeError, OSError):
-                pass
-
-    def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(json.dumps(self._reports, indent=2), encoding="utf-8")
-
-    def list_all(self) -> list[dict[str, Any]]:
-        return list(self._reports)
-
-    def get(self, report_id: int) -> dict[str, Any] | None:
-        for r in self._reports:
-            if r["id"] == report_id:
-                return dict(r)
-        return None
-
-    def add(
-        self,
-        sql: str,
-        tool: str = "run_sql",
-        name: str = "",
-        plotly_spec: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        report: dict[str, Any] = {
-            "id": self._next_id,
-            "sql": sql,
-            "tool": tool,
-            "name": name,
-        }
-        if plotly_spec is not None:
-            report["plotly_spec"] = plotly_spec
-        self._next_id += 1
-        self._reports.append(report)
-        self._save()
-        return report
-
-    def update(self, report_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
-        for r in self._reports:
-            if r["id"] == report_id:
-                for key in ("sql", "name", "plotly_spec"):
-                    if key in fields:
-                        r[key] = fields[key]
-                self._save()
-                return dict(r)
-        return None
-
-    def delete(self, report_id: int) -> None:
-        self._reports = [r for r in self._reports if r["id"] != report_id]
-        self._save()
-
-    def clear(self) -> None:
-        self._reports = []
-        self._next_id = 1
-        self._save()
-
-
-class DashboardStore:
-    """Persist dashboard items as a JSON file."""
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._items: list[dict[str, Any]] = []
-        self._columns: int = 0
-        self._filters: list[dict[str, Any]] = []
-        self._title: str = ""
-        self._next_id = 1
-        if self._path.exists():
-            try:
-                data = json.loads(self._path.read_text(encoding="utf-8"))
-                self._items = data.get("items", [])
-                self._columns = data.get("columns", 0)
-                self._filters = data.get("filters", [])
-                self._title = data.get("title", "") or ""
-                if self._items:
-                    self._next_id = max(item.get("id", 0) for item in self._items) + 1
-            except (json.JSONDecodeError, OSError):
-                pass
-
-    def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(
-            json.dumps(
-                {
-                    "items": self._items,
-                    "columns": self._columns,
-                    "filters": self._filters,
-                    "title": self._title,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-    def get_all(self) -> dict[str, Any]:
-        return {
-            "items": list(self._items),
-            "columns": self._columns,
-            "filters": list(self._filters),
-            "title": self._title,
-        }
-
-    def save_all(
-        self,
-        items: list[dict[str, Any]],
-        columns: int | None = None,
-        filters: list[dict[str, Any]] | None = None,
-        title: str | None = None,
-    ) -> dict[str, Any]:
-        for item in items:
-            if "id" not in item:
-                item["id"] = self._next_id
-                self._next_id += 1
-        self._items = items
-        if columns is not None:
-            self._columns = columns
-        if filters is not None:
-            self._filters = filters
-        if title is not None:
-            self._title = title
-        if self._items:
-            self._next_id = max(item.get("id", 0) for item in self._items) + 1
-        self._save()
-        return self.get_all()
-
-    def clear(self) -> None:
-        self._items = []
-        self._columns = 0
-        self._filters = []
-        self._title = ""
-        self._next_id = 1
-        self._save()
-
-
-def _empty_dashboard() -> dict[str, Any]:
-    return {"items": [], "columns": 0, "filters": [], "title": ""}
 
 
 _DASHBOARD_FILTER_COLUMN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -600,6 +348,7 @@ class AppState:
         self.system_prompt: str = ""
         self.model: str = "claude-haiku-5-5"
         self.llm_provider: str = "anthropic"
+        self.db: ProjectDB | None = None
         self.conversations: ConversationStore | None = None
         self.bookmarks: BookmarkStore | None = None
         self.dashboard: DashboardStore | None = None
@@ -660,6 +409,9 @@ class AppState:
         self.llm_client = None
         self.model = ""
         self.llm_provider = ""
+        if self.db is not None:
+            self.db.close()
+        self.db = None
         self.conversations = None
         self.bookmarks = None
         self.dashboard = None
@@ -1108,11 +860,17 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
         add_recent_project(project_dir)
 
     # Set up project-specific storage
-    datasight_dir = Path(project_dir) / ".datasight"
-    state.conversations = ConversationStore(datasight_dir / "conversations")
-    state.bookmarks = BookmarkStore(datasight_dir / "bookmarks.json")
-    state.dashboard = DashboardStore(datasight_dir / "dashboard.json")
-    state.reports = ReportStore(datasight_dir / "reports.json")
+    try:
+        state.db = open_project_db(
+            project_dir, auto_migrate_owner=None if is_hosted() else local_user()
+        )
+    except StoreError as e:
+        raise ProjectError(str(e)) from e
+    owner = local_user()
+    state.conversations = ConversationStore(state.db, owner)
+    state.bookmarks = BookmarkStore(state.db, owner)
+    state.dashboard = DashboardStore(state.db, owner)
+    state.reports = ReportStore(state.db, owner)
 
     # Load settings
     state.confirm_sql = settings.app.confirm_sql

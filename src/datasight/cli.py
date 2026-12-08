@@ -1493,6 +1493,7 @@ def _register_commands() -> None:
     from datasight.cli_commands.integrity import integrity
     from datasight.cli_commands.log import log_cmd
     from datasight.cli_commands.measures import measures
+    from datasight.cli_commands.migrate import migrate
     from datasight.cli_commands.profile import profile
     from datasight.cli_commands.quality import quality
     from datasight.cli_commands.recipes import recipes
@@ -1511,6 +1512,7 @@ def _register_commands() -> None:
     cli.add_command(generate)
     cli.add_command(run)
     cli.add_command(session)
+    cli.add_command(migrate)
     cli.add_command(verify)
     cli.add_command(ask)
     cli.add_command(profile)

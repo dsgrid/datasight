@@ -11,6 +11,8 @@ import pytest
 from click.testing import CliRunner
 
 from datasight.cli import cli
+from datasight.user_store import ConversationStore, DashboardStore, ProjectDB
+from datasight.web.hosted import local_user
 from datasight.session_archive import (
     ARCHIVE_VERSION,
     build_session_archive,
@@ -116,6 +118,11 @@ def test_archive_never_contains_env_or_secrets(tmp_path: Path) -> None:
     assert b"ANTHROPIC_API_KEY" not in all_bytes
 
 
+def _stored(project_dir: Path, session_id: str) -> dict:
+    db = ProjectDB(project_dir / ".datasight" / "datasight.db")
+    return ConversationStore(db, None).get(session_id)
+
+
 def test_import_writes_conversation_with_embedded_dashboard(tmp_path: Path) -> None:
     target_dir = tmp_path / "target"
     target_dir.mkdir()
@@ -128,8 +135,7 @@ def test_import_writes_conversation_with_embedded_dashboard(tmp_path: Path) -> N
     result = import_session_archive(archive=archive, project_dir=str(target_dir))
     assert result["session_id"] == "fuel-review"
 
-    conversation_path = target_dir / ".datasight" / "conversations" / "fuel-review.json"
-    conversation = json.loads(conversation_path.read_text(encoding="utf-8"))
+    conversation = _stored(target_dir, "fuel-review")
     assert conversation["dashboard"]["title"] == "Fuel dashboard"
     assert conversation["events"][1]["data"]["tool"] == "run_sql"
 
@@ -159,10 +165,8 @@ def test_import_does_not_touch_active_dashboard_or_env(tmp_path: Path) -> None:
     )
     import_session_archive(archive=archive, project_dir=str(target_dir))
 
-    assert (
-        json.loads((target_dir / ".datasight" / "dashboard.json").read_text(encoding="utf-8"))
-        == existing_dashboard
-    )
+    db = ProjectDB(target_dir / ".datasight" / "datasight.db")
+    assert DashboardStore(db, local_user()).get_all() == existing_dashboard
     assert (target_dir / ".env").read_text(encoding="utf-8") == existing_env
 
 
@@ -196,7 +200,7 @@ def test_import_overwrite_replaces_existing_session(tmp_path: Path) -> None:
         conversation=_sample_conversation(),
     )
     import_session_archive(archive=archive, project_dir=str(project_dir), overwrite=True)
-    final = json.loads((conv_dir / "fuel-review.json").read_text(encoding="utf-8"))
+    final = _stored(project_dir, "fuel-review")
     assert final["title"] == "Monthly generation review"
 
 
@@ -313,15 +317,12 @@ def test_cli_session_export_import_round_trip(tmp_path: Path) -> None:
     )
     assert imp.exit_code == 0, imp.output
 
-    imported = json.loads(
-        (target_dir / ".datasight" / "conversations" / "fuel-review.json").read_text(
-            encoding="utf-8"
-        )
-    )
+    imported = _stored(target_dir, "fuel-review")
     assert imported["title"] == "Monthly generation review"
     assert imported["dashboard"]["filters"][0]["value"] == "NG"
-    # No active dashboard.json should be created by import.
-    assert not (target_dir / ".datasight" / "dashboard.json").exists()
+    # Import must not create an active dashboard.
+    db = ProjectDB(target_dir / ".datasight" / "datasight.db")
+    assert DashboardStore(db, local_user()).get_all()["items"] == []
 
 
 def test_cli_session_export_defaults_filename_to_zip(tmp_path: Path) -> None:
@@ -338,7 +339,7 @@ def test_cli_session_export_defaults_filename_to_zip(tmp_path: Path) -> None:
         assert Path("fuel-review-with-a-long-id.zip").exists()
 
 
-def test_cli_session_list_warns_about_unreadable_files(tmp_path: Path) -> None:
+def test_cli_session_list_leaves_unreadable_files_in_place(tmp_path: Path) -> None:
     project_dir = tmp_path / "project"
     conv_dir = project_dir / ".datasight" / "conversations"
     conv_dir.mkdir(parents=True)
@@ -354,7 +355,9 @@ def test_cli_session_list_warns_about_unreadable_files(tmp_path: Path) -> None:
     result = runner.invoke(cli, ["session", "list", "--project-dir", str(project_dir)])
     assert result.exit_code == 0, result.output
     assert "valid" in result.output
-    assert "Warning: skipped unreadable session file broken.json" in result.output
+    # The readable file was migrated into the store; the broken one stays put.
+    assert (conv_dir / "broken.json").exists()
+    assert not (conv_dir / "valid.json").exists()
 
 
 def test_cli_session_import_requires_overwrite_for_existing_session(tmp_path: Path) -> None:

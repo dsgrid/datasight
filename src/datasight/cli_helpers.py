@@ -65,3 +65,22 @@ def resolve_db_path(settings: Settings, project_dir: str) -> str:
     from datasight.config import join_project_path
 
     return join_project_path(project_dir, settings.database.path)
+
+
+def open_cli_project_db(project_dir: str):
+    """Open a project's user store for a CLI command, importing legacy JSON files first.
+
+    Outside hosted mode, legacy files are imported under the local user. In
+    hosted mode the command fails with the ``datasight migrate`` command to run.
+    """
+    import click
+
+    from datasight.user_store import StoreError, open_project_db
+    from datasight.web.hosted import is_hosted, local_user
+
+    try:
+        return open_project_db(
+            project_dir, auto_migrate_owner=None if is_hosted() else local_user()
+        )
+    except StoreError as e:
+        raise click.ClickException(str(e)) from e

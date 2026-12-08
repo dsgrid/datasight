@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -26,28 +25,23 @@ _PROJECT_DIR_OPT = click.option(
 )
 
 
-def _conversation_dir(project_dir: str) -> Path:
-    return Path(project_dir).resolve() / ".datasight" / "conversations"
+def _conversations(project_dir: str):
+    from datasight.cli_helpers import open_cli_project_db
+    from datasight.user_store import ConversationStore
+
+    return ConversationStore(open_cli_project_db(str(Path(project_dir).resolve())), None)
 
 
 def _load_session(project_dir: str, session_id: str) -> dict[str, Any]:
     validate_session_archive_id(session_id)
-    path = _conversation_dir(project_dir) / f"{session_id}.json"
-    if not path.exists():
+    conversations = _conversations(project_dir)
+    if not conversations.exists(session_id):
         msg = (
             f"Session not found: {session_id}. "
             "Use 'datasight session list' to see available sessions."
         )
         raise click.ClickException(msg)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as err:
-        msg = f"Session JSON is invalid: {err}"
-        raise click.ClickException(msg) from err
-    if not isinstance(data, dict):
-        msg = "Session JSON must be an object."
-        raise click.ClickException(msg)
-    return data
+    return conversations.get(session_id)
 
 
 @click.group(
@@ -75,42 +69,8 @@ def session() -> None:
 @_PROJECT_DIR_OPT
 def session_list(project_dir: str) -> None:
     """List saved sessions available for export."""
-    conv_dir = _conversation_dir(project_dir)
-    if not conv_dir.exists():
-        click.echo("No conversations found.")
-        return
-
-    sessions: list[dict[str, Any]] = []
-    invalid_paths: list[Path] = []
-    for path in sorted(conv_dir.glob("*.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            # Bad JSON is the deliberate skip case; OS-level errors
-            # (missing file, permission denied) are real problems and are
-            # allowed to propagate.
-            invalid_paths.append(path)
-            continue
-        if not isinstance(data, dict):
-            invalid_paths.append(path)
-            continue
-        events = data.get("events") or []
-        if not events and not data.get("dashboard"):
-            continue
-        sessions.append(
-            {
-                "id": path.stem,
-                "title": data.get("title", "Untitled"),
-                "messages": sum(1 for e in events if e.get("event") == "user_message"),
-            }
-        )
-
-    def _warn() -> None:
-        for p in invalid_paths:
-            click.echo(f"Warning: skipped unreadable session file {p.name}", err=True)
-
+    sessions = _conversations(project_dir).list_all()
     if not sessions:
-        _warn()
         click.echo("No conversations found.")
         return
 
@@ -118,11 +78,11 @@ def session_list(project_dir: str) -> None:
     table = Table(title="Available Sessions")
     table.add_column("Session ID", style="cyan", no_wrap=True)
     table.add_column("Title", overflow="fold")
+    table.add_column("Owner", no_wrap=True)
     table.add_column("Messages", justify="right")
     for item in sessions:
-        table.add_row(item["id"], item["title"], str(item["messages"]))
+        table.add_row(item["session_id"], item["title"], item["owner"], str(item["message_count"]))
     console.print(table)
-    _warn()
 
 
 @click.command(name="export")

@@ -98,32 +98,19 @@ def export(  # noqa: C901
 
     SESSION_ID is the conversation ID (use --list-sessions to see available IDs).
     """
-    import json as json_mod
 
     project_dir = str(Path(project_dir).resolve())
-    conv_dir = Path(project_dir) / ".datasight" / "conversations"
+    from datasight.cli_helpers import open_cli_project_db
+    from datasight.user_store import ConversationStore
+
+    conversations = ConversationStore(open_cli_project_db(project_dir), None)
 
     if list_sessions or session_id == "list":
-        if not conv_dir.exists():
-            click.echo("No conversations found.")
-            return
-        sessions = []
-        for f in sorted(conv_dir.glob("*.json")):
-            try:
-                data = json_mod.loads(f.read_text(encoding="utf-8"))
-                events = data.get("events", [])
-                msg_count = sum(1 for e in events if e.get("event") == "user_message")
-                if msg_count == 0:
-                    continue
-                sessions.append(
-                    {
-                        "id": f.stem,
-                        "title": data.get("title", "Untitled"),
-                        "messages": msg_count,
-                    }
-                )
-            except (json_mod.JSONDecodeError, OSError):
-                continue
+        sessions = [
+            {"id": c["session_id"], "title": c["title"], "messages": c["message_count"]}
+            for c in conversations.list_all()
+            if c["message_count"]
+        ]
         if not sessions:
             click.echo("No conversations found.")
             return
@@ -149,13 +136,12 @@ def export(  # noqa: C901
         sys.exit(1)
 
     # Load session
-    session_path = conv_dir / f"{session_id}.json"
-    if not session_path.exists():
+    if not conversations.exists(session_id):
         click.echo(f"Error: Session not found: {session_id}", err=True)
         click.echo("Use 'datasight export --list-sessions' to see available sessions.", err=True)
         sys.exit(1)
 
-    data = json_mod.loads(session_path.read_text(encoding="utf-8"))
+    data = conversations.get(session_id)
     events = data.get("events", [])
     title = data.get("title", "datasight session")
 

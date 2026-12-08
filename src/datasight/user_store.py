@@ -1,0 +1,577 @@
+"""User content for one project, stored in ``<project>/.datasight/datasight.db``.
+
+Conversations, bookmarks, reports and dashboards live in SQLite tables with
+an ``owner`` column, so several users can share a project. Every table keeps
+the same JSON payload the earlier per-file stores wrote, in a ``data`` column.
+
+Store classes are bound to one owner. Writes always go to that owner's rows.
+``owner=None`` gives a read-only view across all owners (for admin CLI use).
+
+Projects created before this module kept the same content as JSON files under
+``.datasight/``; :func:`migrate_legacy_json` imports them.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import sqlite3
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from loguru import logger
+
+DB_NAME = "datasight.db"
+LEGACY_DIR_NAME = "legacy-json"
+SCHEMA_VERSION = 1
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS conversations_owner ON conversations (owner);
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bookmarks_owner ON bookmarks (owner);
+CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reports_owner ON reports (owner);
+CREATE TABLE IF NOT EXISTS dashboards (
+    owner TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+class StoreError(Exception):
+    """A project's user store cannot be opened or migrated."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _sanitize_non_finite(value: Any) -> Any:
+    """Replace NaN/inf (not valid JSON) with None, recursively."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _sanitize_non_finite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_non_finite(v) for v in value]
+    return value
+
+
+def _dumps(data: Any) -> str:
+    return json.dumps(_sanitize_non_finite(data), allow_nan=False)
+
+
+class ProjectDB:
+    """One SQLite connection to a project's ``datasight.db``, shared by threads."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            self._conn.close()
+            msg = (
+                f"{self.path} has schema version {version}; this datasight "
+                f"supports up to {SCHEMA_VERSION}. Upgrade datasight."
+            )
+            raise StoreError(msg)
+        with self._conn:
+            self._conn.executescript(_SCHEMA)
+            self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
+        """Run one write in its own transaction."""
+        with self._lock, self._conn:
+            return self._conn.execute(sql, params)
+
+    def owners(self) -> list[str]:
+        """Distinct owners with any content, sorted."""
+        rows = self.query(
+            "SELECT owner FROM conversations UNION SELECT owner FROM bookmarks "
+            "UNION SELECT owner FROM reports UNION SELECT owner FROM dashboards ORDER BY owner"
+        )
+        return [r["owner"] for r in rows]
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
+class _OwnedStore:
+    def __init__(self, db: ProjectDB, owner: str | None) -> None:
+        self._db = db
+        self.owner = owner
+
+    def _writable_owner(self) -> str:
+        if self.owner is None:
+            msg = "This store is a read-only view across owners"
+            raise PermissionError(msg)
+        return self.owner
+
+    def _owner_clause(self) -> tuple[str, tuple[Any, ...]]:
+        if self.owner is None:
+            return "1=1", ()
+        return "owner = ?", (self.owner,)
+
+
+class ConversationStore(_OwnedStore):
+    """Conversations keyed by session ID. Session IDs are unique across owners."""
+
+    def __init__(self, db: ProjectDB, owner: str | None) -> None:
+        super().__init__(db, owner)
+        # Loaded conversations, mutated in place by the chat loop and then saved.
+        # ponytail: unbounded; evict least recently used if memory grows.
+        self._cache: dict[str, dict[str, Any]] = {}
+
+    def owner_of(self, session_id: str) -> str | None:
+        rows = self._db.query("SELECT owner FROM conversations WHERE id = ?", (session_id,))
+        return rows[0]["owner"] if rows else None
+
+    def exists(self, session_id: str) -> bool:
+        return self.owner_of(session_id) is not None
+
+    def get(self, session_id: str) -> dict[str, Any]:
+        """Return the conversation, or a new empty one, for ``session_id``."""
+        if session_id not in self._cache:
+            rows = self._db.query("SELECT data FROM conversations WHERE id = ?", (session_id,))
+            self._cache[session_id] = (
+                json.loads(rows[0]["data"])
+                if rows
+                else {"title": "Untitled", "messages": [], "events": []}
+            )
+        return self._cache[session_id]
+
+    def put(self, session_id: str, data: dict[str, Any]) -> None:
+        """Replace the conversation for ``session_id`` and save it."""
+        self._cache[session_id] = data
+        self.save(session_id)
+
+    def save(self, session_id: str) -> None:
+        owner = self._writable_owner()
+        data = self._cache.get(session_id)
+        if not data:
+            return
+        current = self.owner_of(session_id)
+        if current is not None and current != owner:
+            msg = f"Session {session_id} belongs to another user"
+            raise PermissionError(msg)
+        now = _now()
+        self._db.execute(
+            "INSERT INTO conversations (id, owner, title, data, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
+            "title = excluded.title, data = excluded.data, updated_at = excluded.updated_at",
+            (session_id, owner, str(data.get("title") or ""), _dumps(data), now, now),
+        )
+
+    def delete(self, session_id: str) -> None:
+        owner = self._writable_owner()
+        self._cache.pop(session_id, None)
+        self._db.execute(
+            "DELETE FROM conversations WHERE id = ? AND owner = ?", (session_id, owner)
+        )
+
+    def clear_all(self) -> None:
+        owner = self._writable_owner()
+        self._cache.clear()
+        self._db.execute("DELETE FROM conversations WHERE owner = ?", (owner,))
+
+    def list_all(self) -> list[dict[str, Any]]:
+        """Conversations that have events, oldest first."""
+        where, params = self._owner_clause()
+        rows = self._db.query(
+            "SELECT id, owner, title, "
+            "(SELECT count(*) FROM json_each(data, '$.events') "
+            " WHERE json_extract(value, '$.event') = 'user_message') AS message_count "
+            f"FROM conversations WHERE {where} "
+            "AND json_array_length(data, '$.events') > 0 ORDER BY created_at, id",
+            params,
+        )
+        return [
+            {
+                "session_id": r["id"],
+                "owner": r["owner"],
+                "title": r["title"] or "Untitled",
+                "message_count": r["message_count"],
+            }
+            for r in rows
+        ]
+
+
+class _ItemStore(_OwnedStore):
+    """Rows of ``{"id": ..., **data}`` in one table."""
+
+    _table = ""
+
+    def _rows(self, extra: str = "", params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        where, owner_params = self._owner_clause()
+        rows = self._db.query(
+            f"SELECT id, owner, data FROM {self._table} WHERE {where} {extra} ORDER BY id",
+            owner_params + params,
+        )
+        return [{"id": r["id"], **json.loads(r["data"]), "owner": r["owner"]} for r in rows]
+
+    def list_all(self) -> list[dict[str, Any]]:
+        return self._rows()
+
+    def get(self, item_id: int) -> dict[str, Any] | None:
+        rows = self._rows("AND id = ?", (item_id,))
+        return rows[0] if rows else None
+
+    def _insert(self, data: dict[str, Any]) -> dict[str, Any]:
+        owner = self._writable_owner()
+        now = _now()
+        cursor = self._db.execute(
+            f"INSERT INTO {self._table} (owner, title, data, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (owner, str(data.get("name") or ""), _dumps(data), now, now),
+        )
+        return {"id": cursor.lastrowid, **data, "owner": owner}
+
+    def delete(self, item_id: int) -> None:
+        owner = self._writable_owner()
+        self._db.execute(f"DELETE FROM {self._table} WHERE id = ? AND owner = ?", (item_id, owner))
+
+    def clear(self) -> None:
+        owner = self._writable_owner()
+        self._db.execute(f"DELETE FROM {self._table} WHERE owner = ?", (owner,))
+
+
+class BookmarkStore(_ItemStore):
+    """Bookmarked queries: ``{"id", "sql", "tool", "name", "owner"}``."""
+
+    _table = "bookmarks"
+
+    def add(self, sql: str, tool: str = "run_sql", name: str = "") -> dict[str, Any]:
+        self._writable_owner()
+        for b in self.list_all():
+            if b["sql"] == sql:
+                return b
+        return self._insert({"sql": sql, "tool": tool, "name": name})
+
+
+class ReportStore(_ItemStore):
+    """Saved reports: ``{"id", "sql", "tool", "name", "plotly_spec"?, "owner"}``."""
+
+    _table = "reports"
+
+    def add(
+        self,
+        sql: str,
+        tool: str = "run_sql",
+        name: str = "",
+        plotly_spec: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = {"sql": sql, "tool": tool, "name": name}
+        if plotly_spec is not None:
+            data["plotly_spec"] = plotly_spec
+        return self._insert(data)
+
+    def update(self, report_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
+        owner = self._writable_owner()
+        report = self.get(report_id)
+        if report is None or report["owner"] != owner:
+            return None
+        data = {k: v for k, v in report.items() if k not in ("id", "owner")}
+        for key in ("sql", "name", "plotly_spec"):
+            if key in fields:
+                data[key] = fields[key]
+        self._db.execute(
+            "UPDATE reports SET title = ?, data = ?, updated_at = ? WHERE id = ? AND owner = ?",
+            (str(data.get("name") or ""), _dumps(data), _now(), report_id, owner),
+        )
+        return {"id": report_id, **data, "owner": owner}
+
+
+def _empty_dashboard() -> dict[str, Any]:
+    return {"items": [], "columns": 0, "filters": [], "title": ""}
+
+
+class DashboardStore(_OwnedStore):
+    """One dashboard per owner: ``{"items", "columns", "filters", "title"}``."""
+
+    def __init__(self, db: ProjectDB, owner: str) -> None:
+        super().__init__(db, owner)
+
+    def get_all(self) -> dict[str, Any]:
+        rows = self._db.query("SELECT data FROM dashboards WHERE owner = ?", (self.owner,))
+        if not rows:
+            return _empty_dashboard()
+        data = json.loads(rows[0]["data"])
+        return {
+            "items": list(data.get("items", [])),
+            "columns": data.get("columns", 0),
+            "filters": list(data.get("filters", [])),
+            "title": data.get("title", "") or "",
+        }
+
+    def save_all(
+        self,
+        items: list[dict[str, Any]],
+        columns: int | None = None,
+        filters: list[dict[str, Any]] | None = None,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        owner = self._writable_owner()
+        current = self.get_all()
+        next_id = max((item.get("id", 0) for item in current["items"]), default=0) + 1
+        for item in items:
+            if "id" not in item:
+                item["id"] = next_id
+                next_id += 1
+        data = {
+            "items": items,
+            "columns": current["columns"] if columns is None else columns,
+            "filters": current["filters"] if filters is None else filters,
+            "title": current["title"] if title is None else title,
+        }
+        _upsert_dashboard(self._db, owner, data)
+        return self.get_all()
+
+    def clear(self) -> None:
+        owner = self._writable_owner()
+        self._db.execute("DELETE FROM dashboards WHERE owner = ?", (owner,))
+
+
+def _upsert_dashboard(db: ProjectDB, owner: str, data: dict[str, Any]) -> None:
+    now = _now()
+    db.execute(
+        "INSERT INTO dashboards (owner, title, data, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT (owner) DO UPDATE SET "
+        "title = excluded.title, data = excluded.data, updated_at = excluded.updated_at",
+        (owner, str(data.get("title") or ""), _dumps(data), now, now),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Opening a project's store, and migrating JSON files
+# ---------------------------------------------------------------------------
+
+
+def db_path(project_dir: str | Path) -> Path:
+    return Path(project_dir) / ".datasight" / DB_NAME
+
+
+def _legacy_sources(datasight_dir: Path) -> list[Path]:
+    """Legacy JSON files and the conversations directory, if present."""
+    found = [
+        datasight_dir / name
+        for name in ("bookmarks.json", "reports.json", "dashboard.json")
+        if (datasight_dir / name).is_file()
+    ]
+    conv_dir = datasight_dir / "conversations"
+    if conv_dir.is_dir() and any(conv_dir.glob("*.json")):
+        found.append(conv_dir)
+    return found
+
+
+def has_legacy_json(project_dir: str | Path) -> bool:
+    return bool(_legacy_sources(Path(project_dir) / ".datasight"))
+
+
+def open_project_db(project_dir: str | Path, *, auto_migrate_owner: str | None) -> ProjectDB:
+    """Open ``datasight.db``, first importing legacy JSON files if there are any.
+
+    With ``auto_migrate_owner`` set, legacy files are imported under that owner.
+    Without it (hosted mode), legacy files are an error: importing them under a
+    service account would hide them from their real owner.
+    """
+    if not db_path(project_dir).exists() and has_legacy_json(project_dir):
+        if auto_migrate_owner is None:
+            msg = (
+                f"{project_dir} has user content in JSON files from an earlier datasight. "
+                f"Run 'datasight migrate --project-dir {project_dir} --owner <user>' first."
+            )
+            raise StoreError(msg)
+        report = migrate_legacy_json(project_dir, owner=auto_migrate_owner, skip_bad=True)
+        logger.info(f"Migrated .datasight JSON files into {DB_NAME}: {report.summary()}")
+        for path, error in report.bad_files:
+            logger.warning(f"Left unreadable file in place: {path} ({error})")
+    return ProjectDB(db_path(project_dir))
+
+
+@dataclass
+class MigrationReport:
+    counts: dict[str, int] = field(default_factory=dict)
+    bad_files: list[tuple[Path, str]] = field(default_factory=list)
+    already_migrated: bool = False
+    dry_run: bool = False
+
+    def summary(self) -> str:
+        return ", ".join(f"{n} {kind}" for kind, n in self.counts.items())
+
+
+def _read_json(path: Path, expected: type, bad: list[tuple[Path, str]]) -> Any:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        bad.append((path, str(e)))
+        return None
+    if not isinstance(data, expected):
+        bad.append((path, f"expected a JSON {expected.__name__}"))
+        return None
+    return data
+
+
+def migrate_legacy_json(
+    project_dir: str | Path,
+    *,
+    owner: str,
+    dry_run: bool = False,
+    skip_bad: bool = False,
+) -> MigrationReport:
+    """Import ``.datasight/`` JSON files into ``datasight.db`` under ``owner``.
+
+    All rows are written to a temporary database in one transaction, which is
+    then renamed into place. Existing IDs are kept. Imported files move to
+    ``.datasight/legacy-json/``; unreadable files are reported and left where
+    they are. Raises :class:`StoreError` on unreadable files unless
+    ``skip_bad`` is set, and does nothing if ``datasight.db`` already exists.
+    """
+    datasight_dir = Path(project_dir) / ".datasight"
+    target = datasight_dir / DB_NAME
+    if target.exists():
+        return MigrationReport(already_migrated=True, dry_run=dry_run)
+
+    bad: list[tuple[Path, str]] = []
+    conversations: list[tuple[str, dict[str, Any], Path]] = []
+    conv_dir = datasight_dir / "conversations"
+    if conv_dir.is_dir():
+        for path in sorted(conv_dir.glob("*.json")):
+            data = _read_json(path, dict, bad)
+            if data is not None:
+                conversations.append((path.stem, data, path))
+
+    def read_list(name: str) -> list[dict[str, Any]] | None:
+        path = datasight_dir / name
+        return _read_json(path, list, bad) if path.is_file() else None
+
+    bookmarks = read_list("bookmarks.json")
+    reports = read_list("reports.json")
+    dashboard_path = datasight_dir / "dashboard.json"
+    dashboard = _read_json(dashboard_path, dict, bad) if dashboard_path.is_file() else None
+
+    report = MigrationReport(
+        counts={
+            "conversations": len(conversations),
+            "bookmarks": len(bookmarks or []),
+            "reports": len(reports or []),
+            "dashboards": 1 if dashboard is not None else 0,
+        },
+        bad_files=bad,
+        dry_run=dry_run,
+    )
+    if bad and not skip_bad:
+        listed = "; ".join(f"{p}: {e}" for p, e in bad)
+        msg = f"Unreadable files, nothing migrated (pass --skip-bad to leave them): {listed}"
+        raise StoreError(msg)
+    if dry_run:
+        return report
+
+    _write_new_db(datasight_dir, owner, conversations, bookmarks or [], reports or [], dashboard)
+
+    _move_to_legacy(datasight_dir, [path for _, _, path in conversations], bad)
+    return report
+
+
+def _write_new_db(
+    datasight_dir: Path,
+    owner: str,
+    conversations: list[tuple[str, dict[str, Any], Path]],
+    bookmarks: list[dict[str, Any]],
+    reports: list[dict[str, Any]],
+    dashboard: dict[str, Any] | None,
+) -> None:
+    """Write all rows to a temporary database in one transaction, then rename it."""
+    target = datasight_dir / DB_NAME
+    tmp = datasight_dir / (DB_NAME + ".tmp")
+    for leftover in (tmp, Path(f"{tmp}-wal"), Path(f"{tmp}-shm")):
+        leftover.unlink(missing_ok=True)
+    now = _now()
+    db = ProjectDB(tmp)
+    try:
+        with db._lock, db._conn as conn:
+            for session_id, data, path in conversations:
+                stamp = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+                conn.execute(
+                    "INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?)",
+                    (session_id, owner, str(data.get("title") or ""), _dumps(data), stamp, stamp),
+                )
+            for table, items in (("bookmarks", bookmarks), ("reports", reports)):
+                for item in items:
+                    data = {k: v for k, v in item.items() if k != "id"}
+                    conn.execute(
+                        f"INSERT INTO {table} (id, owner, title, data, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            item.get("id"),
+                            owner,
+                            str(data.get("name") or ""),
+                            _dumps(data),
+                            now,
+                            now,
+                        ),
+                    )
+            if dashboard is not None:
+                data = {**_empty_dashboard(), **dashboard}
+                conn.execute(
+                    "INSERT INTO dashboards VALUES (?, ?, ?, ?, ?)",
+                    (owner, str(data.get("title") or ""), _dumps(data), now, now),
+                )
+    finally:
+        db.close()
+    os.replace(tmp, target)
+
+
+def _move_to_legacy(
+    datasight_dir: Path, conversation_paths: list[Path], bad: list[tuple[Path, str]]
+) -> None:
+    """Move imported files into ``legacy-json/``, leaving unreadable ones in place."""
+    bad_paths = {p for p, _ in bad}
+    legacy = datasight_dir / LEGACY_DIR_NAME
+    legacy.mkdir(exist_ok=True)
+    for path in conversation_paths:
+        (legacy / "conversations").mkdir(exist_ok=True)
+        shutil.move(path, legacy / "conversations" / path.name)
+    for name in ("bookmarks.json", "reports.json", "dashboard.json"):
+        path = datasight_dir / name
+        if path.is_file() and path not in bad_paths:
+            shutil.move(path, legacy / name)

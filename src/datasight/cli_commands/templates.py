@@ -37,16 +37,18 @@ def templates():
     """
 
 
-def _load_project_dashboard(project_dir: str) -> dict[str, Any]:
-    path = Path(project_dir).resolve() / ".datasight" / "dashboard.json"
-    if not path.exists():
-        msg = f"No dashboard found at {path}. Build a dashboard in the web UI first."
+def _load_project_dashboard(project_dir: str, owner: str | None = None) -> dict[str, Any]:
+    from datasight.cli_helpers import open_cli_project_db
+    from datasight.user_store import DashboardStore
+    from datasight.web.hosted import local_user
+
+    owner = owner or local_user()
+    db = open_cli_project_db(str(Path(project_dir).resolve()))
+    dashboard = DashboardStore(db, owner).get_all()
+    if not dashboard["items"]:
+        msg = f"No dashboard found for {owner}. Build a dashboard in the web UI first."
         raise click.ClickException(msg)
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as err:
-        msg = f"Dashboard JSON is invalid: {err}"
-        raise click.ClickException(msg) from err
+    return dashboard
 
 
 def _resolve_project_duckdb(project_dir: str) -> Path | None:
@@ -130,6 +132,11 @@ def _resolve_project_duckdb(project_dir: str) -> Path | None:
     ),
 )
 @click.option("--overwrite", is_flag=True, help="Replace an existing template.")
+@click.option(
+    "--owner",
+    default=None,
+    help="User whose dashboard to save. Defaults to the current user.",
+)
 def template_save(
     name: str,
     project_dir: str,
@@ -138,6 +145,7 @@ def template_save(
     variables: tuple[str, ...],
     variable_regexes: tuple[str, ...],
     overwrite: bool,
+    owner: str | None,
 ):
     """Save the current project dashboard as a reusable template.
 
@@ -173,7 +181,7 @@ def template_save(
             raise click.ClickException(msg)
         var_defs.setdefault(key, {"name": key, "default": ""})["from_filename"] = regex
 
-    dashboard = _load_project_dashboard(project_dir)
+    dashboard = _load_project_dashboard(project_dir, owner)
     try:
         template_obj = build_template(
             name,

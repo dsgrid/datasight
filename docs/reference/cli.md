@@ -60,6 +60,7 @@ datasight [OPTIONS] COMMAND [ARGS]...
 - `generate`: Generate schema_description.md, queries.yaml, measures.yaml, and time_series.yaml from your database.
 - `run`: Start the datasight web UI.
 - `session`: Export and import shareable datasight session archives.
+- `migrate`: Move conversations, bookmarks, reports and the dashboard into datasight.db.
 - `verify`: Verify LLM-generated SQL against expected results.
 - `ask`: Ask a question about your data from the command line.
 - `profile`: Profile your dataset - row counts, date coverage, and column statistics.
@@ -429,6 +430,35 @@ datasight session import [OPTIONS] ARCHIVE_PATH
 | `--project-dir` | Project directory containing .datasight/ state (default: cwd). Default: `.`. |
 | `--session-id` | Import under this session ID instead of the archived ID. |
 | `--overwrite` | Replace an existing session with the same ID. |
+
+### `datasight migrate`
+
+Move conversations, bookmarks, reports and the dashboard into datasight.db.
+
+Earlier versions kept them as JSON files under .datasight/. They are
+imported in one transaction under OWNER, keeping their IDs, and the
+files then move to .datasight/legacy-json/. To roll back, delete
+.datasight/datasight.db and move the files back.
+
+Examples:
+
+```
+datasight migrate --dry-run
+datasight migrate --project-dir /data/eia --owner jdoe
+```
+
+```bash
+datasight migrate [OPTIONS]
+```
+
+**Parameters**
+
+| Name | Details |
+| --- | --- |
+| `--project-dir` | Project directory whose .datasight/ JSON files to migrate. Default: `.`. |
+| `--owner` | User who owns the migrated content. Defaults to the current user. |
+| `--dry-run` | Report what would be migrated; write nothing. |
+| `--skip-bad` | Migrate the readable files and leave unreadable ones in place. |
 
 ### `datasight verify`
 
@@ -1417,6 +1447,7 @@ datasight templates save [OPTIONS] NAME
 | `--var` | Declare a template variable: --var NAME=VALUE. Every occurrence of VALUE in each card's SQL is rewritten to {{NAME}}, and NAME becomes a placeholder that must be resolved at apply time. |
 | `--var-from-filename` | Attach a filename-extraction regex to a variable: --var-from-filename NAME=REGEX. At apply time the regex is run against each input parquet's filename and its first capture group (or whole match) becomes the variable value. Use with --var to also set the save-time literal and default. |
 | `--overwrite` | Replace an existing template. |
+| `--owner` | User whose dashboard to save. Defaults to the current user. |
 
 #### `datasight templates list`
 
