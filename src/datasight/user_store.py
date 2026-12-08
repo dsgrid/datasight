@@ -173,7 +173,12 @@ class ConversationStore(_OwnedStore):
     def get(self, session_id: str) -> dict[str, Any]:
         """Return the conversation, or a new empty one, for ``session_id``."""
         if session_id not in self._cache:
-            rows = self._db.query("SELECT data FROM conversations WHERE id = ?", (session_id,))
+            rows = self._db.query(
+                "SELECT owner, data FROM conversations WHERE id = ?", (session_id,)
+            )
+            if rows and rows[0]["owner"] != self.owner:
+                # Another user's: read fresh each time so their new turns show.
+                return json.loads(rows[0]["data"])
             self._cache[session_id] = (
                 json.loads(rows[0]["data"])
                 if rows
@@ -190,6 +195,9 @@ class ConversationStore(_OwnedStore):
         owner = self._writable_owner()
         data = self._cache.get(session_id)
         if not data:
+            if self.owner_of(session_id) not in (None, owner):
+                msg = f"Session {session_id} belongs to another user"
+                raise PermissionError(msg)
             return
         now = _now()
         # The owner check is part of the upsert, so two first saves can't race.
