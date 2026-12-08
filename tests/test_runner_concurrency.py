@@ -1,7 +1,7 @@
 """DuckDB runner: concurrent queries, timeouts, and hosted-mode file access."""
 
 import asyncio
-import time
+import threading
 
 import pytest
 
@@ -22,18 +22,33 @@ async def test_concurrent_queries_each_get_their_own_cursor(test_duckdb_path):
         runner.close()
 
 
-async def test_timeout_interrupts_the_query(test_duckdb_path):
+async def test_timeout_interrupts_the_query(test_duckdb_path, monkeypatch):
     runner = DuckDBRunner(test_duckdb_path, query_timeout=0.3)
+    finished = threading.Event()
+    execute = runner._execute
+
+    def tracked_execute(sql, cursor=None):
+        try:
+            return execute(sql, cursor)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(runner, "_execute", tracked_execute)
     try:
-        start = time.perf_counter()
         with pytest.raises(QueryTimeoutError):
             await runner.run_sql(SLOW_SQL)
-        # Interrupted, the query releases its thread: the next one runs promptly.
-        df = await runner.run_sql("SELECT 1 AS ok")
-        assert int(df["ok"].iloc[0]) == 1
-        assert time.perf_counter() - start < 5
+        # The timed-out query's own thread stops, rather than running on.
+        assert await asyncio.to_thread(finished.wait, 5)
     finally:
         runner.close()
+
+
+def test_hosted_runners_can_share_a_database_file(test_duckdb_path, monkeypatch):
+    monkeypatch.setenv("DATASIGHT_HOSTED", "1")
+    first = DuckDBRunner(test_duckdb_path)
+    second = DuckDBRunner(test_duckdb_path)  # same DuckDB instance, already locked
+    first.close()
+    second.close()
 
 
 async def test_operator_limits_apply(test_duckdb_path, monkeypatch):

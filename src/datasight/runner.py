@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -117,7 +118,17 @@ def restrict_duckdb_file_access(conn: duckdb.DuckDBPyConnection, database_path: 
     file the server can, including the project's ``.env`` and the process
     environment (API keys). Extensions are loaded first: none can load later.
     The settings are locked, so SQL cannot undo them.
+
+    Connections to one file in one process share a DuckDB instance; a later
+    runner finds it already locked and, if external access is off, reuses it.
     """
+    locked = conn.execute("SELECT current_setting('lock_configuration')").fetchone()
+    if locked and locked[0]:
+        external = conn.execute("SELECT current_setting('enable_external_access')").fetchone()
+        if external and external[0]:
+            msg = f"DuckDB configuration for {database_path} is locked with file access enabled"
+            raise duckdb.InvalidInputException(msg)
+        return
     for extension in ("spatial", "json", "icu"):
         try:
             conn.load_extension(extension)
@@ -374,9 +385,10 @@ class SQLiteRunner:
         """Establish connection to SQLite."""
         try:
             self._conn = sqlite3.connect(self._database_path, check_same_thread=False)
-            # One connection, shared by threads: run one query at a time.
-            # ponytail: serializes SQLite queries; a connection per query if that is slow.
-            self._lock = threading.Lock()
+            # One connection, used only by this one-thread executor: queries queue
+            # here rather than block the shared default executor's threads.
+            # ponytail: one SQLite query at a time; a connection per query if that is slow.
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
             if _hosted():
                 # Users run arbitrary SQL: ATTACH would open any file the server can.
                 self._conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
@@ -388,12 +400,20 @@ class SQLiteRunner:
 
     def close(self) -> None:
         """Close the database connection."""
-        if self._conn:
+        conn, self._conn = self._conn, None  # queries still queued now fail fast
+        if conn is None:
+            return
+
+        def close_quietly() -> None:
             try:
-                self._conn.close()
+                conn.close()
             except sqlite3.Error:
                 pass  # Ignore errors on close
-            self._conn = None
+
+        # Close on the query thread, after any running query: closing a SQLite
+        # connection while another thread uses it can crash the process.
+        self._executor.submit(close_quietly)
+        self._executor.shutdown(wait=False)
 
     def __enter__(self) -> "SQLiteRunner":
         return self
@@ -417,9 +437,8 @@ class SQLiteRunner:
 
             sql = quote_special_identifiers(sql, self.special_identifiers)
         try:
-            with self._lock:
-                cursor = self._conn.execute(sql)
-                rows = cursor.fetchall()
+            cursor = self._conn.execute(sql)
+            rows = cursor.fetchall()
             if not rows:
                 cols = [desc[0] for desc in cursor.description] if cursor.description else []
                 return pd.DataFrame(columns=cols)
@@ -431,9 +450,12 @@ class SQLiteRunner:
 
     async def run_sql(self, sql: str) -> pd.DataFrame:
         """Execute SQL asynchronously with timeout."""
+        if self._conn is None:
+            msg = "SQLiteRunner is closed"
+            raise ConnectionError(msg)
         try:
             return await asyncio.wait_for(
-                asyncio.to_thread(self._execute, sql),
+                asyncio.get_running_loop().run_in_executor(self._executor, self._execute, sql),
                 timeout=self._query_timeout,
             )
         except TimeoutError:
@@ -758,7 +780,6 @@ class SparkConnectRunner:
         hang. Probing here turns it into a fast, actionable error.
         """
         import queue
-        import threading
 
         result_q: queue.Queue = queue.Queue(maxsize=1)
 
@@ -826,7 +847,6 @@ class SparkConnectRunner:
         so a hung gRPC call doesn't keep the process alive.
         """
         import queue
-        import threading
 
         logger.info("Fetching Spark session info (one gRPC call per property)…")
 
