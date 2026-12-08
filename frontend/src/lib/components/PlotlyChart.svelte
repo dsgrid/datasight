@@ -213,7 +213,7 @@
 {:else if html}
   <iframe
     bind:this={iframeEl}
-    sandbox="allow-scripts allow-same-origin allow-downloads"
+    sandbox="allow-scripts allow-downloads"
     srcdoc={html}
     {title}
     onload={syncThemeToIframe}

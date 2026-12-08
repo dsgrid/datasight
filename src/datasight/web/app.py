@@ -600,6 +600,7 @@ _state = AppState()
 # Hosted mode: one state per user.
 # ponytail: never evicted; drop idle users' states if memory matters.
 _user_states: dict[str, AppState] = {}
+_user_states_lock = asyncio.Lock()
 
 
 async def get_state(request: Request) -> AppState:
@@ -608,15 +609,21 @@ async def get_state(request: Request) -> AppState:
         return _state
     user = current_user(request)
     state = _user_states.get(user)
-    if state is None:
-        state = _user_states[user] = AppState(user)
-        auto_load_project = os.environ.get("DATASIGHT_AUTO_LOAD_PROJECT")
-        if auto_load_project:
-            async with state.state_lock:
+    if state is not None:
+        return state
+    # Publish a new state only after auto-load, so no request sees it half loaded.
+    # ponytail: one lock for every user's first request; per-user locks if logins pile up.
+    async with _user_states_lock:
+        state = _user_states.get(user)
+        if state is None:
+            state = AppState(user)
+            auto_load_project = os.environ.get("DATASIGHT_AUTO_LOAD_PROJECT")
+            if auto_load_project:
                 try:
                     await load_project(auto_load_project, state)
                 except ProjectError as e:
                     logger.error(f"Failed to auto-load project {auto_load_project}: {e}")
+            _user_states[user] = state
     return state
 
 
@@ -675,7 +682,7 @@ async def _build_project_health(state: AppState) -> dict[str, Any]:  # noqa: C90
 
     try:
         settings = Settings.from_mapping(
-            env_with_dotenv(env_path if env_path and env_path.exists() else None, override=False)
+            env_with_dotenv(env_path if env_path and env_path.exists() else None, override=True)
         )
         validation_errors = settings.validate()
         add_check(
@@ -1029,7 +1036,7 @@ async def _load_project_resources(project_dir: str, state: AppState) -> None:  #
 
     # Load schema and introspect database
     user_desc = load_schema_description(env.get("SCHEMA_DESCRIPTION_PATH"), project_dir)
-    user_desc = await resolve_schema_description_links(user_desc)
+    user_desc = await resolve_schema_description_links(user_desc, env=env)
 
     schema_config = load_schema_config(None, project_dir)
     allowed_tables: set[str] | None = None
@@ -4779,13 +4786,11 @@ def _resolve_export_db_target(state: AppState) -> tuple[str, str]:
     when no project is loaded, returns ("", db_mode) so the script renders a
     TODO scaffold instead of a hardcoded connection.
     """
-    from datasight.cli import resolve_db_path, resolve_settings
+    from datasight.cli import resolve_db_path
 
-    if not state.project_dir:
-        return "", state.sql_dialect or "duckdb"
-    try:
-        settings, _ = resolve_settings(state.project_dir)
-    except Exception:
+    # The loaded project's settings: the CLI's resolve_settings writes .env into os.environ.
+    settings = state.settings
+    if not state.project_dir or settings is None:
         return "", state.sql_dialect or "duckdb"
     db_mode = settings.database.mode or "duckdb"
     db_path = resolve_db_path(settings, state.project_dir)

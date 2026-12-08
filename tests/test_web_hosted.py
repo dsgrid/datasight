@@ -266,3 +266,48 @@ def test_dashboard_copy_appends_cards(two_users):
     result = client.post("/api/dashboard/copy?owner=alice", headers=BOB).json()
     assert [i["text"] for i in result["items"]] == ["b", "a"]
     assert [i["id"] for i in result["items"]] == [1, 2]
+
+
+def test_other_users_conversations_are_read_fresh(two_users):
+    alice = web_app._user_states["alice"].conversations
+    assert alice is not None
+    alice.put("s1", {"title": "Coal", "messages": [], "events": [{"event": "user_message"}]})
+
+    def bob_sees() -> int:
+        return len(two_users.get("/api/conversations/s1", headers=BOB).json()["events"])
+
+    assert bob_sees() == 1
+    alice.get("s1")["events"].append({"event": "user_message"})
+    alice.save("s1")
+    assert bob_sees() == 2
+
+
+async def test_new_user_state_is_published_only_after_auto_load(hosted, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("DATASIGHT_AUTO_LOAD_PROJECT", hosted)
+    loading = asyncio.Event()
+    original = web_app.load_project
+
+    async def slow_load(path, state):
+        loading.set()
+        await asyncio.sleep(0.05)
+        return await original(path, state)
+
+    monkeypatch.setattr(web_app, "load_project", slow_load)
+    request = SimpleNamespace(state=SimpleNamespace(user="carol"))
+    first = asyncio.create_task(web_app.get_state(request))  # ty: ignore[invalid-argument-type]
+    await loading.wait()
+    second = await web_app.get_state(request)  # ty: ignore[invalid-argument-type]
+    assert second.project_loaded
+    assert await first is second
+
+
+def test_python_export_does_not_change_the_process_environment(two_users, hosted):
+    import os
+
+    Path(hosted, ".env").write_text("DATASIGHT_LEAK_CHECK=1\n", encoding="utf-8")
+    db_path, db_mode = web_app._resolve_export_db_target(web_app._user_states["alice"])
+    assert db_mode == "duckdb" and db_path.endswith(".duckdb")
+    assert "DATASIGHT_LEAK_CHECK" not in os.environ
