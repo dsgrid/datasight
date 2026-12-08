@@ -1,13 +1,13 @@
 """Hosted-mode turn limits."""
 
 import asyncio
-import json
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 import datasight.web.app as web_app
+from datasight.user_store import ProjectDB, QueryLogStore
 from datasight.web.throttle import TurnLimiter
 
 
@@ -37,39 +37,38 @@ def test_turns_per_minute(monkeypatch):
     assert "2 questions per minute" in (limiter.admit("alice") or "")
 
 
+def _log_cost(database: Path, user: str, amount: float, timestamp: str | None = None) -> None:
+    timestamp = timestamp or datetime.now(timezone.utc).isoformat()
+    entry = {"type": "cost", "timestamp": timestamp, "estimated_cost": amount}
+    QueryLogStore(ProjectDB(database), user).add(entry)
+
+
 def test_daily_budget_from_query_log(tmp_path, monkeypatch):
     monkeypatch.setenv("DATASIGHT_MAX_COST_USD_PER_USER_PER_DAY", "1.00")
-    log = tmp_path / "query_log.jsonl"
-    today = datetime.now(timezone.utc).isoformat()
-
-    def cost(user, amount, timestamp=today):
-        entry = {"type": "cost", "user": user, "timestamp": timestamp, "estimated_cost": amount}
-        with open(log, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
-
-    cost("alice", 0.6)
-    cost("alice", 5.0, timestamp="2020-01-01T00:00:00+00:00")
-    cost("bob", 5.0)
+    database = tmp_path / "datasight.db"
+    _log_cost(database, "alice", 0.6)
+    _log_cost(database, "alice", 5.0, timestamp="2020-01-01T00:00:00+00:00")
+    _log_cost(database, "bob", 5.0)
     limiter = TurnLimiter()
-    assert limiter.admit("alice", [log]) is None
+    assert limiter.admit("alice", [database]) is None
     limiter.release("alice")
-    cost("alice", 0.5)  # read incrementally on the next check
-    assert "budget" in (limiter.admit("alice", [log]) or "")
-    assert "budget" in (limiter.admit("bob", [log]) or "")
-    assert limiter.admit("carol", [log]) is None
+    _log_cost(database, "alice", 0.5)
+    assert "budget" in (limiter.admit("alice", [database]) or "")
+    assert "budget" in (limiter.admit("bob", [database]) or "")
+    assert limiter.admit("carol", [database]) is None
 
 
-def test_daily_budget_spans_project_logs(tmp_path, monkeypatch):
+def test_daily_budget_spans_project_databases(tmp_path, monkeypatch):
     monkeypatch.setenv("DATASIGHT_MAX_COST_USD_PER_USER_PER_DAY", "1.00")
-    today = datetime.now(timezone.utc).isoformat()
-    logs = [tmp_path / "a.jsonl", tmp_path / "b.jsonl"]
-    for log in logs:
-        entry = {"type": "cost", "user": "alice", "timestamp": today, "estimated_cost": 0.6}
-        log.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    databases = [tmp_path / "a.db", tmp_path / "b.db", tmp_path / "missing.db"]
+    for database in databases[:2]:
+        _log_cost(database, "alice", 0.6)
     limiter = TurnLimiter()
-    assert limiter.admit("alice", logs[:1] * 2) is None  # a log listed twice counts once
+    # A database listed twice counts once, and a missing one counts nothing.
+    assert limiter.admit("alice", [databases[0], databases[0], databases[2]]) is None
     limiter.release("alice")
-    assert "budget" in (limiter.admit("alice", logs) or "")
+    assert "budget" in (limiter.admit("alice", databases) or "")
+    assert not databases[2].exists()
 
 
 async def test_turns_queue_when_slots_are_full(monkeypatch):
@@ -146,6 +145,7 @@ def test_hosted_summary_logs_its_cost_and_frees_the_turn(monkeypatch, project_di
         web_app._shared_projects.clear()
     assert "event: done" in response.text
     assert limiter.admit("alice") is None  # the summary's turn was released
-    log = Path(project_dir, ".datasight", "query_log.jsonl").read_text(encoding="utf-8")
-    costs = [json.loads(line) for line in log.splitlines() if '"cost"' in line]
-    assert [(c["user"], c["user_question"]) for c in costs] == [("alice", "(dataset summary)")]
+    database = ProjectDB(Path(project_dir, ".datasight", "datasight.db"))
+    costs = [e for e in QueryLogStore(database, None).recent() if e.get("type") == "cost"]
+    assert [c["user_question"] for c in costs] == ["(dataset summary)"]
+    assert database.owners() == ["alice"]

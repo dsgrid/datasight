@@ -6,8 +6,8 @@ Operator settings (environment variables):
   all users; further turns wait in line.
 - ``DATASIGHT_TURNS_PER_MINUTE`` (default 10): turns one user may start per minute.
 - ``DATASIGHT_MAX_COST_USD_PER_USER_PER_DAY`` (default: no limit): estimated LLM
-  cost one user may spend per UTC day, summed from the query logs of every
-  project the caller names.
+  cost one user may spend per UTC day, summed from the query logs in every
+  project database the caller names.
 
 Every user may also run only one turn at a time.
 
@@ -18,12 +18,12 @@ shared storage (Redis, DynamoDB) before running several.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
+import sqlite3
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Iterable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -42,32 +42,21 @@ def _today() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
-class _CostTally:
-    """Per-user, per-day cost from a query log, read incrementally."""
-
-    def __init__(self) -> None:
-        self._offset = 0
-        self._costs: dict[tuple[str, str], float] = {}
-
-    def cost(self, path: Path, user: str, day: str) -> float:
-        try:
-            with open(path, "rb") as f:
-                f.seek(self._offset)
-                chunk = f.read()
-        except OSError:
-            return self._costs.get((user, day), 0.0)
-        end = chunk.rfind(b"\n") + 1  # leave a partly written last line for next time
-        for line in chunk[:end].splitlines():
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if entry.get("type") != "cost" or not entry.get("estimated_cost"):
-                continue
-            key = (str(entry.get("user", "")), str(entry.get("timestamp", ""))[:10])
-            self._costs[key] = self._costs.get(key, 0.0) + float(entry["estimated_cost"])
-        self._offset += end
-        return self._costs.get((user, day), 0.0)
+def _spent(database: Path, user: str, day: str) -> float:
+    """Estimated LLM cost ``user`` logged on ``day`` in the project database ``database``."""
+    # ponytail: scans the user's query log rows on every check; add an index on
+    # (owner, type, created_at) if logs grow large.
+    try:
+        uri = f"{database.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            row = conn.execute(
+                "SELECT SUM(json_extract(data, '$.estimated_cost')) FROM query_log "
+                "WHERE owner = ? AND type = 'cost' AND substr(created_at, 1, 10) = ?",
+                (user, day),
+            ).fetchone()
+    except sqlite3.Error:  # no database yet, or one from before the query log moved here
+        return 0.0
+    return float(row[0] or 0.0)
 
 
 # A reservation whose stream never started (the client left before the body
@@ -79,17 +68,16 @@ class TurnLimiter:
     def __init__(self) -> None:
         self._active: dict[str, float] = {}  # user -> when their turn was admitted
         self._starts: dict[str, deque[float]] = {}
-        self._tallies: dict[Path, _CostTally] = {}
         self._slots: asyncio.Semaphore | None = None
         self._waiting = 0
 
-    def admit(self, user: str, query_logs: Iterable[Path] = ()) -> str | None:
+    def admit(self, user: str, databases: Iterable[Path] = ()) -> str | None:
         """Reserve a turn for ``user``, or return why they may not start one.
 
         Checking and reserving happen in one synchronous step, so two requests
         can't both pass. Call :meth:`release` when an admitted turn ends.
         """
-        refusal = self._refusal(user, query_logs)
+        refusal = self._refusal(user, databases)
         if refusal is None:
             now = time.monotonic()
             self._active[user] = now
@@ -99,7 +87,7 @@ class TurnLimiter:
     def release(self, user: str) -> None:
         self._active.pop(user, None)
 
-    def _refusal(self, user: str, query_logs: Iterable[Path]) -> str | None:
+    def _refusal(self, user: str, databases: Iterable[Path]) -> str | None:
         now = time.monotonic()
         admitted = self._active.get(user)
         if admitted is not None and now - admitted < _STALE_RESERVATION_SECONDS:
@@ -113,10 +101,7 @@ class TurnLimiter:
         budget = _env_number("DATASIGHT_MAX_COST_USD_PER_USER_PER_DAY", None)
         if budget is not None:
             today = _today()
-            spent = sum(
-                self._tallies.setdefault(log, _CostTally()).cost(log, user, today)
-                for log in set(query_logs)
-            )
+            spent = sum(_spent(database, user, today) for database in set(databases))
             if spent >= budget:
                 return f"You have used today's LLM budget of ${budget:.2f}."
         return None

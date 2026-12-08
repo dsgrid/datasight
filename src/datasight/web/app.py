@@ -140,6 +140,7 @@ from datasight.user_store import (
     ReportStore,
     StoreError,
     _empty_dashboard,
+    db_path as user_db_path,
     open_project_db,
     sanitize_non_finite,
 )
@@ -4652,12 +4653,8 @@ def _throttled_stream(
     """Stream an LLM turn; in hosted mode, refuse it (429) or queue it behind others."""
     if not is_hosted():
         return StreamingResponse(events(), media_type="text/event-stream")
-    # The budget spans projects: every catalog project's default log, and this one's.
-    # ponytail: a custom QUERY_LOG_PATH counts only once its project is loaded.
-    logs = [Path(p, ".datasight", "query_log.jsonl") for p in project_catalog()]
-    if state.query_logger:
-        logs.append(Path(state.query_logger.path))
-    refusal = _turn_limiter.admit(state.user, logs)
+    # The budget spans every catalog project's query log.
+    refusal = _turn_limiter.admit(state.user, [user_db_path(p) for p in project_catalog()])
     if refusal:
         return JSONResponse({"error": refusal}, status_code=429)
 
