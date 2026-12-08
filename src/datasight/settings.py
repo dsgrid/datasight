@@ -10,9 +10,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Literal, cast
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 from datasight.exceptions import ConfigurationError
 from datasight.runner import DEFAULT_SPARK_MAX_RESULT_BYTES
@@ -133,6 +134,18 @@ def load_global_env(*, override: bool = False) -> bool:
         return False
     load_dotenv(path, override=override)
     return True
+
+
+def env_with_dotenv(env_path: str | Path | None, *, override: bool) -> dict[str, str]:
+    """``os.environ`` merged with a ``.env`` file, without changing ``os.environ``.
+
+    With ``override``, the file's values win (project config over the shell's);
+    without it, the shell's do.
+    """
+    values = (
+        {k: v for k, v in dotenv_values(env_path).items() if v is not None} if env_path else {}
+    )
+    return {**os.environ, **values} if override else {**values, **os.environ}
 
 
 def capture_original_env() -> None:
@@ -318,13 +331,17 @@ class Settings:
         """
         if env_path:
             load_dotenv(env_path, override=override)
+        return cls.from_mapping(os.environ)
 
+    @classmethod
+    def from_mapping(cls, env: Mapping[str, str]) -> Settings:
+        """Build settings from ``env`` (e.g. :func:`env_with_dotenv`) without reading ``os.environ``."""
         # Validate LLM provider against the factory's registry so both sides
         # stay in sync. ``cast`` is safe after the membership check above:
         # the raw string matches one of the ``LLMProvider`` literal values.
         from datasight.llm import SUPPORTED_PROVIDERS
 
-        llm_provider_raw = os.environ.get("LLM_PROVIDER", "anthropic")
+        llm_provider_raw = env.get("LLM_PROVIDER", "anthropic")
         if llm_provider_raw == "github":
             msg = (
                 "LLM_PROVIDER=github is no longer supported: datasight dropped "
@@ -338,7 +355,7 @@ class Settings:
         llm_provider = cast("LLMProvider", llm_provider_raw)
 
         # Normalize DB_MODE (accept 'local' as alias for 'duckdb')
-        db_mode_raw = os.environ.get("DB_MODE", "duckdb")
+        db_mode_raw = env.get("DB_MODE", "duckdb")
         match db_mode_raw:
             case "local" | "duckdb":
                 db_mode: DBMode = "duckdb"
@@ -358,51 +375,49 @@ class Settings:
         return cls(
             llm=LLMSettings(
                 provider=llm_provider,
-                anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
-                anthropic_model=os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5"),
-                anthropic_base_url=os.environ.get("ANTHROPIC_BASE_URL"),
-                ollama_base_url=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
-                ollama_model=os.environ.get("OLLAMA_MODEL", "qwen2.5:7b"),
-                openai_api_key=os.environ.get("OPENAI_API_KEY", ""),
-                openai_model=os.environ.get("OPENAI_MODEL", "gpt-6-luna"),
-                openai_base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-                timeout=_safe_float(os.environ.get("LLM_TIMEOUT", ""), 120.0),
+                anthropic_api_key=env.get("ANTHROPIC_API_KEY", ""),
+                anthropic_model=env.get("ANTHROPIC_MODEL", "claude-haiku-5-5"),
+                anthropic_base_url=env.get("ANTHROPIC_BASE_URL"),
+                ollama_base_url=env.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
+                ollama_model=env.get("OLLAMA_MODEL", "qwen2.5:7b"),
+                openai_api_key=env.get("OPENAI_API_KEY", ""),
+                openai_model=env.get("OPENAI_MODEL", "gpt-6-luna"),
+                openai_base_url=env.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+                timeout=_safe_float(env.get("LLM_TIMEOUT", ""), 120.0),
             ),
             database=DatabaseSettings(
                 mode=db_mode,
-                path=os.environ.get("DB_PATH", "database.duckdb"),
-                flight_uri=os.environ.get("FLIGHT_SQL_URI", "grpc://localhost:31337"),
-                flight_token=os.environ.get("FLIGHT_SQL_TOKEN"),
-                flight_username=os.environ.get("FLIGHT_SQL_USERNAME"),
-                flight_password=os.environ.get("FLIGHT_SQL_PASSWORD"),
-                postgres_host=os.environ.get("POSTGRES_HOST", "localhost"),
-                postgres_port=_safe_int(os.environ.get("POSTGRES_PORT", ""), 5432),
-                postgres_database=os.environ.get("POSTGRES_DATABASE", ""),
-                postgres_user=os.environ.get("POSTGRES_USER", ""),
-                postgres_password=os.environ.get("POSTGRES_PASSWORD", ""),
-                postgres_url=os.environ.get("POSTGRES_URL", ""),
-                postgres_sslmode=os.environ.get("POSTGRES_SSLMODE", "prefer"),
-                spark_remote=os.environ.get("SPARK_REMOTE", "sc://localhost:15002"),
-                spark_token=os.environ.get("SPARK_TOKEN") or None,
+                path=env.get("DB_PATH", "database.duckdb"),
+                flight_uri=env.get("FLIGHT_SQL_URI", "grpc://localhost:31337"),
+                flight_token=env.get("FLIGHT_SQL_TOKEN"),
+                flight_username=env.get("FLIGHT_SQL_USERNAME"),
+                flight_password=env.get("FLIGHT_SQL_PASSWORD"),
+                postgres_host=env.get("POSTGRES_HOST", "localhost"),
+                postgres_port=_safe_int(env.get("POSTGRES_PORT", ""), 5432),
+                postgres_database=env.get("POSTGRES_DATABASE", ""),
+                postgres_user=env.get("POSTGRES_USER", ""),
+                postgres_password=env.get("POSTGRES_PASSWORD", ""),
+                postgres_url=env.get("POSTGRES_URL", ""),
+                postgres_sslmode=env.get("POSTGRES_SSLMODE", "prefer"),
+                spark_remote=env.get("SPARK_REMOTE", "sc://localhost:15002"),
+                spark_token=env.get("SPARK_TOKEN") or None,
                 spark_max_result_bytes=_safe_int(
-                    os.environ.get("SPARK_MAX_RESULT_BYTES", ""),
+                    env.get("SPARK_MAX_RESULT_BYTES", ""),
                     DEFAULT_SPARK_MAX_RESULT_BYTES,
                 ),
             ),
             app=AppSettings(
-                port=_safe_int(os.environ.get("PORT", ""), 8084),
-                confirm_sql=os.environ.get("CONFIRM_SQL", "").lower() in ("1", "true", "yes"),
-                explain_sql=os.environ.get("EXPLAIN_SQL", "").lower() in ("1", "true", "yes"),
-                clarify_sql=os.environ.get("CLARIFY_SQL", "1").lower() not in ("0", "false", "no"),
-                show_provenance=os.environ.get("SHOW_PROVENANCE", "").lower()
-                in ("1", "true", "yes"),
-                street_basemap=os.environ.get("STREET_BASEMAP", "").lower()
-                in ("1", "true", "yes"),
-                sql_cache_max_bytes=_safe_int(os.environ.get("SQL_CACHE_MAX_BYTES", ""), 1 << 30),
+                port=_safe_int(env.get("PORT", ""), 8084),
+                confirm_sql=env.get("CONFIRM_SQL", "").lower() in ("1", "true", "yes"),
+                explain_sql=env.get("EXPLAIN_SQL", "").lower() in ("1", "true", "yes"),
+                clarify_sql=env.get("CLARIFY_SQL", "1").lower() not in ("0", "false", "no"),
+                show_provenance=env.get("SHOW_PROVENANCE", "").lower() in ("1", "true", "yes"),
+                street_basemap=env.get("STREET_BASEMAP", "").lower() in ("1", "true", "yes"),
+                sql_cache_max_bytes=_safe_int(env.get("SQL_CACHE_MAX_BYTES", ""), 1 << 30),
                 max_cost_usd_per_turn=_safe_optional_float(
-                    os.environ.get("MAX_COST_USD_PER_TURN", ""), 1.0
+                    env.get("MAX_COST_USD_PER_TURN", ""), 1.0
                 ),
-                max_output_tokens=_safe_int(os.environ.get("MAX_OUTPUT_TOKENS", ""), 0) or None,
+                max_output_tokens=_safe_int(env.get("MAX_OUTPUT_TOKENS", ""), 0) or None,
             ),
         )
 
