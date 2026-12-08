@@ -75,9 +75,16 @@ The JSON files are moved to `.datasight/legacy-json/`.
 
 Users can run any SQL. In hosted mode a DuckDB connection can read only its
 database file and the directories in `DATASIGHT_DUCKDB_ALLOWED_DIRS`
-(separated by `:`); add the directories of any files the database's views
-read. Other files, including `.env` and the process environment, cannot be
-read.
+(separated by `:`), including everything beneath them. Add the directories
+of any files the database's views read, but only directories that hold
+nothing but data:
+
+!!! warning
+    Never allow a project directory itself, or any directory above one. SQL
+    could then read the project's `.env` (API keys) and `.datasight/`
+    (every user's content). Keep view data in a subdirectory such as
+    `data/` and allow that.
+
 A SQLite project cannot `ATTACH` other databases. For PostgreSQL, Spark
 and Flight SQL projects, the database server decides what SQL can reach:
 connect with a role that can only read the project's data.
