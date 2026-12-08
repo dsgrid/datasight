@@ -1,5 +1,6 @@
 <script lang="ts">
   import { settingsStore } from "$lib/stores/settings.svelte";
+  import { sessionStore } from "$lib/stores/session.svelte";
   import { saveSettings, loadProjectHealth } from "$lib/api/settings";
   import LlmConfigForm from "./LlmConfigForm.svelte";
   import ProjectHealth from "./ProjectHealth.svelte";
@@ -239,7 +240,9 @@
             {settingsStore.llmConnected ? "Connected" : "Not configured"}
           </span>
         </div>
-        <LlmConfigForm compact />
+        {#if !sessionStore.hosted}
+          <LlmConfigForm compact />
+        {/if}
       </div>
 
       <!-- Project Health -->

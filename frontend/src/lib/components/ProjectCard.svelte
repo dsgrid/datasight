@@ -1,6 +1,7 @@
 <script lang="ts">
   import { loadProject, loadRecentProjects } from "$lib/api/projects";
   import { sidebarStore } from "$lib/stores/sidebar.svelte";
+  import { sessionStore } from "$lib/stores/session.svelte";
   import { onMount } from "svelte";
 
   interface Props {
@@ -72,7 +73,7 @@
       class="flex flex-col"
       style="gap: 4px; margin-bottom: 12px; max-height: 180px; overflow-y: auto;"
     >
-      {#each sidebarStore.recentProjectsCache.slice(0, 5) as project}
+      {#each sidebarStore.recentProjectsCache.slice(0, sessionStore.hosted ? undefined : 5) as project}
         <button
           class="flex items-center w-full text-left cursor-pointer
             border border-border hover:bg-bg transition-[background] duration-150"
@@ -93,10 +94,11 @@
     </div>
   {:else}
     <div class="text-text-secondary" style="font-size: 0.8rem; margin-bottom: 12px;">
-      No recent projects
+      {sessionStore.hosted ? "No projects are configured" : "No recent projects"}
     </div>
   {/if}
 
+  {#if !sessionStore.hosted}
   <div class="flex" style="gap: 8px;">
     <input
       type="text"
@@ -118,6 +120,7 @@
       {loading ? "Loading..." : "Open"}
     </button>
   </div>
+  {/if}
   {#if error}
     <p style="font-size: 0.75rem; color: #e55; margin-top: 8px;">{error}</p>
   {/if}

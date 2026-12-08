@@ -168,7 +168,7 @@
               >
                 Ask
               </button>
-              {#if sessionStore.sqlDialect === "duckdb"}
+              {#if sessionStore.sqlDialect === "duckdb" && !sessionStore.hosted}
                 <button
                   class="cursor-pointer transition-all duration-150
                     hover:text-teal hover:border-teal"

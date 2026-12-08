@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import datasight.web.app as web_app
+from datasight.web.hosted import local_user
 
 from tests._env_helpers import scrub_datasight_env
 
@@ -74,6 +75,8 @@ def test_ui_boot_contract_when_unloaded(isolated_web_state: None) -> None:
         llm_settings_response = client.get("/api/settings/llm")
 
     assert project_response.json() == {
+        "hosted": False,
+        "user": local_user(),
         "loaded": False,
         "path": None,
         "name": None,
@@ -131,6 +134,8 @@ def test_ui_boot_contract_when_project_loaded(isolated_web_state: None, project_
 
     project_payload = project_response.json()
     assert project_payload == {
+        "hosted": False,
+        "user": local_user(),
         "loaded": True,
         "path": project_path,
         "name": Path(project_path).name,

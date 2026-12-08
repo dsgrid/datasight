@@ -1,0 +1,97 @@
+"""Hosted (multi-user) mode for the datasight web server.
+
+With ``DATASIGHT_HOSTED=1`` an upstream layer authenticates users and names
+the user on every request in a trusted header. The server then:
+
+- rejects ``/api`` requests that carry no valid user name;
+- serves only the projects listed in ``DATASIGHT_PROJECTS``;
+- refuses endpoints that reach the server's filesystem or change a project.
+
+Only the upstream layer may be able to reach the server: anyone who can
+connect to it directly can send any user name.
+"""
+
+from __future__ import annotations
+
+import getpass
+import os
+import re
+from pathlib import Path
+
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+DEFAULT_USER_HEADER = "X-Datasight-User"
+
+# Letters, digits and the punctuation found in user names and email addresses.
+# User names become storage keys, so nothing else is accepted.
+_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@+-]{0,127}$")
+
+# (method or "*", path prefix) pairs refused in hosted mode.
+_BLOCKED: tuple[tuple[str, str], ...] = (
+    ("*", "/api/explore"),
+    ("*", "/api/add-files"),
+    ("*", "/api/projects/validate"),
+    ("DELETE", "/api/projects/recent/"),
+    ("POST", "/api/settings/llm"),
+    ("*", "/api/tidy"),
+    ("POST", "/api/measures/editor"),
+)
+
+
+def is_hosted() -> bool:
+    return os.environ.get("DATASIGHT_HOSTED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def user_header() -> str:
+    return os.environ.get("DATASIGHT_USER_HEADER", "").strip() or DEFAULT_USER_HEADER
+
+
+def local_user() -> str:
+    """Owner of content created in single-user (local) mode."""
+    try:
+        return getpass.getuser()
+    except Exception:
+        return "local"
+
+
+def valid_user(name: str) -> bool:
+    return bool(_USER_RE.fullmatch(name))
+
+
+def project_catalog() -> list[str]:
+    """Resolved project directories from ``DATASIGHT_PROJECTS`` (``os.pathsep``-separated)."""
+    raw = os.environ.get("DATASIGHT_PROJECTS", "")
+    return [str(Path(p).expanduser().resolve()) for p in raw.split(os.pathsep) if p.strip()]
+
+
+def in_catalog(path: str) -> bool:
+    return str(Path(path).expanduser().resolve()) in project_catalog()
+
+
+def _blocked(method: str, path: str) -> bool:
+    return any((m == "*" or m == method) and path.startswith(p) for m, p in _BLOCKED)
+
+
+async def identity_middleware(request: Request, call_next):
+    """Set ``request.state.user``; in hosted mode, require it and refuse local-only routes."""
+    if not is_hosted():
+        request.state.user = local_user()
+        return await call_next(request)
+
+    path = request.url.path
+    if not path.startswith("/api/"):
+        return await call_next(request)
+
+    user = request.headers.get(user_header(), "").strip()
+    if not valid_user(user):
+        return JSONResponse({"error": "Missing or invalid user"}, status_code=401)
+    if _blocked(request.method, path):
+        return JSONResponse({"error": "Not available in hosted mode"}, status_code=403)
+    request.state.user = user
+    return await call_next(request)
+
+
+def current_user(request: Request) -> str:
+    """The caller, as set by :func:`identity_middleware`."""
+    return getattr(request.state, "user", None) or local_user()

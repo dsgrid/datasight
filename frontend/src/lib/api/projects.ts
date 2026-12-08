@@ -7,6 +7,8 @@ import type { RecentProject } from "$lib/stores/sidebar.svelte";
 import type { TableInfo } from "$lib/stores/schema.svelte";
 
 export interface ProjectStatus {
+  hosted?: boolean;
+  user?: string;
   loaded: boolean;
   path: string | null;
   name: string | null;

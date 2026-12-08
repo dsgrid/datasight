@@ -19,6 +19,9 @@ function createSessionStore() {
   let ephemeralTablesInfo = $state<EphemeralTableInfo[]>([]);
   let hasTimeSeries = $state(false);
   let sqlDialect = $state("duckdb");
+  // Hosted (multi-user) server: no local files, project catalog only.
+  let hosted = $state(false);
+  let user = $state("");
 
   return {
     get sessionId() {
@@ -69,6 +72,19 @@ function createSessionStore() {
     },
     set sqlDialect(v: string) {
       sqlDialect = v;
+    },
+
+    get hosted() {
+      return hosted;
+    },
+    set hosted(v: boolean) {
+      hosted = v;
+    },
+    get user() {
+      return user;
+    },
+    set user(v: string) {
+      user = v;
     },
 
     /** Reset session for a new project or explore. */
