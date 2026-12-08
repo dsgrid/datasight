@@ -13,6 +13,19 @@
   import ConversationsList from "./ConversationsList.svelte";
   import MeasureEditor from "./MeasureEditor.svelte";
   import AddFilesInput from "./AddFilesInput.svelte";
+  import { viewOwnerContent } from "$lib/api/saved";
+  import { copyDashboard } from "$lib/api/dashboard";
+  import { toastStore } from "$lib/stores/toast.svelte";
+
+  async function handleCopyDashboard() {
+    const owner = sidebarStore.viewOwner;
+    try {
+      await copyDashboard(owner);
+      toastStore.show(`Copied ${owner}'s dashboard cards to your dashboard`, "success");
+    } catch (e) {
+      toastStore.show(e instanceof Error ? e.message : "Copy failed", "error");
+    }
+  }
 
   interface Props {
     onOpenMeasureEditor: () => void;
@@ -75,6 +88,40 @@
     {#if sessionStore.isEphemeralSession}
       <div style="padding: 8px 12px; border-bottom: 1px solid var(--border);">
         <AddFilesInput />
+      </div>
+    {/if}
+
+    {#if sessionStore.hosted && sidebarStore.users.length > 1}
+      <div
+        class="text-text-secondary"
+        style="padding: 8px 16px; border-bottom: 1px solid var(--border); font-size: 0.75rem;"
+      >
+        <label class="flex items-center" style="gap: 6px;">
+          Saved content of
+          <select
+            class="flex-1 border border-border bg-bg text-text-primary"
+            style="padding: 2px 4px; border-radius: 6px; font-size: 0.75rem;"
+            value={sidebarStore.viewOwner}
+            onchange={(e) => viewOwnerContent(e.currentTarget.value)}
+          >
+            <option value="">me</option>
+            {#each sidebarStore.users.filter((u) => u !== sessionStore.user) as user (user)}
+              <option value={user}>{user}</option>
+            {/each}
+          </select>
+        </label>
+        {#if sidebarStore.viewOwner}
+          <div style="margin-top: 4px;">
+            Read-only. Copy items to make them yours.
+            <button
+              class="text-teal hover:underline cursor-pointer"
+              style="font-size: 0.75rem;"
+              onclick={handleCopyDashboard}
+            >
+              Copy dashboard cards
+            </button>
+          </div>
+        {/if}
       </div>
     {/if}
 

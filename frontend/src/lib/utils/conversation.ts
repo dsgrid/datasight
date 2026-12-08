@@ -221,6 +221,7 @@ export async function switchConversation(sessionId: string): Promise<boolean> {
     queriesStore.sessionQueries = replay.queries;
     queriesStore.sessionTotalCost = replay.totalCost;
     sessionStore.sessionId = sessionId;
+    sessionStore.readOnlyOwner = data.read_only ? (data.owner ?? "") : "";
     applyDashboardData(data.dashboard || { items: [], columns: 0, filters: [] });
     dashboardStore.currentView = "chat";
     return true;

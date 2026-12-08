@@ -8,6 +8,8 @@ import type { DashboardFilter, DashboardItem } from "$lib/stores/dashboard.svelt
 export interface ConversationData {
   events: unknown[];
   title: string;
+  owner?: string;
+  read_only?: boolean;
   dashboard?: {
     items: DashboardItem[];
     columns: number;
@@ -15,10 +17,47 @@ export interface ConversationData {
   };
 }
 
+/** ``?owner=`` for the user whose content the sidebar shows (none for one's own). */
+function ownerQuery(): string {
+  const owner = sidebarStore.viewOwner;
+  return owner ? `?owner=${encodeURIComponent(owner)}` : "";
+}
+
+// ── Sharing ──
+
+export async function loadUsers(): Promise<string[]> {
+  const data = await fetchJson<{ users: string[]; me: string }>("/api/users");
+  sidebarStore.users = data.users;
+  return data.users;
+}
+
+/** List another user's saved content in the sidebar ("" = one's own). */
+export async function viewOwnerContent(owner: string): Promise<void> {
+  sidebarStore.viewOwner = owner;
+  await Promise.allSettled([loadBookmarks(), loadReports(), loadConversations()]);
+}
+
+export async function copyBookmark(id: string): Promise<void> {
+  await postJson(`/api/bookmarks/${encodeURIComponent(id)}/copy`, {});
+}
+
+export async function copyReport(id: string): Promise<void> {
+  await postJson(`/api/reports/${encodeURIComponent(id)}/copy`, {});
+}
+
+/** Copy a conversation into the caller's own; returns the new session ID. */
+export async function copyConversation(sessionId: string): Promise<string> {
+  const data = await postJson<{ session_id: string }>(
+    `/api/conversations/${encodeURIComponent(sessionId)}/copy`,
+    {},
+  );
+  return data.session_id;
+}
+
 // ── Bookmarks ──
 
 export async function loadBookmarks(): Promise<Bookmark[]> {
-  const data = await fetchJson<{ bookmarks: Bookmark[] }>("/api/bookmarks");
+  const data = await fetchJson<{ bookmarks: Bookmark[] }>("/api/bookmarks" + ownerQuery());
   sidebarStore.bookmarksCache = data.bookmarks;
   return data.bookmarks;
 }
@@ -50,7 +89,7 @@ export async function clearBookmarks(): Promise<void> {
 // ── Reports ──
 
 export async function loadReports(): Promise<Report[]> {
-  const data = await fetchJson<{ reports: Report[] }>("/api/reports");
+  const data = await fetchJson<{ reports: Report[] }>("/api/reports" + ownerQuery());
   sidebarStore.reportsCache = data.reports;
   return data.reports;
 }
@@ -109,7 +148,7 @@ export async function runReport(id: string): Promise<{
 
 export async function loadConversations(): Promise<Conversation[]> {
   const data = await fetchJson<{ conversations: Conversation[] }>(
-    "/api/conversations",
+    "/api/conversations" + ownerQuery(),
   );
   sidebarStore.conversationsCache = data.conversations;
   return data.conversations;

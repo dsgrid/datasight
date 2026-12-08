@@ -5,8 +5,15 @@
     clearReports,
     runReport,
     updateReport,
+    copyReport,
   } from "$lib/api/saved";
   import { chatStore } from "$lib/stores/chat.svelte";
+  import { toastStore } from "$lib/stores/toast.svelte";
+
+  async function handleCopy(id: string) {
+    await copyReport(id);
+    toastStore.show("Copied to your reports", "success");
+  }
 
   let editingReport = $state<string | null>(null);
   let editName = $state("");
@@ -148,20 +155,30 @@
           class="absolute right-1 top-1/2 -translate-y-1/2 flex gap-0.5
             opacity-0 group-hover:opacity-100 transition-opacity"
         >
-          <button
-            class="text-text-secondary hover:text-teal text-[10px] cursor-pointer px-0.5"
-            onclick={() => startEdit(report)}
-            title="Edit"
-          >
-            ✎
-          </button>
-          <button
-            class="text-text-secondary hover:text-red-500 text-xs cursor-pointer px-0.5"
-            onclick={() => deleteReport(report.id)}
-            title="Delete"
-          >
-            &times;
-          </button>
+          {#if sidebarStore.viewOwner}
+            <button
+              class="text-text-secondary hover:text-teal text-[10px] cursor-pointer px-0.5"
+              onclick={() => handleCopy(report.id)}
+              title="Copy to my reports"
+            >
+              Copy
+            </button>
+          {:else}
+            <button
+              class="text-text-secondary hover:text-teal text-[10px] cursor-pointer px-0.5"
+              onclick={() => startEdit(report)}
+              title="Edit"
+            >
+              ✎
+            </button>
+            <button
+              class="text-text-secondary hover:text-red-500 text-xs cursor-pointer px-0.5"
+              onclick={() => deleteReport(report.id)}
+              title="Delete"
+            >
+              &times;
+            </button>
+          {/if}
         </div>
       </div>
     {/if}
@@ -171,7 +188,7 @@
     <div class="text-[11px] text-text-secondary py-2 text-center">
       No reports saved
     </div>
-  {:else}
+  {:else if !sidebarStore.viewOwner}
     <button
       class="text-[10px] text-text-secondary hover:text-red-500
         transition-colors cursor-pointer mt-1"

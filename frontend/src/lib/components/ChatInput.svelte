@@ -3,6 +3,23 @@
   import { settingsStore } from "$lib/stores/settings.svelte";
   import { sendMessage } from "$lib/api/chat";
   import { handleEmacsKey } from "$lib/utils/emacs-keys";
+  import { sessionStore } from "$lib/stores/session.svelte";
+  import { sidebarStore } from "$lib/stores/sidebar.svelte";
+  import { copyConversation, loadConversations } from "$lib/api/saved";
+  import { switchConversation } from "$lib/utils/conversation";
+
+  let copying = $state(false);
+
+  async function handleCopyConversation() {
+    copying = true;
+    try {
+      const newId = await copyConversation(sessionStore.sessionId);
+      await switchConversation(newId);
+      if (!sidebarStore.viewOwner) await loadConversations();
+    } finally {
+      copying = false;
+    }
+  }
 
   let inputValue = $state("");
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
@@ -59,6 +76,23 @@
 </script>
 
 <div class="shrink-0" style="padding: 12px 16px 16px; background: var(--bg); border-top: 1px solid var(--border);">
+  {#if sessionStore.readOnlyOwner}
+  <div
+    class="flex items-center justify-center text-text-secondary"
+    style="gap: 12px; padding: 12px 16px; border-radius: 16px; font-size: 0.85rem;
+           border: 1px dashed var(--border);"
+  >
+    This conversation belongs to {sessionStore.readOnlyOwner}.
+    <button
+      class="bg-teal text-white font-medium cursor-pointer disabled:opacity-50"
+      style="padding: 6px 14px; border: none; border-radius: 8px; font-size: 0.8rem;"
+      disabled={copying}
+      onclick={handleCopyConversation}
+    >
+      {copying ? "Copying..." : "Copy to continue"}
+    </button>
+  </div>
+  {:else}
   <form
     class="flex items-end w-full transition-[border-color,box-shadow] duration-150
       focus-within:border-teal focus-within:shadow-[0_0_0_2px_rgba(21,168,168,0.15)]"
@@ -113,6 +147,7 @@
       </button>
     {/if}
   </form>
+  {/if}
 
   {#if llmLabel}
     <div

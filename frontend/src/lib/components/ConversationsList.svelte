@@ -30,6 +30,7 @@
       <div class="text-text-primary truncate" style="font-size: 0.82rem; line-height: 1.4;">{conv.title}</div>
       <div class="text-text-secondary" style="font-size: 0.7rem;">
         {conv.message_count} messages
+        {#if sidebarStore.viewOwner}· {conv.owner}{/if}
         {#if loadingId === conv.session_id}
           <span class="text-teal ml-1">loading...</span>
         {/if}
@@ -41,7 +42,7 @@
     <div class="text-[11px] text-text-secondary py-2 text-center">
       No conversations saved
     </div>
-  {:else}
+  {:else if !sidebarStore.viewOwner}
     <button
       class="text-[10px] text-text-secondary hover:text-red-500
         transition-colors cursor-pointer mt-1"

@@ -5,6 +5,7 @@ export interface Bookmark {
   sql: string;
   tool: string;
   name: string;
+  owner?: string;
 }
 
 export interface Report {
@@ -13,12 +14,14 @@ export interface Report {
   tool: string;
   name: string;
   plotly_spec?: unknown;
+  owner?: string;
 }
 
 export interface Conversation {
   session_id: string;
   title: string;
   message_count: number;
+  owner?: string;
 }
 
 export interface RecentProject {
@@ -50,6 +53,9 @@ function createSidebarStore() {
   let measureEditorCatalog = $state<MeasureCatalogEntry[]>([]);
   let sidebarOpen = $state(true);
   let pendingStarterAction = $state("profile");
+  // Hosted mode: whose saved content the sidebar lists ("" = the user's own).
+  let viewOwner = $state("");
+  let users = $state<string[]>([]);
 
   return {
     get bookmarksCache() {
@@ -95,6 +101,19 @@ function createSidebarStore() {
       pendingStarterAction = v;
     },
 
+    get viewOwner() {
+      return viewOwner;
+    },
+    set viewOwner(v: string) {
+      viewOwner = v;
+    },
+    get users() {
+      return users;
+    },
+    set users(v: string[]) {
+      users = v;
+    },
+
     toggleSidebar() {
       sidebarOpen = !sidebarOpen;
     },
@@ -104,6 +123,8 @@ function createSidebarStore() {
       reportsCache = [];
       conversationsCache = [];
       measureEditorCatalog = [];
+      viewOwner = "";
+      users = [];
     },
   };
 }

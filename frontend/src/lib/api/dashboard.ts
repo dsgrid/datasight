@@ -49,6 +49,16 @@ export async function loadDashboard(): Promise<DashboardData> {
   return data;
 }
 
+/** Append another user's dashboard cards to the caller's dashboard. */
+export async function copyDashboard(owner: string): Promise<DashboardData> {
+  const data = await postJson<DashboardData>(
+    `/api/dashboard/copy?owner=${encodeURIComponent(owner)}`,
+    {},
+  );
+  applyDashboardData(data);
+  return data;
+}
+
 export function applyDashboardData(data: DashboardData): void {
   dashboardStore.pinnedItems = data.items;
   dashboardStore.columns = data.columns;

@@ -22,6 +22,8 @@ function createSessionStore() {
   // Hosted (multi-user) server: no local files, project catalog only.
   let hosted = $state(false);
   let user = $state("");
+  // Owner of the open conversation when it is another user's (read-only).
+  let readOnlyOwner = $state("");
 
   return {
     get sessionId() {
@@ -29,7 +31,14 @@ function createSessionStore() {
     },
     set sessionId(v: string) {
       sessionId = v;
+      readOnlyOwner = "";
       localStorage.setItem("datasight-session", v);
+    },
+    get readOnlyOwner() {
+      return readOnlyOwner;
+    },
+    set readOnlyOwner(v: string) {
+      readOnlyOwner = v;
     },
     get projectLoaded() {
       return projectLoaded;
@@ -90,6 +99,7 @@ function createSessionStore() {
     /** Reset session for a new project or explore. */
     reset() {
       sessionId = crypto.randomUUID();
+      readOnlyOwner = "";
       localStorage.setItem("datasight-session", sessionId);
       projectLoaded = false;
       currentProjectPath = null;

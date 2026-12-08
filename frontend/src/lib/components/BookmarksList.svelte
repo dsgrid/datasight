@@ -1,7 +1,13 @@
 <script lang="ts">
   import { sidebarStore } from "$lib/stores/sidebar.svelte";
-  import { deleteBookmark, clearBookmarks } from "$lib/api/saved";
+  import { deleteBookmark, clearBookmarks, copyBookmark } from "$lib/api/saved";
   import { sendMessage } from "$lib/api/chat";
+  import { toastStore } from "$lib/stores/toast.svelte";
+
+  async function handleCopy(id: string) {
+    await copyBookmark(id);
+    toastStore.show("Copied to your bookmarks", "success");
+  }
 
   function runBookmark(sql: string) {
     sendMessage(
@@ -23,14 +29,26 @@
           {bm.name || bm.sql.slice(0, 60)}
         </div>
       </button>
-      <button
-        class="absolute right-1 top-1/2 -translate-y-1/2 text-text-secondary
-          opacity-0 group-hover:opacity-60 hover:!opacity-100
-          hover:text-red-500 text-xs cursor-pointer transition-opacity"
-        onclick={() => deleteBookmark(bm.id)}
-      >
-        &times;
-      </button>
+      {#if sidebarStore.viewOwner}
+        <button
+          class="absolute right-1 top-1/2 -translate-y-1/2 text-text-secondary
+            opacity-0 group-hover:opacity-60 hover:!opacity-100
+            hover:text-teal text-[10px] cursor-pointer transition-opacity"
+          onclick={() => handleCopy(bm.id)}
+          title="Copy to my bookmarks"
+        >
+          Copy
+        </button>
+      {:else}
+        <button
+          class="absolute right-1 top-1/2 -translate-y-1/2 text-text-secondary
+            opacity-0 group-hover:opacity-60 hover:!opacity-100
+            hover:text-red-500 text-xs cursor-pointer transition-opacity"
+          onclick={() => deleteBookmark(bm.id)}
+        >
+          &times;
+        </button>
+      {/if}
     </div>
   {/each}
 
@@ -38,7 +56,7 @@
     <div class="text-[11px] text-text-secondary py-2 text-center">
       No bookmarks saved
     </div>
-  {:else}
+  {:else if !sidebarStore.viewOwner}
     <button
       class="text-[10px] text-text-secondary hover:text-red-500
         transition-colors cursor-pointer mt-1"

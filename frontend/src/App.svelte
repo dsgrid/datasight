@@ -34,6 +34,7 @@
     loadBookmarks,
     loadReports,
     loadConversations,
+    loadUsers,
   } from "$lib/api/saved";
   import {
     applyDashboardData,
@@ -113,6 +114,7 @@
       loadConversations(),
       loadDashboard(),
       loadMeasureCatalog(),
+      ...(sessionStore.hosted ? [loadUsers()] : []),
     ]);
 
     // Refresh the always-on grounding pill. Fires after the schema
