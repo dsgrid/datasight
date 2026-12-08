@@ -1,6 +1,7 @@
 <script lang="ts">
   import { loadProject, loadRecentProjects } from "$lib/api/projects";
   import { sidebarStore } from "$lib/stores/sidebar.svelte";
+  import { sessionStore } from "$lib/stores/session.svelte";
   import { onMount } from "svelte";
 
   interface Props {
@@ -64,7 +65,7 @@
 
     <!-- Recent Projects -->
     <div class="projects-list-section">
-      <div class="projects-list-header">Recent Projects</div>
+      <div class="projects-list-header">{sessionStore.hosted ? "Projects" : "Recent Projects"}</div>
       <div class="projects-list">
         {#if sidebarStore.recentProjectsCache.length > 0}
           {#each sidebarStore.recentProjectsCache as project}
@@ -92,6 +93,7 @@
     </div>
 
     <!-- Open by path -->
+    {#if !sessionStore.hosted}
     <div class="projects-add-section">
       <div class="projects-add-header">Open Project</div>
       <div class="projects-add-input-wrap">
@@ -108,10 +110,11 @@
           {loading ? "..." : "Open"}
         </button>
       </div>
-      {#if error}
-        <div class="projects-add-error">{error}</div>
-      {/if}
     </div>
+    {/if}
+    {#if error}
+      <div class="projects-add-error">{error}</div>
+    {/if}
   </aside>
 {/if}
 

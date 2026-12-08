@@ -126,6 +126,13 @@ from datasight.grounding_repair import (
     write_repair_atomic,
     write_snapshot,
 )
+from datasight.web.hosted import (
+    current_user,
+    identity_middleware,
+    in_catalog,
+    is_hosted,
+    project_catalog,
+)
 from datasight.sql_validation import build_measure_rule_map, build_schema_map, validate_sql
 from datasight.tidy import _detect_period_groups, analyze_tidy_patterns
 from datasight.tidy_llm import propose_reshapes
@@ -187,6 +194,7 @@ _INDEX_HTML = _BASE_DIR / "templates" / "index.html"
 _STATIC_DIR = _BASE_DIR / "static"
 
 app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
+app.middleware("http")(identity_middleware)
 
 
 # ---------------------------------------------------------------------------
@@ -1047,7 +1055,11 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     ProjectError:
         If project validation or loading fails.
     """
-    project_dir = str(Path(project_dir).resolve())
+    project_dir = str(Path(project_dir).expanduser().resolve())
+    # Here, not in the endpoint, so startup auto-load is checked too.
+    if is_hosted() and not in_catalog(project_dir):
+        msg = "Project is not in the catalog"
+        raise ProjectError(msg)
 
     is_valid, error = validate_project_dir(project_dir)
     if not is_valid:
@@ -1092,7 +1104,8 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
         raise ProjectError(msg) from e
 
     state.project_dir = project_dir
-    add_recent_project(project_dir)
+    if not is_hosted():
+        add_recent_project(project_dir)
 
     # Set up project-specific storage
     datasight_dir = Path(project_dir) / ".datasight"
@@ -2027,8 +2040,12 @@ Be concise and helpful. Use markdown formatting.
 
 
 @app.get("/api/project")
-async def get_current_project(state: AppState = Depends(get_state)):
+async def get_current_project(request: Request, state: AppState = Depends(get_state)):
     """Return current project info, or null if no project is loaded."""
+    return {"hosted": is_hosted(), "user": current_user(request), **_project_status(state)}
+
+
+def _project_status(state: AppState) -> dict[str, Any]:
     if state.is_ephemeral:
         return {
             "loaded": True,
@@ -2058,8 +2075,11 @@ async def get_current_project(state: AppState = Depends(get_state)):
 
 @app.get("/api/projects/recent")
 async def get_recent_projects(state: AppState = Depends(get_state)):
-    """Return list of recent projects."""
-    projects = load_recent_projects()
+    """Return list of recent projects (in hosted mode, the project catalog)."""
+    if is_hosted():
+        projects = [{"path": p} for p in project_catalog()]
+    else:
+        projects = load_recent_projects()
     return {
         "projects": [
             {

@@ -120,6 +120,7 @@
       <RecipesList />
     </SidebarSection>
 
+    {#if !sessionStore.hosted}
     <SidebarSection
       title="Measures"
       id="measures-editor-section"
@@ -128,6 +129,7 @@
     >
       <MeasureEditor onOpenModal={onOpenMeasureEditor} />
     </SidebarSection>
+    {/if}
 
     <SidebarSection
       title="Bookmarks"

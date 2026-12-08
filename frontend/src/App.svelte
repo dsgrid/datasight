@@ -267,6 +267,8 @@
         loadSettings(),
         loadLlmConfig(),
       ]);
+      sessionStore.hosted = Boolean(status.hosted);
+      sessionStore.user = status.user ?? "";
 
       if (status.loaded) {
         sessionStore.projectLoaded = true;

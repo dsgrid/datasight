@@ -3,6 +3,7 @@
   import ExploreCard from "./ExploreCard.svelte";
   import ProjectCard from "./ProjectCard.svelte";
   import DiscoveredFilesCard from "./DiscoveredFilesCard.svelte";
+  import { sessionStore } from "$lib/stores/session.svelte";
 
   interface Props {
     onProjectLoaded: (path: string) => void;
@@ -62,17 +63,24 @@
       </p>
     </div>
 
-    <!-- Auto-discovered files in CWD -->
-    <DiscoveredFilesCard {onExplored} onError={handleExploreError} />
+    {#if sessionStore.hosted}
+      <!-- Hosted: projects come from the server's catalog; no local files -->
+      <div style="max-width: 560px; margin: 0 auto 24px;">
+        <ProjectCard {onProjectLoaded} onError={handleProjectError} />
+      </div>
+    {:else}
+      <!-- Auto-discovered files in CWD -->
+      <DiscoveredFilesCard {onExplored} onError={handleExploreError} />
 
-    <!-- Starter Grid -->
-    <StarterGrid />
+      <!-- Starter Grid -->
+      <StarterGrid />
 
-    <!-- Explore + Project cards -->
-    <div class="grid grid-cols-1 md:grid-cols-2" style="gap: 18px; margin-bottom: 24px;">
-      <ExploreCard {onExplored} onError={handleExploreError} />
-      <ProjectCard {onProjectLoaded} onError={handleProjectError} />
-    </div>
+      <!-- Explore + Project cards -->
+      <div class="grid grid-cols-1 md:grid-cols-2" style="gap: 18px; margin-bottom: 24px;">
+        <ExploreCard {onExplored} onError={handleExploreError} />
+        <ProjectCard {onProjectLoaded} onError={handleProjectError} />
+      </div>
+    {/if}
 
     <!-- Footer -->
     <div class="text-center" style="font-size: 0.8rem;">

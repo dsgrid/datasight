@@ -8,6 +8,7 @@
   import { chatStore } from "$lib/stores/chat.svelte";
   import { groundingStore } from "$lib/stores/grounding.svelte";
   import { toastStore } from "$lib/stores/toast.svelte";
+  import { sessionStore } from "$lib/stores/session.svelte";
 
   interface Props {
     theme: string;
@@ -54,7 +55,12 @@
   );
 
   let groundingPillTitle = $derived(
-    !groundingStore.hasSnapshot
+    sessionStore.hosted
+      ? `${groundingStore.driftItems} stale reference${
+          groundingStore.driftItems === 1 ? "" : "s"
+        } in this project's grounding files. ` +
+        "An administrator can repair them with the datasight CLI."
+      : !groundingStore.hasSnapshot
       ? "Grounding files reference columns that don't exist. " +
         "No pre-tidy snapshot available — use the CLI: " +
         "datasight grounding repair --from-csv <source>.csv"
@@ -207,10 +213,11 @@
           style="gap: 8px; padding: 4px 12px; border-radius: 6px; font-size: 0.75rem; font-weight: 500;
                  max-width: 320px; overflow: hidden;
                  border: none; font-family: inherit;
-                 background: color-mix(in srgb, var(--orange) 22%, transparent); color: var(--orange);"
+                 background: color-mix(in srgb, var(--orange) 22%, transparent); color: var(--orange);
+                 cursor: {sessionStore.hosted ? 'default' : 'pointer'};"
           title={groundingPillTitle}
           disabled={groundingStore.repairStatus === "running"}
-          onclick={handleRepairFromPill}
+          onclick={sessionStore.hosted ? undefined : handleRepairFromPill}
         >
           <span style="text-transform: uppercase; font-size: 0.6rem; letter-spacing: 0.05em; opacity: 0.8;">
             Grounding
@@ -219,7 +226,7 @@
             {#if groundingStore.repairStatus === "running"}
               Repairing…
             {:else}
-              {groundingStore.driftItems} stale ref{groundingStore.driftItems === 1 ? "" : "s"} — repair
+              {groundingStore.driftItems} stale ref{groundingStore.driftItems === 1 ? "" : "s"}{sessionStore.hosted ? "" : " — repair"}
             {/if}
           </span>
         </button>
