@@ -7,6 +7,7 @@ import { sessionStore } from "$lib/stores/session.svelte";
 import { settingsStore } from "$lib/stores/settings.svelte";
 import type { ProvenanceData, ToolMeta } from "$lib/stores/chat.svelte";
 import type { PlotlySpecRef } from "$lib/types/plotly";
+import { toastStore } from "$lib/stores/toast.svelte";
 
 export type SSEEventType =
   | "tool_start"
@@ -19,6 +20,7 @@ export type SSEEventType =
   | "sql_confirm"
   | "sql_rejected"
   | "explanation_done"
+  | "queued"
   | "error";
 
 interface ToolStartData {
@@ -278,6 +280,13 @@ function handleSSEEvent(eventType: SSEEventType, data: SSEData): void {
       // Visual feedback handled by the SqlConfirmDialog component
       break;
 
+    case "queued": {
+      // Hosted server at capacity: the question waits for a free slot.
+      const { position } = data as { position: number };
+      toastStore.show(`Server busy: your question is number ${position} in line.`);
+      break;
+    }
+
     case "error": {
       const d = data as ErrorData;
       chatStore.pushMessage({ type: "error", error: d.error });
@@ -329,6 +338,18 @@ export async function sendMessage(
       signal: controller.signal,
     });
 
+    if (resp.status === 429) {
+      // Hosted-mode limit (one question at a time, per-minute or daily budget).
+      const detail = (await resp.json().catch(() => null)) as { error?: string } | null;
+      chatStore.messages = chatStore.messages.filter((m) => m.type !== "typing");
+      chatStore.pushMessage({
+        type: "error",
+        error: detail?.error ?? "Too many requests. Try again shortly.",
+      });
+      chatStore.isStreaming = false;
+      chatStore.abortController = null;
+      return;
+    }
     if (!resp.ok) throw new Error(`Chat API error: ${resp.status}`);
 
     const reader = resp.body!.getReader();
@@ -349,7 +370,7 @@ export async function sendMessage(
         if (line.startsWith("event: ")) {
           eventType = line.slice(7).trim() as SSEEventType;
         } else if (line.startsWith("data: ")) {
-          if (!typingRemoved) {
+          if (!typingRemoved && eventType !== "queued") {
             // Remove typing indicator
             chatStore.messages = chatStore.messages.filter(
               (m) => m.type !== "typing",

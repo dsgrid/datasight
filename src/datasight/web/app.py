@@ -18,6 +18,7 @@ import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, AsyncIterator
 
 import anyio
@@ -142,6 +143,7 @@ from datasight.user_store import (
     open_project_db,
     sanitize_non_finite,
 )
+from datasight.web.throttle import TurnLimiter
 from datasight.web.hosted import (
     current_user,
     identity_middleware,
@@ -1976,7 +1978,7 @@ Be concise and helpful. Use markdown formatting.
             logger.exception("Summarize error")
             yield f"event: {EventType.ERROR}\ndata: {json.dumps({'error': str(e)})}\n\n"
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    return _throttled_stream(state, generate)
 
 
 @app.get("/api/project")
@@ -4595,7 +4597,7 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
     )
     session_lock = _session_locks.setdefault(lock_key, asyncio.Lock())
 
-    async def locked_generator() -> AsyncIterator[str]:
+    async def locked_generator() -> AsyncGenerator[str, None]:
         async with session_lock:
             try:
                 async for event in generate_chat_response(
@@ -4611,10 +4613,32 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
                 yield f"event: {EventType.ERROR}\ndata: {json.dumps({'error': str(exc)})}\n\n"
                 yield "event: done\ndata: {}\n\n"
 
-    return StreamingResponse(
-        locked_generator(),
-        media_type="text/event-stream",
-    )
+    return _throttled_stream(state, locked_generator)
+
+
+_turn_limiter = TurnLimiter()
+
+
+def _throttled_stream(
+    state: AppState, events: Callable[[], AsyncGenerator[str, None]]
+) -> StreamingResponse | JSONResponse:
+    """Stream an LLM turn; in hosted mode, refuse it (429) or queue it behind others."""
+    if not is_hosted():
+        return StreamingResponse(events(), media_type="text/event-stream")
+    query_log = state.query_logger.path if state.query_logger else None
+    refusal = _turn_limiter.refusal(state.user, query_log)
+    if refusal:
+        return JSONResponse({"error": refusal}, status_code=429)
+
+    async def limited() -> AsyncGenerator[str, None]:
+        position = _turn_limiter.queue_position()
+        if position:
+            yield f"event: queued\ndata: {json.dumps({'position': position})}\n\n"
+        async with _turn_limiter.turn(state.user), aclosing(events()) as stream:
+            async for event in stream:
+                yield event
+
+    return StreamingResponse(limited(), media_type="text/event-stream")
 
 
 @app.post("/api/clear")
