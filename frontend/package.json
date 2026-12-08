@@ -19,7 +19,7 @@
     "@deck.gl/layers": "9.4.1",
     "@deck.gl/mapbox": "9.4.1",
     "codemirror": "^6.0.2",
-    "dompurify": "^3.4.1",
+    "dompurify": "^3.5.1",
     "highlight.js": "^11.11.1",
     "maplibre-gl": "6.17.0",
     "marked": "^18.0.2",
