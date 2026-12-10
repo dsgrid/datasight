@@ -35,7 +35,7 @@ def test_read_project_text_local(tmp_path):
 async def test_attached_catalog_introspection(monkeypatch, test_duckdb_path):
     """Tables are discovered through ``ATTACH ... AS project; USE project``."""
     monkeypatch.setattr("datasight.runner.is_s3_path", lambda path: True)
-    monkeypatch.setattr("datasight.runner.connect_duckdb_s3", lambda env=None: duckdb.connect())
+    monkeypatch.setattr("datasight.runner.connect_duckdb_s3", lambda: duckdb.connect())
     runner = DuckDBRunner(test_duckdb_path)
     try:
         tables = await introspect_schema(runner.run_sql, runner=runner)
@@ -154,45 +154,3 @@ def test_ask_missing_local_project_dir(tmp_path):
     result = CliRunner().invoke(cli, ["ask", "q", "--project-dir", str(tmp_path / "nope")])
     assert result.exit_code != 0
     assert "project directory not found" in result.output
-
-
-def test_connect_duckdb_s3_uses_given_env(monkeypatch):
-    """Hosted mode passes the project's .env, which is not in os.environ."""
-    sql: list[str] = []
-    seen: dict = {}
-
-    class FakeConn:
-        def load_extension(self, name):
-            pass
-
-        def execute(self, statement):
-            sql.append(statement)
-
-    def fake_connect(config):
-        seen.update(config)
-        return FakeConn()
-
-    monkeypatch.setattr("datasight.runner.duckdb.connect", fake_connect)
-    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
-    from datasight.runner import connect_duckdb_s3
-
-    env = {
-        "AWS_ACCESS_KEY_ID": "AKIA",
-        "AWS_SECRET_ACCESS_KEY": "it's",
-        "AWS_REGION": "us-west-2",
-        "DUCKDB_EXTENSION_DIRECTORY": "/opt/ext",
-    }
-    connect_duckdb_s3(env)
-    assert seen == {"extension_directory": "/opt/ext"}
-    assert sql == ["CREATE SECRET (TYPE s3, KEY_ID 'AKIA', SECRET 'it''s', REGION 'us-west-2')"]
-
-    sql.clear()
-    connect_duckdb_s3({})
-    assert sql == ["CREATE SECRET (TYPE s3, PROVIDER credential_chain)"]
-
-    # Keys already in the process env: the chain sees them and ~/.aws/config's region.
-    sql.clear()
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIA")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "it's")
-    connect_duckdb_s3(env)
-    assert sql == ["CREATE SECRET (TYPE s3, PROVIDER credential_chain)"]

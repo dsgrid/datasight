@@ -1036,7 +1036,6 @@ async def _load_project_resources(project_dir: str, state: AppState) -> None:  #
             settings.database,
             project_dir,
             sql_cache_max_bytes=settings.app.sql_cache_max_bytes,
-            env=env,
         )
     except Exception as e:
         project_db.close()

@@ -8,7 +8,6 @@ from environment settings.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
 from pathlib import Path
 from functools import lru_cache
 from typing import Any
@@ -93,7 +92,6 @@ def create_sql_runner(
     spark_remote: str = "sc://localhost:15002",
     spark_token: str | None = None,
     spark_max_result_bytes: int = DEFAULT_SPARK_MAX_RESULT_BYTES,
-    env: Mapping[str, str] | None = None,
 ) -> SqlRunner:
     """Create the appropriate SqlRunner based on db_mode.
 
@@ -110,9 +108,6 @@ def create_sql_runner(
     spark_*:
         Spark Connect parameters. ``spark_max_result_bytes`` caps how much
         Arrow data is materialized client-side before truncation.
-    env:
-        Environment for ``s3://`` DuckDB paths (AWS credentials,
-        ``DUCKDB_EXTENSION_DIRECTORY``); default ``os.environ``.
 
     Returns
     -------
@@ -156,7 +151,7 @@ def create_sql_runner(
                 msg = "DB_PATH is required for DuckDB mode"
                 raise ConfigurationError(msg)
             logger.info(f"Opening local DuckDB: {db_path}")
-            return DuckDBRunner(database_path=db_path, env=env)
+            return DuckDBRunner(database_path=db_path)
         case "spark":
             logger.info(f"Connecting to Spark Connect: {spark_remote}")
             return SparkConnectRunner(
@@ -221,7 +216,6 @@ def create_sql_runner_from_settings(
     project_dir: str = "",
     *,
     sql_cache_max_bytes: int = 1 << 30,
-    env: Mapping[str, str] | None = None,
 ) -> SqlRunner:
     """Create a SqlRunner from DatabaseSettings.
 
@@ -259,7 +253,6 @@ def create_sql_runner_from_settings(
         spark_remote=settings.spark_remote,
         spark_token=settings.spark_token,
         spark_max_result_bytes=settings.spark_max_result_bytes,
-        env=env,
     )
     if sql_cache_max_bytes > 0:
         runner = CachingSqlRunner(runner, max_bytes=sql_cache_max_bytes)
