@@ -311,3 +311,57 @@ def test_python_export_does_not_change_the_process_environment(two_users, hosted
     db_path, db_mode = web_app._resolve_export_db_target(web_app._user_states["alice"])
     assert db_mode == "duckdb" and db_path.endswith(".duckdb")
     assert "DATASIGHT_LEAK_CHECK" not in os.environ
+
+
+@pytest.mark.parametrize(("hosted_mode", "provider"), [(False, "ollama"), (True, "anthropic")])
+async def test_health_check_settings_precedence(tmp_path, monkeypatch, hosted_mode, provider):
+    # Local: os.environ holds the LLM settings change, which wins over .env.
+    # Hosted: the project's .env wins, as it does when the project loads.
+    Path(tmp_path, ".env").write_text(
+        "LLM_PROVIDER=anthropic\nANTHROPIC_API_KEY=sk-test\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    if hosted_mode:
+        monkeypatch.setenv("DATASIGHT_HOSTED", "1")
+    state = web_app.AppState("alice")
+    state.project_dir = str(tmp_path)
+    health = await web_app._build_project_health(state)
+    llm = next(c for c in health["checks"] if c["name"] == "LLM settings")
+    assert llm["detail"] == provider
+
+
+def test_another_user_loading_keeps_the_shared_insight_cache(hosted):
+    with TestClient(web_app.app) as client:
+        client.post("/api/projects/load", headers=ALICE, json={"path": hosted})
+        alice = web_app._user_states["alice"]
+        alice.put_insight_cache("overview", {"tables": 2})
+        client.post("/api/projects/load", headers=BOB, json={"path": hosted})
+        bob = web_app._user_states["bob"]
+    assert bob.system_prompt == alice.system_prompt != ""
+    assert bob.get_insight_cache("overview") == {"tables": 2}
+
+
+async def test_concurrent_dashboard_copies_keep_every_card(two_users, monkeypatch):
+    import asyncio
+    import time
+    from types import SimpleNamespace
+
+    client = two_users
+    client.post("/api/dashboard", headers=ALICE, json={"items": [{"type": "note", "text": "a"}]})
+    bob = web_app._user_states["bob"]
+    store = bob.dashboard
+    assert store is not None
+    original = store.get_all
+
+    def slow_get_all():
+        result = original()
+        time.sleep(0.05)  # both copies read before either saves, without the lock
+        return result
+
+    monkeypatch.setattr(store, "get_all", slow_get_all)
+    request = SimpleNamespace(query_params={"owner": "alice"})
+    await asyncio.gather(
+        web_app.copy_dashboard(request, bob),  # ty: ignore[invalid-argument-type]
+        web_app.copy_dashboard(request, bob),  # ty: ignore[invalid-argument-type]
+    )
+    assert [i["text"] for i in original()["items"]] == ["a", "a"]

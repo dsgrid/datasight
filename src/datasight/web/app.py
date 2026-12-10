@@ -682,7 +682,11 @@ async def _build_project_health(state: AppState) -> dict[str, Any]:  # noqa: C90
 
     try:
         settings = Settings.from_mapping(
-            env_with_dotenv(env_path if env_path and env_path.exists() else None, override=True)
+            # As loading does: hosted, the project's .env wins; local, os.environ
+            # already holds it plus any change made in the LLM settings.
+            env_with_dotenv(
+                env_path if env_path and env_path.exists() else None, override=is_hosted()
+            )
         )
         validation_errors = settings.validate()
         add_check(
@@ -910,8 +914,6 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
         for name, value in shared.items():
             setattr(state, name, value)
         state.shared = True
-        # Per-user toggles start from the project's defaults.
-        state.rebuild_system_prompt()
     else:
         state.clear_project()
         await _load_project_resources(project_dir, state)
@@ -955,6 +957,9 @@ _SHARED_PROJECT_FIELDS = (
     "measure_rules",
     "time_series_configs",
     "example_queries_list",
+    # Per-user toggles start from the project's defaults, so the prompt does too.
+    # (Rebuilding it here would clear the shared insight cache.)
+    "system_prompt",
     "_insight_cache",
 )
 # ponytail: projects stay loaded until restart; a changed project needs a restart.
@@ -3877,9 +3882,11 @@ async def copy_dashboard(request: Request, state: AppState = Depends(get_state))
     if state.db is None or state.dashboard is None:
         raise HTTPException(status_code=404, detail="No project loaded")
     theirs = await asyncio.to_thread(DashboardStore(state.db, owner).get_all)
-    mine = await asyncio.to_thread(state.dashboard.get_all)
     copied = [{k: v for k, v in item.items() if k != "id"} for item in theirs["items"]]
-    return await asyncio.to_thread(state.dashboard.save_all, mine["items"] + copied)
+    # Read, append and save as one step, so concurrent copies don't drop each other's cards.
+    async with state.state_lock:
+        mine = await asyncio.to_thread(state.dashboard.get_all)
+        return await asyncio.to_thread(state.dashboard.save_all, mine["items"] + copied)
 
 
 @app.get("/api/bookmarks")
