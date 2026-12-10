@@ -112,10 +112,21 @@
     document.body.style.setProperty('--ctrl-color', t.font.color);
   }
 
-  // Listen for theme changes from parent
+  // Messages from the embedding page (the sandbox keeps it from reaching in).
   window.addEventListener('message', function(e) {
-    if (e.data && e.data.type === 'theme-change') {
+    if (!e.data || e.source !== window.parent) return;
+    if (e.data.type === 'theme-change') {
       applyTheme(e.data.theme);
+    } else if (e.data.type === 'datasight-y-range-request') {
+      var min = Infinity, max = -Infinity;
+      (document.getElementById('chart').data || []).forEach(function(tr) {
+        (tr.y || []).forEach(function(v) {
+          if (typeof v === 'number') { min = Math.min(min, v); max = Math.max(max, v); }
+        });
+      });
+      window.parent.postMessage({ type: 'datasight-y-range', min: min, max: max }, '*');
+    } else if (e.data.type === 'datasight-set-y-range') {
+      Plotly.relayout('chart', { 'yaxis.range': e.data.range, 'yaxis.autorange': false });
     }
   });
 

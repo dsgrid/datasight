@@ -150,7 +150,6 @@ from datasight.web.hosted import (
     local_user,
     project_catalog,
     request_user,
-    valid_user,
 )
 from datasight.sql_validation import build_measure_rule_map, build_schema_map, validate_sql
 from datasight.tidy import _detect_period_groups, analyze_tidy_patterns
@@ -204,6 +203,11 @@ app.middleware("http")(identity_middleware)
 async def _not_yours(request: Request, exc: NotOwnerError) -> JSONResponse:
     """Another user's content: answer as if it doesn't exist."""
     return JSONResponse({"error": str(exc)}, status_code=404)
+
+
+@app.exception_handler(InvalidSessionIdError)
+async def _bad_session_id(request: Request, exc: InvalidSessionIdError) -> JSONResponse:
+    return JSONResponse({"error": "Invalid session ID"}, status_code=400)
 
 
 # ---------------------------------------------------------------------------
@@ -682,10 +686,12 @@ async def _build_project_health(state: AppState) -> dict[str, Any]:  # noqa: C90
 
     try:
         settings = Settings.from_mapping(
-            # As loading does: hosted, the project's .env wins; local, os.environ
-            # already holds it plus any change made in the LLM settings.
-            env_with_dotenv(
-                env_path if env_path and env_path.exists() else None, override=is_hosted()
+            # Hosted: what was loaded (shared projects aren't reloaded until restart).
+            # Local: os.environ holds the .env plus any change made in the LLM settings.
+            state.env
+            if is_hosted() and state.env
+            else env_with_dotenv(
+                env_path if env_path and env_path.exists() else None, override=False
             )
         )
         validation_errors = settings.validate()
@@ -3811,94 +3817,12 @@ async def save_measure_overrides_editor(request: Request, state: AppState = Depe
     return {"ok": True, "path": str(path), "warnings": warnings}
 
 
-# ---------------------------------------------------------------------------
-# Sharing: users read each other's content (?owner=) and copy it into their own
-# ---------------------------------------------------------------------------
-
-
-def _requested_owner(request: Request, state: AppState) -> str:
-    """The ``owner`` query parameter, defaulting to the caller."""
-    owner = request.query_params.get("owner") or state.user
-    if not valid_user(owner):
-        raise HTTPException(status_code=400, detail="Invalid owner")
-    return owner
-
-
-@app.get("/api/users")
-async def list_users(state: AppState = Depends(get_state)):
-    """Users with content in the current project, and the caller."""
-    owners = set(await asyncio.to_thread(state.db.owners)) if state.db is not None else set()
-    return {"users": sorted(owners | {state.user}), "me": state.user}
-
-
-@app.post("/api/conversations/{session_id}/copy")
-async def copy_conversation(session_id: str, state: AppState = Depends(get_state)):
-    """Copy any user's conversation into a new conversation of the caller's."""
-    validate_session_id(session_id)
-    if state.db is None or state.conversations is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    if not await asyncio.to_thread(state.conversations.exists, session_id):
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    # A fresh read-only view: the caller's own store refuses another user's.
-    data = await asyncio.to_thread(ConversationStore(state.db, None).get, session_id)
-    new_id = str(uuid.uuid4())
-    await asyncio.to_thread(state.conversations.put, new_id, data)
-    return {"session_id": new_id}
-
-
-@app.post("/api/bookmarks/{bookmark_id}/copy")
-async def copy_bookmark(bookmark_id: int, state: AppState = Depends(get_state)):
-    """Copy any user's bookmark into the caller's bookmarks."""
-    if state.db is None or state.bookmarks is None:
-        raise HTTPException(status_code=404, detail="No project loaded")
-    found = await asyncio.to_thread(BookmarkStore(state.db, None).get, bookmark_id)
-    if found is None:
-        raise HTTPException(status_code=404, detail="Bookmark not found")
-    bookmark = await asyncio.to_thread(
-        state.bookmarks.add, found["sql"], found["tool"], found.get("name", "")
-    )
-    return {"bookmark": bookmark}
-
-
-@app.post("/api/reports/{report_id}/copy")
-async def copy_report(report_id: int, state: AppState = Depends(get_state)):
-    """Copy any user's report into the caller's reports."""
-    if state.db is None or state.reports is None:
-        raise HTTPException(status_code=404, detail="No project loaded")
-    found = await asyncio.to_thread(ReportStore(state.db, None).get, report_id)
-    if found is None:
-        raise HTTPException(status_code=404, detail="Report not found")
-    report = await asyncio.to_thread(
-        state.reports.add,
-        found["sql"],
-        found["tool"],
-        found.get("name", ""),
-        found.get("plotly_spec"),
-    )
-    return {"report": report}
-
-
-@app.post("/api/dashboard/copy")
-async def copy_dashboard(request: Request, state: AppState = Depends(get_state)):
-    """Append another user's dashboard cards to the caller's dashboard."""
-    owner = _requested_owner(request, state)
-    if state.db is None or state.dashboard is None:
-        raise HTTPException(status_code=404, detail="No project loaded")
-    theirs = await asyncio.to_thread(DashboardStore(state.db, owner).get_all)
-    copied = [{k: v for k, v in item.items() if k != "id"} for item in theirs["items"]]
-    # Read, append and save as one step, so concurrent copies don't drop each other's cards.
-    async with state.state_lock:
-        mine = await asyncio.to_thread(state.dashboard.get_all)
-        return await asyncio.to_thread(state.dashboard.save_all, mine["items"] + copied)
-
-
 @app.get("/api/bookmarks")
-async def list_bookmarks(request: Request, state: AppState = Depends(get_state)):
-    """Return the caller's bookmarked queries, or another user's (``?owner=``)."""
-    owner = _requested_owner(request, state)
-    if state.db is None:
+async def list_bookmarks(state: AppState = Depends(get_state)):
+    """Return the caller's bookmarked queries."""
+    if state.bookmarks is None:
         return {"bookmarks": []}
-    return {"bookmarks": await asyncio.to_thread(BookmarkStore(state.db, owner).list_all)}
+    return {"bookmarks": await asyncio.to_thread(state.bookmarks.list_all)}
 
 
 @app.post("/api/bookmarks")
@@ -3953,10 +3877,9 @@ async def get_dashboard(request: Request, state: AppState = Depends(get_state)):
                 "filters": dashboard.get("filters", []),
                 "title": dashboard.get("title", "") or "",
             }
-    owner = _requested_owner(request, state)
-    if state.db is None:
+    if state.dashboard is None:
         return _empty_dashboard()
-    return await asyncio.to_thread(DashboardStore(state.db, owner).get_all)
+    return await asyncio.to_thread(state.dashboard.get_all)
 
 
 @app.post("/api/dashboard")
@@ -4172,12 +4095,11 @@ async def get_dashboard_filter_values(request: Request, state: AppState = Depend
 
 
 @app.get("/api/reports")
-async def list_reports(request: Request, state: AppState = Depends(get_state)):
-    """Return the caller's saved reports, or another user's (``?owner=``)."""
-    owner = _requested_owner(request, state)
-    if state.db is None:
+async def list_reports(state: AppState = Depends(get_state)):
+    """Return the caller's saved reports."""
+    if state.reports is None:
         return {"reports": []}
-    return {"reports": await asyncio.to_thread(ReportStore(state.db, owner).list_all)}
+    return {"reports": await asyncio.to_thread(state.reports.list_all)}
 
 
 @app.post("/api/reports")
@@ -4252,13 +4174,10 @@ async def clear_reports(state: AppState = Depends(get_state)):
 
 @app.post("/api/reports/{report_id}/run")
 async def run_report(report_id: int, state: AppState = Depends(get_state)):
-    """Re-execute a saved report (any user's) against fresh data."""
+    """Re-execute one of the caller's saved reports against fresh data."""
     if state.reports is None:
         return {"ok": False, "error": "No project loaded"}
     report = await asyncio.to_thread(state.reports.get, report_id)
-    if report is None and state.db is not None:
-        # Another user's
-        report = await asyncio.to_thread(ReportStore(state.db, None).get, report_id)
     if report is None:
         return {"ok": False, "error": "Report not found"}
     if state.sql_runner is None:
@@ -4542,27 +4461,24 @@ async def clear_conversations(state: AppState = Depends(get_state)):
 
 
 @app.get("/api/conversations")
-async def list_conversations(request: Request, state: AppState = Depends(get_state)):
-    """Return the caller's conversations, or another user's (``?owner=``), newest first."""
-    owner = _requested_owner(request, state)
-    if state.db is None:
+async def list_conversations(state: AppState = Depends(get_state)):
+    """Return the caller's conversations, newest first."""
+    if state.conversations is None:
         return {"conversations": []}
-    conversations = await asyncio.to_thread(ConversationStore(state.db, owner).list_all)
+    conversations = await asyncio.to_thread(state.conversations.list_all)
     return {"conversations": list(reversed(conversations))}
 
 
 @app.get("/api/conversations/{session_id}")
 async def get_conversation(session_id: str, state: AppState = Depends(get_state)):
-    """Return the event log for a conversation (for replay). Any user's may be read."""
+    """Return the event log for one of the caller's conversations (for replay)."""
     validate_session_id(session_id)
-    if state.db is None or state.conversations is None:
+    if state.conversations is None:
         return SafeJSONResponse(
             {"events": [], "title": "Untitled", "dashboard": _empty_dashboard()}
         )
-    owner = await asyncio.to_thread(state.conversations.owner_of, session_id) or state.user
-    # Another user's is read through a fresh store, so their new turns show.
-    store = state.conversations if owner == state.user else ConversationStore(state.db, None)
-    data = await asyncio.to_thread(store.get, session_id)
+    # Raises NotOwnerError (404) for another user's conversation.
+    data = await asyncio.to_thread(state.conversations.get, session_id)
     dashboard = data.get("dashboard")
     if not isinstance(dashboard, dict):
         dashboard = _empty_dashboard()
@@ -4571,8 +4487,6 @@ async def get_conversation(session_id: str, state: AppState = Depends(get_state)
             "events": data["events"],
             "title": data.get("title", "Untitled"),
             "dashboard": dashboard,
-            "owner": owner,
-            "read_only": owner != state.user,
         }
     )
 
@@ -4642,9 +4556,7 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
         else None
     )
     if owner not in (None, state.user):
-        error = json.dumps(
-            {"error": f"This conversation belongs to {owner}. Copy it to continue."}
-        )
+        error = json.dumps({"error": "Conversation not found"})
         return StreamingResponse(
             iter([f"event: {EventType.ERROR}\ndata: {error}\n\n", "event: done\ndata: {}\n\n"]),
             media_type="text/event-stream",

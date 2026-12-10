@@ -62,7 +62,7 @@
   // The sandboxed iframe can't read the parent's theme, so bake it in.
   // currentTheme() isn't reactive: later changes go by postMessage, not a reload.
   let themedHtml = $derived(
-    html?.replace("<html>", `<html data-theme="${currentTheme()}">`),
+    html?.replace(/<html\b/i, `<html data-theme="${currentTheme()}"`),
   );
 
   function themedLayout(layout: Record<string, unknown>, theme: string) {

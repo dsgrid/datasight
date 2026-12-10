@@ -103,7 +103,7 @@ def test_hosted_lists_catalog_and_loads_only_catalog_projects(hosted, tmp_path_f
         assert loaded.json()["success"] is True
 
 
-def test_hosted_users_own_their_content_and_only_read_others(hosted):
+def test_hosted_users_see_only_their_own_content(hosted):
     with TestClient(web_app.app) as client:
         assert client.post("/api/projects/load", headers=ALICE, json={"path": hosted}).json()[
             "success"
@@ -126,8 +126,7 @@ def test_hosted_users_own_their_content_and_only_read_others(hosted):
         assert client.get("/api/bookmarks", headers=BOB).json()["bookmarks"] == []
         assert client.get("/api/dashboard", headers=BOB).json()["items"] == []
         assert client.get("/api/conversations", headers=BOB).json()["conversations"] == []
-        # Bob can read Alice's conversation, but only read it.
-        assert client.get("/api/conversations/s1", headers=BOB).json()["read_only"] is True
+        assert client.get("/api/conversations/s1", headers=BOB).status_code == 404
         assert client.post("/api/export/s1", headers=BOB, json={}).status_code == 404
         # Saving against another user's session is refused before anything is written.
         refused = client.post(
@@ -136,7 +135,7 @@ def test_hosted_users_own_their_content_and_only_read_others(hosted):
         assert refused.status_code == 404
         assert client.get("/api/dashboard", headers=BOB).json()["items"] == []
         chat = client.post("/api/chat", headers=BOB, json={"message": "hi", "session_id": "s1"})
-        assert "belongs to alice" in chat.text
+        assert "Conversation not found" in chat.text and "alice" not in chat.text
 
     assert ConversationStore(db, None).list_all()[0]["owner"] == "alice"
     assert ConversationStore(db, "alice").get("s1")["events"] == [{"event": "user_message"}]
@@ -208,35 +207,13 @@ def test_users_get_separate_states_sharing_project_resources(hosted):
     assert alice.conversations is not bob.conversations
 
 
-def test_users_read_and_copy_each_others_content(two_users):
+def test_users_cannot_read_each_others_content(two_users):
     client = two_users
     bookmark = client.post(
         "/api/bookmarks", headers=ALICE, json={"sql": "SELECT 1", "name": "one"}
     ).json()["bookmark"]
     report = client.post("/api/reports", headers=ALICE, json={"sql": "SELECT 2"}).json()["report"]
-
-    assert client.get("/api/bookmarks", headers=BOB).json()["bookmarks"] == []
-    theirs = client.get("/api/bookmarks?owner=alice", headers=BOB).json()["bookmarks"]
-    assert [b["sql"] for b in theirs] == ["SELECT 1"]
-    assert client.get("/api/users", headers=BOB).json() == {"users": ["alice", "bob"], "me": "bob"}
-
-    # Bob cannot change Alice's content.
-    client.delete(f"/api/bookmarks/{bookmark['id']}", headers=BOB)
-    assert len(client.get("/api/bookmarks", headers=ALICE).json()["bookmarks"]) == 1
-    patched = client.patch(f"/api/reports/{report['id']}", headers=BOB, json={"name": "x"})
-    assert patched.json()["ok"] is False
-
-    # Bob can run Alice's report and copy her content into his own.
-    assert client.post(f"/api/reports/{report['id']}/run", headers=BOB).json()["ok"] is True
-    client.post(f"/api/bookmarks/{bookmark['id']}/copy", headers=BOB)
-    client.post(f"/api/reports/{report['id']}/copy", headers=BOB)
-    mine = client.get("/api/bookmarks", headers=BOB).json()["bookmarks"]
-    assert [(b["sql"], b["owner"]) for b in mine] == [("SELECT 1", "bob")]
-    assert len(client.get("/api/reports", headers=BOB).json()["reports"]) == 1
-
-
-def test_conversations_are_read_only_to_other_users(two_users):
-    client = two_users
+    client.post("/api/dashboard", headers=ALICE, json={"items": [{"type": "note", "text": "a"}]})
     alice = web_app._user_states["alice"].conversations
     assert alice is not None
     alice.put(
@@ -244,42 +221,39 @@ def test_conversations_are_read_only_to_other_users(two_users):
         {"title": "Coal", "messages": [], "events": [{"event": "user_message", "data": {}}]},
     )
 
-    listed = client.get("/api/conversations?owner=alice", headers=BOB).json()["conversations"]
-    assert [c["session_id"] for c in listed] == ["s1"]
-    viewed = client.get("/api/conversations/s1", headers=BOB).json()
-    assert viewed["owner"] == "alice"
-    assert viewed["read_only"] is True
-    assert client.get("/api/conversations/s1", headers=ALICE).json()["read_only"] is False
+    # ?owner= is ignored: every list is the caller's own.
+    for path, key in [
+        ("/api/bookmarks", "bookmarks"),
+        ("/api/reports", "reports"),
+        ("/api/conversations", "conversations"),
+    ]:
+        assert client.get(f"{path}?owner=alice", headers=BOB).json()[key] == []
+    assert client.get("/api/dashboard?owner=alice", headers=BOB).json()["items"] == []
 
-    reply = client.post("/api/chat", headers=BOB, json={"message": "more?", "session_id": "s1"})
-    assert "belongs to alice" in reply.text
+    # Nothing of Alice's can be read by ID, run, or copied.
+    assert client.get("/api/conversations/s1", headers=BOB).status_code == 404
+    assert client.get("/api/dashboard?session_id=s1", headers=BOB).status_code == 404
+    spec = client.get("/api/conversations/s1/events/0/plotly-spec", headers=BOB)
+    assert spec.status_code == 404
+    assert client.post(f"/api/reports/{report['id']}/run", headers=BOB).json()["ok"] is False
+    assert client.get("/api/users", headers=BOB).status_code in (404, 405)
+    for path in [
+        "/api/conversations/s1/copy",
+        f"/api/bookmarks/{bookmark['id']}/copy",
+        f"/api/reports/{report['id']}/copy",
+        "/api/dashboard/copy?owner=alice",
+    ]:
+        assert client.post(path, headers=BOB).status_code in (404, 405), path
 
-    copied = client.post("/api/conversations/s1/copy", headers=BOB).json()["session_id"]
-    assert client.get(f"/api/conversations/{copied}", headers=BOB).json()["read_only"] is False
+    # Nor changed.
+    client.delete(f"/api/bookmarks/{bookmark['id']}", headers=BOB)
+    assert len(client.get("/api/bookmarks", headers=ALICE).json()["bookmarks"]) == 1
+    patched = client.patch(f"/api/reports/{report['id']}", headers=BOB, json={"name": "x"})
+    assert patched.json()["ok"] is False
 
 
-def test_dashboard_copy_appends_cards(two_users):
-    client = two_users
-    client.post("/api/dashboard", headers=ALICE, json={"items": [{"type": "note", "text": "a"}]})
-    client.post("/api/dashboard", headers=BOB, json={"items": [{"type": "note", "text": "b"}]})
-    assert client.get("/api/dashboard?owner=alice", headers=BOB).json()["items"][0]["text"] == "a"
-    result = client.post("/api/dashboard/copy?owner=alice", headers=BOB).json()
-    assert [i["text"] for i in result["items"]] == ["b", "a"]
-    assert [i["id"] for i in result["items"]] == [1, 2]
-
-
-def test_other_users_conversations_are_read_fresh(two_users):
-    alice = web_app._user_states["alice"].conversations
-    assert alice is not None
-    alice.put("s1", {"title": "Coal", "messages": [], "events": [{"event": "user_message"}]})
-
-    def bob_sees() -> int:
-        return len(two_users.get("/api/conversations/s1", headers=BOB).json()["events"])
-
-    assert bob_sees() == 1
-    alice.get("s1")["events"].append({"event": "user_message"})
-    alice.save("s1")
-    assert bob_sees() == 2
+def test_invalid_session_id_is_a_client_error(two_users):
+    assert two_users.get("/api/conversations/bad.id", headers=BOB).status_code == 400
 
 
 async def test_new_user_state_is_published_only_after_auto_load(hosted, monkeypatch):
@@ -316,15 +290,14 @@ def test_python_export_does_not_change_the_process_environment(two_users, hosted
 @pytest.mark.parametrize(("hosted_mode", "provider"), [(False, "ollama"), (True, "anthropic")])
 async def test_health_check_settings_precedence(tmp_path, monkeypatch, hosted_mode, provider):
     # Local: os.environ holds the LLM settings change, which wins over .env.
-    # Hosted: the project's .env wins, as it does when the project loads.
-    Path(tmp_path, ".env").write_text(
-        "LLM_PROVIDER=anthropic\nANTHROPIC_API_KEY=sk-test\n", encoding="utf-8"
-    )
+    # Hosted: what the project loaded with, not the .env as edited since.
+    Path(tmp_path, ".env").write_text("LLM_PROVIDER=openai\n", encoding="utf-8")
     monkeypatch.setenv("LLM_PROVIDER", "ollama")
     if hosted_mode:
         monkeypatch.setenv("DATASIGHT_HOSTED", "1")
     state = web_app.AppState("alice")
     state.project_dir = str(tmp_path)
+    state.env = {"LLM_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": "sk-test"}
     health = await web_app._build_project_health(state)
     llm = next(c for c in health["checks"] if c["name"] == "LLM settings")
     assert llm["detail"] == provider
@@ -339,29 +312,3 @@ def test_another_user_loading_keeps_the_shared_insight_cache(hosted):
         bob = web_app._user_states["bob"]
     assert bob.system_prompt == alice.system_prompt != ""
     assert bob.get_insight_cache("overview") == {"tables": 2}
-
-
-async def test_concurrent_dashboard_copies_keep_every_card(two_users, monkeypatch):
-    import asyncio
-    import time
-    from types import SimpleNamespace
-
-    client = two_users
-    client.post("/api/dashboard", headers=ALICE, json={"items": [{"type": "note", "text": "a"}]})
-    bob = web_app._user_states["bob"]
-    store = bob.dashboard
-    assert store is not None
-    original = store.get_all
-
-    def slow_get_all():
-        result = original()
-        time.sleep(0.05)  # both copies read before either saves, without the lock
-        return result
-
-    monkeypatch.setattr(store, "get_all", slow_get_all)
-    request = SimpleNamespace(query_params={"owner": "alice"})
-    await asyncio.gather(
-        web_app.copy_dashboard(request, bob),  # ty: ignore[invalid-argument-type]
-        web_app.copy_dashboard(request, bob),  # ty: ignore[invalid-argument-type]
-    )
-    assert [i["text"] for i in original()["items"]] == ["a", "a"]
