@@ -110,9 +110,12 @@ from datasight.exceptions import ConnectionError as DatasightConnectionError
 from datasight.runner import CachingSqlRunner, SqlRunner, uncached_read_only
 from datasight.schema import filter_tables, format_schema_context, introspect_schema
 from datasight.schema_links import resolve_schema_description_links
+from dotenv import load_dotenv
+
 from datasight.settings import (
     Settings,
     capture_original_env,
+    env_with_dotenv,
     load_global_env,
     restore_original_env,
 )
@@ -144,6 +147,7 @@ from datasight.web.hosted import (
     identity_middleware,
     in_catalog,
     is_hosted,
+    local_user,
     project_catalog,
     request_user,
 )
@@ -199,6 +203,11 @@ app.middleware("http")(identity_middleware)
 async def _not_yours(request: Request, exc: NotOwnerError) -> JSONResponse:
     """Another user's content: answer as if it doesn't exist."""
     return JSONResponse({"error": str(exc)}, status_code=404)
+
+
+@app.exception_handler(InvalidSessionIdError)
+async def _bad_session_id(request: Request, exc: InvalidSessionIdError) -> JSONResponse:
+    return JSONResponse({"error": "Invalid session ID"}, status_code=400)
 
 
 # ---------------------------------------------------------------------------
@@ -351,14 +360,22 @@ class _UserStores:
 class AppState:
     """Runtime state for the datasight web application."""
 
-    def __init__(self) -> None:
+    def __init__(self, user: str | None = None) -> None:
+        # The user this state belongs to; owner of the content it writes.
+        self.user: str = user or local_user()
+        # Project resources (runner, db, schema, LLM client) loaded once and
+        # shared between users' states in hosted mode: never closed from here.
+        self.shared: bool = False
+        # Project environment (os.environ merged with the project's .env).
+        self.env: dict[str, str] = {}
+        self.settings: Settings | None = None
         self.llm_client: LLMClient | None = None
         self.sql_runner: SqlRunner | None = None
         self.system_prompt: str = ""
         self.model: str = "claude-haiku-5-5"
         self.llm_provider: str = "anthropic"
         self.db: ProjectDB | None = None
-        # Each user's stores, so every read and write is scoped to request_user().
+        # The user's stores, so every read and write is scoped to self.user.
         self._user_stores: dict[str, _UserStores] = {}
         # QUERY_LOG_PATH: one JSONL file for all users, local mode only.
         self.query_log_path: str | None = None
@@ -384,8 +401,6 @@ class AppState:
         self.max_cost_usd_per_turn: float | None = 1.0
         # MAX_OUTPUT_TOKENS; None means the provider's default.
         self.output_token_limit: int | None = None
-        # Per-session locks to prevent concurrent chat on the same session
-        self._session_locks: dict[str, asyncio.Lock] = {}
         # Lock for state-level mutations (project load, settings changes)
         self.state_lock = asyncio.Lock()
         # Ephemeral explore session state
@@ -399,11 +414,14 @@ class AppState:
 
     def clear_project(self) -> None:
         """Clear project-specific state."""
-        if self.sql_runner and hasattr(self.sql_runner, "close"):
+        if not self.shared and self.sql_runner and hasattr(self.sql_runner, "close"):
             try:
                 self.sql_runner.close()
             except Exception:
                 pass
+        self.shared = False
+        self.env = {}
+        self.settings = None
         self.sql_runner = None
         self.schema_info = []
         self.example_queries_list = []
@@ -422,14 +440,14 @@ class AppState:
         self.db = None
         self._user_stores = {}
         self.query_log_path = None
-        self._response_cache.clear()
-        self._insight_cache.clear()
+        # New objects rather than clear(): the insight cache may be shared.
+        self._response_cache = OrderedDict()
+        self._insight_cache = {}
         self.time_series_configs = []
         # Reset ephemeral state
         self.is_ephemeral = False
         self.ephemeral_tables_info = []
         self._ephemeral_messages = {}
-        self._session_locks.clear()
         self.pre_tidy_schema = None
 
     def _stores(self) -> _UserStores | None:
@@ -437,7 +455,7 @@ class AppState:
         db = self.db
         if db is None:
             return None
-        owner = request_user()
+        owner = self.user
         stores = self._user_stores.get(owner)
         if stores is None or stores.db is not db:
             stores = self._user_stores[owner] = _UserStores(db, owner, self.query_log_path)
@@ -468,8 +486,12 @@ class AppState:
         stores = self._stores()
         return stores.query_logger if stores else None
 
-    def rebuild_system_prompt(self) -> None:
-        """Rebuild the system prompt after settings change."""
+    def rebuild_system_prompt(self, *, clear_insights: bool = True) -> None:
+        """Rebuild the system prompt after settings change.
+
+        ``clear_insights=False`` keeps the insight cache, which doesn't depend
+        on the prompt toggles (and in hosted mode is shared with other users).
+        """
         self.system_prompt = build_system_prompt(
             self.schema_text,
             mode="web",
@@ -478,7 +500,8 @@ class AppState:
             dialect=self.sql_dialect,
         )
         self._response_cache.clear()
-        self._insight_cache.clear()
+        if clear_insights:
+            self._insight_cache = {}  # rebind: in hosted mode the old dict is shared
 
     def get_insight_cache(self, key: str) -> Any | None:
         """Return cached deterministic UI diagnostics."""
@@ -490,7 +513,7 @@ class AppState:
 
     def clear_insight_cache(self) -> None:
         """Drop cached deterministic UI diagnostics."""
-        self._insight_cache.clear()
+        self._insight_cache = {}  # rebind: in hosted mode the old dict is shared
 
     def clear_sql_cache(self) -> None:
         """Drop cached SQL results (if the runner is a CachingSqlRunner)."""
@@ -516,12 +539,6 @@ class AppState:
         self._response_cache.move_to_end(key)
         while len(self._response_cache) > self._response_cache_max:
             self._response_cache.popitem(last=False)
-
-    def get_session_lock(self, session_id: str) -> asyncio.Lock:
-        """Get or create a lock for the given session."""
-        if session_id not in self._session_locks:
-            self._session_locks[session_id] = asyncio.Lock()
-        return self._session_locks[session_id]
 
     def get_session_messages(self, session_id: str) -> list[dict[str, Any]]:
         """Get messages for a session."""
@@ -578,13 +595,56 @@ class AppState:
         ]
 
 
-# Global state instance
+# State of the local user; the only state outside hosted mode.
 _state = AppState()
+# Hosted mode: one state per user.
+# ponytail: never evicted; drop idle users' states if memory matters.
+_user_states: dict[str, AppState] = {}
+_user_states_lock = asyncio.Lock()
+# Monotonic time before which a failed auto-load is not retried.
+_auto_load_retry_at = 0.0
+_AUTO_LOAD_RETRY_SECONDS = 60
+# Chat locks, shared by all users: two users on one unsaved conversation id
+# must not run turns at once. ponytail: never evicted.
+_session_locks: dict[tuple[str, str | None, str], asyncio.Lock] = {}
 
 
-def get_state() -> AppState:
-    """Dependency that provides the application state."""
-    return _state
+async def get_state(request: Request) -> AppState:
+    """Dependency that provides the caller's application state."""
+    global _auto_load_retry_at
+    if not is_hosted():
+        return _state
+    user = current_user(request)
+    auto_load_project = os.environ.get("DATASIGHT_AUTO_LOAD_PROJECT")
+
+    def settled(state: AppState) -> bool:
+        # Without a project, a state is retried when auto-load is due again.
+        return (
+            state.project_loaded or not auto_load_project or time.monotonic() < _auto_load_retry_at
+        )
+
+    state = _user_states.get(user)
+    if state is not None and settled(state):
+        return state
+    # Publish a state only after auto-load, so no request sees it half loaded.
+    # ponytail: one lock for every user's first request; per-user locks if logins pile up.
+    async with _user_states_lock:
+        state = _user_states.get(user)
+        if state is not None and settled(state):
+            return state
+        fresh = AppState(user)
+        if auto_load_project and time.monotonic() >= _auto_load_retry_at:
+            # Once loaded, this is a cheap copy of the shared project. A failed load
+            # waits before the next try, so it doesn't run, under the lock, per user.
+            try:
+                await load_project(auto_load_project, fresh)
+            except Exception:
+                _auto_load_retry_at = time.monotonic() + _AUTO_LOAD_RETRY_SECONDS
+                logger.exception(f"Failed to auto-load project {auto_load_project}")
+        # Keep an unloaded state the user already has rather than a new unloaded one.
+        if state is None or fresh.project_loaded:
+            _user_states[user] = state = fresh
+    return state
 
 
 # ---------------------------------------------------------------------------
@@ -592,9 +652,9 @@ def get_state() -> AppState:
 # ---------------------------------------------------------------------------
 
 
-def init_llm_client(state: AppState) -> None:
-    """Initialize or reinitialize the LLM client from environment variables."""
-    settings = Settings.from_env()
+def init_llm_client(state: AppState, settings: Settings | None = None) -> None:
+    """Initialize or reinitialize the LLM client from ``settings`` (default: the environment)."""
+    settings = settings or Settings.from_env()
 
     try:
         client = create_llm_client(
@@ -641,9 +701,14 @@ async def _build_project_health(state: AppState) -> dict[str, Any]:  # noqa: C90
     )
 
     try:
-        settings = Settings.from_env(
-            str(env_path) if env_path and env_path.exists() else None,
-            override=False,
+        settings = Settings.from_mapping(
+            # Hosted: what was loaded (shared projects aren't reloaded until restart).
+            # Local: os.environ holds the .env plus any change made in the LLM settings.
+            state.env
+            if is_hosted() and state.env
+            else env_with_dotenv(
+                env_path if env_path and env_path.exists() else None, override=False
+            )
         )
         validation_errors = settings.validate()
         add_check(
@@ -859,18 +924,101 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     if not is_valid:
         raise ProjectError(error)
 
-    state.clear_project()
+    if is_hosted():
+        # Lock-free hit first, so a cached project never waits on another project's load.
+        shared = _shared_projects.get(project_dir)
+        if shared is None:
+            # ponytail: one lock for all loads; per-project locks if uncached loads pile up.
+            async with _shared_projects_lock:
+                shared = _shared_projects.get(project_dir)
+                if shared is None:
+                    loader = AppState()
+                    try:
+                        await _load_project_resources(project_dir, loader)
+                    except BaseException:
+                        # Private to this load, so no chat turn can be using them.
+                        if loader.db is not None:
+                            loader.db.close()
+                        loader.clear_project()  # closes the half-opened runner
+                        raise
+                    shared = {name: getattr(loader, name) for name in _SHARED_PROJECT_FIELDS}
+                    _shared_projects[project_dir] = shared
+        state.clear_project()
+        for name, value in shared.items():
+            setattr(state, name, value)
+        state.shared = True
+    else:
+        state.clear_project()
+        await _load_project_resources(project_dir, state)
+        add_recent_project(project_dir)
 
-    # Restore original shell env vars to prevent leaking settings between projects
-    restore_original_env()
+    state.project_loaded = True
 
-    # Load settings from project .env (override=True so project config wins
-    # over any shell/baseline env vars that were restored above)
+    return {
+        "path": project_dir,
+        "name": get_project_name(project_dir),
+        "tables": len(state.schema_info),
+        "queries": len(state.example_queries_list),
+        "has_time_series": bool(state.time_series_configs),
+    }
+
+
+# Attributes set by _load_project_resources. In hosted mode they are loaded
+# once per project and copied (by reference) into every user's state.
+_SHARED_PROJECT_FIELDS = (
+    "env",
+    "settings",
+    "llm_client",
+    "model",
+    "llm_provider",
+    "sql_dialect",
+    "sql_runner",
+    "project_dir",
+    "db",
+    "confirm_sql",
+    "explain_sql",
+    "clarify_sql",
+    "show_provenance",
+    "street_basemap",
+    "_max_history_pairs",
+    "_response_cache_max",
+    "max_cost_usd_per_turn",
+    "output_token_limit",
+    "schema_info",
+    "schema_text",
+    "schema_map",
+    "measure_rules",
+    "time_series_configs",
+    "example_queries_list",
+    # Per-user toggles start from the project's defaults, so the prompt does too.
+    "system_prompt",
+    "_insight_cache",
+)
+# ponytail: projects stay loaded until restart; a changed project needs a restart.
+_shared_projects: dict[str, dict[str, Any]] = {}
+_shared_projects_lock = asyncio.Lock()
+
+
+async def _load_project_resources(project_dir: str, state: AppState) -> None:  # noqa: C901
+    """Load the parts of a project that do not depend on the user."""
+    # The project's .env wins over the process environment.
     env_path = os.path.join(project_dir, ".env")
-    settings = Settings.from_env(env_path if os.path.exists(env_path) else None, override=True)
+    env_file = env_path if os.path.exists(env_path) else None
+    if is_hosted():
+        # Several users load projects concurrently: never change os.environ.
+        env = env_with_dotenv(env_file, override=True)
+    else:
+        # Restore the shell's values first so settings don't leak between projects.
+        restore_original_env()
+        if env_file:
+            load_dotenv(env_file, override=True)
+        env = dict(os.environ)
+    settings = Settings.from_mapping(env)
+    state.env = env
+    state.settings = settings
 
     # Reinitialize LLM client
-    init_llm_client(state)
+    init_llm_client(state, settings)
     if state.llm_client is None:
         msg = "Failed to initialize LLM client. Check API key and provider settings."
         raise ProjectError(msg)
@@ -908,8 +1056,6 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     state.sql_runner = sql_runner
     state.db = project_db
     state.project_dir = project_dir
-    if not is_hosted():
-        add_recent_project(project_dir)
 
     # Load settings
     state.confirm_sql = settings.app.confirm_sql
@@ -923,11 +1069,11 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     state.output_token_limit = settings.app.max_output_tokens
 
     # A shared file would show every user's queries in /api/query-log.
-    state.query_log_path = None if is_hosted() else os.environ.get("QUERY_LOG_PATH") or None
+    state.query_log_path = None if is_hosted() else env.get("QUERY_LOG_PATH") or None
 
     # Load schema and introspect database
-    user_desc = load_schema_description(os.environ.get("SCHEMA_DESCRIPTION_PATH"), project_dir)
-    user_desc = await resolve_schema_description_links(user_desc)
+    user_desc = load_schema_description(env.get("SCHEMA_DESCRIPTION_PATH"), project_dir)
+    user_desc = await resolve_schema_description_links(user_desc, env=env)
 
     schema_config = load_schema_config(None, project_dir)
     allowed_tables: set[str] | None = None
@@ -982,22 +1128,13 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
     if ts_text:
         state.schema_text += ts_text
 
-    example_queries = load_example_queries(os.environ.get("EXAMPLE_QUERIES_PATH"), project_dir)
+    example_queries = load_example_queries(env.get("EXAMPLE_QUERIES_PATH"), project_dir)
     state.example_queries_list = example_queries
     if example_queries:
         state.schema_text += format_example_queries(example_queries)
         logger.info(f"Loaded {len(example_queries)} example queries")
 
     state.rebuild_system_prompt()
-    state.project_loaded = True
-
-    return {
-        "path": project_dir,
-        "name": get_project_name(project_dir),
-        "tables": len(state.schema_info),
-        "queries": len(state.example_queries_list),
-        "has_time_series": bool(state.time_series_configs),
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -1026,6 +1163,8 @@ async def _startup() -> None:
             await load_project(auto_load_project, _state)
             logger.info(f"Auto-loaded project: {auto_load_project}")
         except ProjectError as e:
+            global _auto_load_retry_at
+            _auto_load_retry_at = time.monotonic() + _AUTO_LOAD_RETRY_SECONDS
             logger.error(f"Failed to auto-load project {auto_load_project}: {e}")
 
     socket_path = os.environ.get("DATASIGHT_UNIX_SOCKET", "").strip()
@@ -2244,9 +2383,7 @@ async def _add_files(  # noqa: C901
 def _load_user_description(state: AppState) -> str | None:
     """Load user schema description for the current project."""
     if state.project_dir:
-        return load_schema_description(
-            os.environ.get("SCHEMA_DESCRIPTION_PATH"), state.project_dir
-        )
+        return load_schema_description(state.env.get("SCHEMA_DESCRIPTION_PATH"), state.project_dir)
     return None
 
 
@@ -3707,7 +3844,7 @@ async def save_measure_overrides_editor(request: Request, state: AppState = Depe
 
 @app.get("/api/bookmarks")
 async def list_bookmarks(state: AppState = Depends(get_state)):
-    """Return all bookmarked queries."""
+    """Return the caller's bookmarked queries."""
     if state.bookmarks is None:
         return {"bookmarks": []}
     return {"bookmarks": await asyncio.to_thread(state.bookmarks.list_all)}
@@ -3984,7 +4121,7 @@ async def get_dashboard_filter_values(request: Request, state: AppState = Depend
 
 @app.get("/api/reports")
 async def list_reports(state: AppState = Depends(get_state)):
-    """Return all saved reports."""
+    """Return the caller's saved reports."""
     if state.reports is None:
         return {"reports": []}
     return {"reports": await asyncio.to_thread(state.reports.list_all)}
@@ -4062,7 +4199,7 @@ async def clear_reports(state: AppState = Depends(get_state)):
 
 @app.post("/api/reports/{report_id}/run")
 async def run_report(report_id: int, state: AppState = Depends(get_state)):
-    """Re-execute a saved report against fresh data."""
+    """Re-execute one of the caller's saved reports against fresh data."""
     if state.reports is None:
         return {"ok": False, "error": "No project loaded"}
     report = await asyncio.to_thread(state.reports.get, report_id)
@@ -4136,9 +4273,7 @@ async def update_settings(request: Request, state: AppState = Depends(get_state)
         if "street_basemap" in body:
             state.street_basemap = bool(body["street_basemap"])
         if need_rebuild:
-            state.rebuild_system_prompt()
-        else:
-            state.clear_insight_cache()
+            state.rebuild_system_prompt(clear_insights=False)
     logger.info(
         f"Settings updated: confirm_sql={state.confirm_sql}, "
         f"explain_sql={state.explain_sql}, clarify_sql={state.clarify_sql}, "
@@ -4170,6 +4305,20 @@ def _has_llm_api_key() -> bool:
 @app.get("/api/settings/llm")
 async def get_llm_settings(state: AppState = Depends(get_state)):
     """Return current LLM configuration (never exposes actual API key)."""
+    if is_hosted():
+        # The operator configures the LLM; report only what the UI needs.
+        # Before a project loads, the user's state has no client: show the operator's.
+        llm_state = state if state.llm_client is not None else _state
+        connected = llm_state.llm_client is not None
+        return {
+            "provider": llm_state.llm_provider,
+            "model": llm_state.model or "",
+            "base_url": "",
+            "has_api_key": connected,
+            "connected": connected,
+            "env_keys": {},
+            "env_models": {},
+        }
     provider = os.environ.get("LLM_PROVIDER", "anthropic")
 
     has_key = _has_llm_api_key()
@@ -4338,19 +4487,22 @@ async def clear_conversations(state: AppState = Depends(get_state)):
 
 @app.get("/api/conversations")
 async def list_conversations(state: AppState = Depends(get_state)):
-    """Return a list of all conversations with titles."""
+    """Return the caller's conversations, newest first."""
     if state.conversations is None:
         return {"conversations": []}
-    return {"conversations": list(reversed(await asyncio.to_thread(state.conversations.list_all)))}
+    conversations = await asyncio.to_thread(state.conversations.list_all)
+    return {"conversations": list(reversed(conversations))}
 
 
 @app.get("/api/conversations/{session_id}")
 async def get_conversation(session_id: str, state: AppState = Depends(get_state)):
-    """Return the event log for a conversation (for replay)."""
+    """Return the event log for one of the caller's conversations (for replay)."""
+    validate_session_id(session_id)
     if state.conversations is None:
         return SafeJSONResponse(
             {"events": [], "title": "Untitled", "dashboard": _empty_dashboard()}
         )
+    # Raises NotOwnerError (404) for another user's conversation.
     data = await asyncio.to_thread(state.conversations.get, session_id)
     dashboard = data.get("dashboard")
     if not isinstance(dashboard, dict):
@@ -4423,7 +4575,25 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
             media_type="text/event-stream",
         )
 
-    session_lock = state.get_session_lock(session_id)
+    owner = (
+        await asyncio.to_thread(state.conversations.owner_of, session_id)
+        if state.conversations
+        else None
+    )
+    if owner not in (None, state.user):
+        error = json.dumps({"error": "Conversation not found"})
+        return StreamingResponse(
+            iter([f"event: {EventType.ERROR}\ndata: {error}\n\n", "event: done\ndata: {}\n\n"]),
+            media_type="text/event-stream",
+        )
+
+    # Conversation ids are unique per project; ephemeral sessions are per user.
+    lock_key = (
+        ("project", state.project_dir, session_id)
+        if state.conversations
+        else ("user", state.user, session_id)
+    )
+    session_lock = _session_locks.setdefault(lock_key, asyncio.Lock())
 
     async def locked_generator() -> AsyncIterator[str]:
         async with session_lock:
@@ -4573,13 +4743,11 @@ def _resolve_export_db_target(state: AppState) -> tuple[str, str]:
     when no project is loaded, returns ("", db_mode) so the script renders a
     TODO scaffold instead of a hardcoded connection.
     """
-    from datasight.cli import resolve_db_path, resolve_settings
+    from datasight.cli import resolve_db_path
 
-    if not state.project_dir:
-        return "", state.sql_dialect or "duckdb"
-    try:
-        settings, _ = resolve_settings(state.project_dir)
-    except Exception:
+    # The loaded project's settings: the CLI's resolve_settings writes .env into os.environ.
+    settings = state.settings
+    if not state.project_dir or settings is None:
         return "", state.sql_dialect or "duckdb"
     db_mode = settings.database.mode or "duckdb"
     db_path = resolve_db_path(settings, state.project_dir)

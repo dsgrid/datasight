@@ -106,6 +106,11 @@ def connect_duckdb_s3() -> duckdb.DuckDBPyConnection:
     Credentials come from the standard AWS chain (environment variables,
     profile, or an instance/Lambda role). ``DUCKDB_EXTENSION_DIRECTORY``
     points at preinstalled extensions on read-only filesystems.
+
+    These always come from the server process, never from a project's .env:
+    hosted mode does not copy a project's .env into ``os.environ``, so S3
+    access is the operator's (shell, ``~/.aws``, or instance role). Locally a
+    project's .env is loaded into ``os.environ`` and so does apply.
     """
     extension_dir = os.environ.get("DUCKDB_EXTENSION_DIRECTORY")
     conn = duckdb.connect(config={"extension_directory": extension_dir} if extension_dir else {})

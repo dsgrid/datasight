@@ -59,6 +59,35 @@
     return document.documentElement.getAttribute("data-theme") || "light";
   }
 
+  // Answers the dashboard's Sync scales (the sandbox keeps it from reaching
+  // in). Added here, not in the chart template, so charts saved before it work.
+  const Y_RANGE_HANDLER = `<script>
+window.addEventListener('message', function(e) {
+  if (!e.data || e.source !== window.parent) return;
+  var chart = document.getElementById('chart');
+  if (!chart || !window.Plotly) return;
+  if (e.data.type === 'datasight-y-range-request') {
+    var min = Infinity, max = -Infinity;
+    (chart.data || []).forEach(function(tr) {
+      (tr.y || []).forEach(function(v) {
+        if (typeof v === 'number') { min = Math.min(min, v); max = Math.max(max, v); }
+      });
+    });
+    window.parent.postMessage({ type: 'datasight-y-range', min: min, max: max }, '*');
+  } else if (e.data.type === 'datasight-set-y-range') {
+    Plotly.relayout(chart, { 'yaxis.range': e.data.range, 'yaxis.autorange': false });
+  }
+});
+<\/script>`;
+
+  // The sandboxed iframe can't read the parent's theme, so bake it in.
+  // currentTheme() isn't reactive: later changes go by postMessage, not a reload.
+  let themedHtml = $derived(
+    html
+      ?.replace(/<html\b/i, `<html data-theme="${currentTheme()}"`)
+      .replace(/(<\/body>)|$/i, (_, body) => Y_RANGE_HANDLER + (body ?? "")),
+  );
+
   function themedLayout(layout: Record<string, unknown>, theme: string) {
     const dark = theme === "dark";
     const font = { color: dark ? "#e6edf3" : "#1a1a1a" };
@@ -213,8 +242,8 @@
 {:else if html}
   <iframe
     bind:this={iframeEl}
-    sandbox="allow-scripts allow-same-origin allow-downloads"
-    srcdoc={html}
+    sandbox="allow-scripts allow-downloads"
+    srcdoc={themedHtml}
     {title}
     onload={syncThemeToIframe}
     class={iframeClassName}

@@ -54,6 +54,7 @@ docker build -f docker/Dockerfile --build-arg VERSION=0.12.0 -t datasight-lambda
 | `DB_PATH` | Optional; default `database.duckdb`, relative to the project |
 
 The execution role supplies S3 credentials to both DuckDB and the handler.
+AWS settings in a project's `.env` are ignored in hosted mode.
 Scope it to the projects prefix:
 
 ```json

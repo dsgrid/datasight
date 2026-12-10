@@ -20,6 +20,7 @@ import re
 import socket
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from collections.abc import Mapping
 from typing import Awaitable, Callable, overload
 from urllib.parse import urlparse
 
@@ -139,9 +140,11 @@ def _truncate(text: str, max_bytes: int) -> str:
     return clipped + "\n\n…[content truncated]"
 
 
-def _allow_private_hosts() -> bool:
+def _allow_private_hosts(env: Mapping[str, str] | None = None) -> bool:
     """Opt-out switch for the SSRF guard. Defaults to False."""
-    return os.environ.get(_ALLOW_PRIVATE_HOSTS_ENV_VAR, "").strip().lower() in (
+    return (os.environ if env is None else env).get(
+        _ALLOW_PRIVATE_HOSTS_ENV_VAR, ""
+    ).strip().lower() in (
         "1",
         "true",
         "yes",
@@ -164,7 +167,7 @@ def _is_disallowed_ip(address: str) -> bool:
     )
 
 
-async def _validate_url_safety(url: str) -> None:
+async def _validate_url_safety(url: str, env: Mapping[str, str] | None = None) -> None:
     """Raise ``ValueError`` if ``url`` should not be fetched.
 
     Mitigates SSRF via a malicious ``schema_description.md`` that points at
@@ -176,7 +179,7 @@ async def _validate_url_safety(url: str) -> None:
     ``SCHEMA_INCLUDE_ALLOW_PRIVATE_HOSTS=1`` to bypass for internal doc
     servers you trust.
     """
-    if _allow_private_hosts():
+    if _allow_private_hosts(env):
         return
 
     parsed = urlparse(url)
@@ -211,7 +214,9 @@ async def _validate_url_safety(url: str) -> None:
             raise ValueError(msg)
 
 
-async def _default_fetch(url: str, *, timeout: float, max_bytes: int) -> str:
+async def _default_fetch(
+    url: str, *, timeout: float, max_bytes: int, env: Mapping[str, str] | None = None
+) -> str:
     """Fetch ``url`` and return plain text. Raises on failure.
 
     The body is streamed in and capped at ``max_bytes * _DOWNLOAD_OVERSAMPLE``
@@ -221,7 +226,7 @@ async def _default_fetch(url: str, *, timeout: float, max_bytes: int) -> str:
     """
     import httpx
 
-    await _validate_url_safety(url)
+    await _validate_url_safety(url, env)
 
     download_cap = max_bytes * _DOWNLOAD_OVERSAMPLE
     # ``follow_redirects=False`` — a redirect target could bypass the SSRF
@@ -264,7 +269,7 @@ def _format_included(title: str, url: str, body: str) -> str:
     return f"### Included reference: {title.strip()}\n*Source: <{url}>*\n\n{body}\n"
 
 
-def _resolve_max_bytes() -> int:
+def _resolve_max_bytes(env: Mapping[str, str] | None = None) -> int:
     """Resolve the effective per-URL size cap from the environment.
 
     Reads ``SCHEMA_INCLUDE_MAX_BYTES`` on each call so tests and project
@@ -273,7 +278,7 @@ def _resolve_max_bytes() -> int:
     is pushing the prompt past a small-context model's window. Invalid
     or negative values fall back to ``DEFAULT_MAX_BYTES`` with a warning.
     """
-    raw = os.environ.get(_MAX_BYTES_ENV_VAR, "").strip()
+    raw = (os.environ if env is None else env).get(_MAX_BYTES_ENV_VAR, "").strip()
     if not raw:
         return DEFAULT_MAX_BYTES
     try:
@@ -298,6 +303,7 @@ async def resolve_schema_description_links(
     fetcher: Fetcher | None = ...,
     max_bytes: int | None = ...,
     timeout: float = ...,
+    env: Mapping[str, str] | None = ...,
 ) -> str:
     pass
 
@@ -309,6 +315,7 @@ async def resolve_schema_description_links(
     fetcher: Fetcher | None = ...,
     max_bytes: int | None = ...,
     timeout: float = ...,
+    env: Mapping[str, str] | None = ...,
 ) -> None:
     pass
 
@@ -319,6 +326,7 @@ async def resolve_schema_description_links(  # noqa: C901
     fetcher: Fetcher | None = None,
     max_bytes: int | None = None,
     timeout: float = DEFAULT_FETCH_TIMEOUT,
+    env: Mapping[str, str] | None = None,
 ) -> str | None:
     """Expand ``[include:Title](url)`` directives.
 
@@ -335,9 +343,11 @@ async def resolve_schema_description_links(  # noqa: C901
     ``DEFAULT_MAX_BYTES``. ``max_bytes == 0`` disables resolution — the
     markdown is returned unchanged, leaving ``[include:...](url)``
     directives visible to the LLM as plain markdown links.
+
+    Settings come from ``env`` (default: the process environment).
     """
     if max_bytes is None:
-        max_bytes = _resolve_max_bytes()
+        max_bytes = _resolve_max_bytes(env)
     if markdown is None:
         return None
     if max_bytes == 0:
@@ -355,7 +365,7 @@ async def resolve_schema_description_links(  # noqa: C901
     async def _run_fetch(url: str) -> tuple[str, str | None, Exception | None]:
         try:
             if fetcher is None:
-                body = await _default_fetch(url, timeout=timeout, max_bytes=max_bytes)
+                body = await _default_fetch(url, timeout=timeout, max_bytes=max_bytes, env=env)
             else:
                 body = await fetcher(url)
             return url, body, None

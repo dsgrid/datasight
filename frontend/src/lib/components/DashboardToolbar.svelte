@@ -203,67 +203,72 @@
     saveDashboard();
   }
 
-  function syncScales() {
-    // Collect all chart iframes and unify y-axis ranges
-    const iframes = document.querySelectorAll<HTMLIFrameElement>(
-      ".dashboard-chart-iframe",
-    );
-    if (iframes.length < 2) {
+  // Chart iframes are sandboxed (opaque origin), so ask each for its y-range.
+  function requestYRange(iframe: HTMLIFrameElement): Promise<[number, number] | null> {
+    const win = iframe.contentWindow;
+    if (!win) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const done = (value: [number, number] | null) => {
+        clearTimeout(timer);
+        window.removeEventListener("message", onMessage);
+        resolve(value);
+      };
+      const onMessage = (e: MessageEvent) => {
+        if (e.source !== win || e.data?.type !== "datasight-y-range") return;
+        const { min, max } = e.data;
+        done(Number.isFinite(min) && Number.isFinite(max) ? [min, max] : null);
+      };
+      const timer = setTimeout(() => done(null), 1000);
+      window.addEventListener("message", onMessage);
+      win.postMessage({ type: "datasight-y-range-request" }, "*");
+    });
+  }
+
+  // Charts rendered from a Plotly spec live in this page, not in an iframe.
+  type PlotEl = HTMLElement & { data?: { y?: unknown[] }[] };
+  function plotYRange(el: PlotEl): [number, number] | null {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const trace of el.data ?? []) {
+      for (const v of trace.y ?? []) {
+        if (typeof v === "number") {
+          min = Math.min(min, v);
+          max = Math.max(max, v);
+        }
+      }
+    }
+    return Number.isFinite(min) && Number.isFinite(max) ? [min, max] : null;
+  }
+
+  async function syncScales() {
+    const iframes = [
+      ...document.querySelectorAll<HTMLIFrameElement>("iframe.dashboard-chart-iframe"),
+    ];
+    const plots = [
+      ...document.querySelectorAll<PlotEl>("div.dashboard-chart-iframe .js-plotly-plot"),
+    ];
+    if (iframes.length + plots.length < 2) {
       toastStore.show("Need at least 2 charts to sync scales", "info");
       return;
     }
 
-    let globalMin = Infinity;
-    let globalMax = -Infinity;
-
-    for (const iframe of iframes) {
-      try {
-        const win = iframe.contentWindow as Window & {
-          Plotly?: { d3: unknown };
-          document: Document;
-        };
-        const plotEl = win.document.querySelector(".js-plotly-plot") as HTMLElement & {
-          data?: Array<{ y?: number[] }>;
-        };
-        if (plotEl?.data) {
-          for (const trace of plotEl.data) {
-            if (trace.y) {
-              for (const v of trace.y) {
-                if (typeof v === "number") {
-                  globalMin = Math.min(globalMin, v);
-                  globalMax = Math.max(globalMax, v);
-                }
-              }
-            }
-          }
-        }
-      } catch {
-        // cross-origin or no Plotly
-      }
-    }
-
-    if (globalMin === Infinity) return;
+    const ranges = [
+      ...(await Promise.all(iframes.map(requestYRange))),
+      ...plots.map(plotYRange),
+    ].filter((r): r is [number, number] => r !== null);
+    if (ranges.length === 0) return;
+    const globalMin = Math.min(...ranges.map((r) => r[0]));
+    const globalMax = Math.max(...ranges.map((r) => r[1]));
 
     const padding = (globalMax - globalMin) * 0.05;
     const range = [globalMin - padding, globalMax + padding];
-
     for (const iframe of iframes) {
-      try {
-        const win = iframe.contentWindow as Window & {
-          Plotly?: { relayout: (el: HTMLElement, update: unknown) => void };
-          document: Document;
-        };
-        const plotEl = win.document.querySelector(
-          ".js-plotly-plot",
-        ) as HTMLElement;
-        if (plotEl && win.Plotly) {
-          win.Plotly.relayout(plotEl, {
-            "yaxis.range": range,
-            "yaxis.autorange": false,
-          });
-        }
-      } catch {
-        // ignore
+      iframe.contentWindow?.postMessage({ type: "datasight-set-y-range", range }, "*");
+    }
+    if (plots.length) {
+      const Plotly = (await import("plotly.js-dist-min")).default;
+      for (const plot of plots) {
+        await Plotly.relayout(plot, { "yaxis.range": range, "yaxis.autorange": false });
       }
     }
 

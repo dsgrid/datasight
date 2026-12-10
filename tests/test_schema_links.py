@@ -348,3 +348,17 @@ async def test_default_fetch_rejects_unsupported_content_type(monkeypatch):
 
     with pytest.raises(ValueError, match="content-type"):
         await _default_fetch("https://example.com/doc.pdf", timeout=5.0, max_bytes=1_000)
+
+
+async def test_resolver_reads_settings_from_the_given_env(monkeypatch):
+    monkeypatch.delenv("SCHEMA_INCLUDE_MAX_BYTES", raising=False)
+    markdown = "See [include:Docs](https://example.org/docs)."
+
+    async def fetcher(url):
+        msg = "must not fetch when SCHEMA_INCLUDE_MAX_BYTES=0"
+        raise AssertionError(msg)
+
+    result = await resolve_schema_description_links(
+        markdown, fetcher=fetcher, env={"SCHEMA_INCLUDE_MAX_BYTES": "0"}
+    )
+    assert result == markdown

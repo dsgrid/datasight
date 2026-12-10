@@ -15,12 +15,25 @@ ALICE = {"X-Datasight-User": "alice"}
 BOB = {"X-Datasight-User": "bob"}
 
 
+def _drop_hosted_states():
+    for state in web_app._user_states.values():
+        state.clear_project()
+    for shared in web_app._shared_projects.values():
+        shared["sql_runner"].close()
+        shared["db"].close()
+    web_app._user_states.clear()
+    web_app._shared_projects.clear()
+
+
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(monkeypatch):
     scrub_datasight_env()
+    monkeypatch.setattr(web_app, "_auto_load_retry_at", 0.0)
     web_app._state.clear_project()
+    _drop_hosted_states()
     yield
     web_app._state.clear_project()
+    _drop_hosted_states()
 
 
 @pytest.fixture()
@@ -91,14 +104,17 @@ def test_hosted_lists_catalog_and_loads_only_catalog_projects(hosted, tmp_path_f
         assert loaded.json()["success"] is True
 
 
-def test_hosted_users_cannot_see_each_others_content(hosted):
+def test_hosted_users_see_only_their_own_content(hosted):
     with TestClient(web_app.app) as client:
         assert client.post("/api/projects/load", headers=ALICE, json={"path": hosted}).json()[
             "success"
         ]
         client.post("/api/bookmarks", headers=ALICE, json={"sql": "SELECT 1", "name": "mine"})
         client.post("/api/dashboard", headers=ALICE, json={"items": [{"type": "note"}]})
-        db = web_app._state.db
+        db = web_app._user_states["alice"].db
+        assert client.post("/api/projects/load", headers=BOB, json={"path": hosted}).json()[
+            "success"
+        ]
         assert db is not None
         ConversationStore(db, "alice").put(
             "s1", {"title": "Coal", "messages": [], "events": [{"event": "user_message"}]}
@@ -120,7 +136,7 @@ def test_hosted_users_cannot_see_each_others_content(hosted):
         assert refused.status_code == 404
         assert client.get("/api/dashboard", headers=BOB).json()["items"] == []
         chat = client.post("/api/chat", headers=BOB, json={"message": "hi", "session_id": "s1"})
-        assert "not found" in chat.text
+        assert "Conversation not found" in chat.text and "alice" not in chat.text
 
     assert ConversationStore(db, None).list_all()[0]["owner"] == "alice"
     assert ConversationStore(db, "alice").get("s1")["events"] == [{"event": "user_message"}]
@@ -164,3 +180,181 @@ def test_hosted_startup_does_not_auto_load_uncataloged_project(
 )
 def test_valid_user(name, ok):
     assert valid_user(name) is ok
+
+
+BOB = {"X-Datasight-User": "bob"}
+
+
+@pytest.fixture()
+def two_users(hosted):
+    with TestClient(web_app.app) as client:
+        for headers in (ALICE, BOB):
+            assert client.post(
+                "/api/projects/load", headers=headers, json={"path": hosted}
+            ).json()["success"]
+        yield client
+
+
+def test_users_get_separate_states_sharing_project_resources(hosted):
+    with TestClient(web_app.app) as client:
+        client.post("/api/projects/load", headers=ALICE, json={"path": hosted})
+        assert client.get("/api/project", headers=BOB).json()["loaded"] is False
+        client.post("/api/projects/load", headers=BOB, json={"path": hosted})
+        client.post("/api/settings", headers=ALICE, json={"explain_sql": True})
+        assert client.get("/api/settings", headers=BOB).json()["explain_sql"] is False
+    alice, bob = web_app._user_states["alice"], web_app._user_states["bob"]
+    assert alice.sql_runner is bob.sql_runner
+    assert alice.db is bob.db
+    assert alice.conversations is not bob.conversations
+
+
+def test_users_cannot_read_each_others_content(two_users):
+    client = two_users
+    bookmark = client.post(
+        "/api/bookmarks", headers=ALICE, json={"sql": "SELECT 1", "name": "one"}
+    ).json()["bookmark"]
+    report = client.post("/api/reports", headers=ALICE, json={"sql": "SELECT 2"}).json()["report"]
+    client.post("/api/dashboard", headers=ALICE, json={"items": [{"type": "note", "text": "a"}]})
+    alice = web_app._user_states["alice"].conversations
+    assert alice is not None
+    alice.put(
+        "s1",
+        {"title": "Coal", "messages": [], "events": [{"event": "user_message", "data": {}}]},
+    )
+
+    # ?owner= is ignored: every list is the caller's own.
+    for path, key in [
+        ("/api/bookmarks", "bookmarks"),
+        ("/api/reports", "reports"),
+        ("/api/conversations", "conversations"),
+    ]:
+        assert client.get(f"{path}?owner=alice", headers=BOB).json()[key] == []
+    assert client.get("/api/dashboard?owner=alice", headers=BOB).json()["items"] == []
+
+    # Nothing of Alice's can be read by ID, run, or copied.
+    assert client.get("/api/conversations/s1", headers=BOB).status_code == 404
+    assert client.get("/api/dashboard?session_id=s1", headers=BOB).status_code == 404
+    spec = client.get("/api/conversations/s1/events/0/plotly-spec", headers=BOB)
+    assert spec.status_code == 404
+    assert client.post(f"/api/reports/{report['id']}/run", headers=BOB).json()["ok"] is False
+    assert client.get("/api/users", headers=BOB).status_code in (404, 405)
+    for path in [
+        "/api/conversations/s1/copy",
+        f"/api/bookmarks/{bookmark['id']}/copy",
+        f"/api/reports/{report['id']}/copy",
+        "/api/dashboard/copy?owner=alice",
+    ]:
+        assert client.post(path, headers=BOB).status_code in (404, 405), path
+
+    # Nor changed.
+    client.delete(f"/api/bookmarks/{bookmark['id']}", headers=BOB)
+    assert len(client.get("/api/bookmarks", headers=ALICE).json()["bookmarks"]) == 1
+    patched = client.patch(f"/api/reports/{report['id']}", headers=BOB, json={"name": "x"})
+    assert patched.json()["ok"] is False
+
+
+def test_invalid_session_id_is_a_client_error(two_users):
+    assert two_users.get("/api/conversations/bad.id", headers=BOB).status_code == 400
+
+
+async def test_new_user_state_is_published_only_after_auto_load(hosted, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("DATASIGHT_AUTO_LOAD_PROJECT", hosted)
+    loading = asyncio.Event()
+    original = web_app.load_project
+
+    async def slow_load(path, state):
+        loading.set()
+        await asyncio.sleep(0.05)
+        return await original(path, state)
+
+    monkeypatch.setattr(web_app, "load_project", slow_load)
+    request = SimpleNamespace(state=SimpleNamespace(user="carol"))
+    first = asyncio.create_task(web_app.get_state(request))  # ty: ignore[invalid-argument-type]
+    await loading.wait()
+    second = await web_app.get_state(request)  # ty: ignore[invalid-argument-type]
+    assert second.project_loaded
+    assert await first is second
+
+
+async def test_failed_auto_load_is_retried_after_a_cooldown(hosted, monkeypatch):
+    from types import SimpleNamespace
+
+    from datasight.exceptions import ProjectError
+
+    monkeypatch.setenv("DATASIGHT_AUTO_LOAD_PROJECT", hosted)
+    original = web_app.load_project
+    calls = []
+
+    async def flaky(path, state):
+        calls.append(state.user)
+        if len(calls) == 1:
+            msg = "S3 hiccup"
+            raise ProjectError(msg)
+        return await original(path, state)
+
+    def request(user):
+        return SimpleNamespace(state=SimpleNamespace(user=user))
+
+    monkeypatch.setattr(web_app, "load_project", flaky)
+    dave = await web_app.get_state(request("dave"))
+    assert not dave.project_loaded and web_app._user_states["dave"] is dave
+    erin = await web_app.get_state(request("erin"))
+    assert not erin.project_loaded and calls == ["dave"]  # in the cooldown
+
+    monkeypatch.setattr(web_app, "_auto_load_retry_at", 0.0)  # cooldown over
+    dave = await web_app.get_state(request("dave"))  # a cached unloaded state retries
+    assert dave.project_loaded and calls == ["dave", "dave"]
+    assert await web_app.get_state(request("dave")) is dave
+
+
+def test_hosted_web_runtime_does_not_load_the_project_env(hosted, monkeypatch):
+    import os
+
+    from datasight.cli import prepare_web_runtime
+
+    Path(hosted, ".env").write_text("DATASIGHT_LEAK_CHECK=1\n", encoding="utf-8")
+    monkeypatch.delenv("DATASIGHT_LEAK_CHECK", raising=False)
+    monkeypatch.setenv("PORT", os.environ.get("PORT", "8084"))
+    monkeypatch.setenv("DATASIGHT_AUTO_LOAD_PROJECT", "")
+    monkeypatch.setattr("datasight.cli.load_global_env", lambda override: False)
+    prepare_web_runtime(port=None, model=None, project_dir=hosted)
+    assert "DATASIGHT_LEAK_CHECK" not in os.environ
+
+
+def test_python_export_does_not_change_the_process_environment(two_users, hosted):
+    import os
+
+    Path(hosted, ".env").write_text("DATASIGHT_LEAK_CHECK=1\n", encoding="utf-8")
+    db_path, db_mode = web_app._resolve_export_db_target(web_app._user_states["alice"])
+    assert db_mode == "duckdb" and db_path.endswith(".duckdb")
+    assert "DATASIGHT_LEAK_CHECK" not in os.environ
+
+
+@pytest.mark.parametrize(("hosted_mode", "provider"), [(False, "ollama"), (True, "anthropic")])
+async def test_health_check_settings_precedence(tmp_path, monkeypatch, hosted_mode, provider):
+    # Local: os.environ holds the LLM settings change, which wins over .env.
+    # Hosted: what the project loaded with, not the .env as edited since.
+    Path(tmp_path, ".env").write_text("LLM_PROVIDER=openai\n", encoding="utf-8")
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    if hosted_mode:
+        monkeypatch.setenv("DATASIGHT_HOSTED", "1")
+    state = web_app.AppState("alice")
+    state.project_dir = str(tmp_path)
+    state.env = {"LLM_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": "sk-test"}
+    health = await web_app._build_project_health(state)
+    llm = next(c for c in health["checks"] if c["name"] == "LLM settings")
+    assert llm["detail"] == provider
+
+
+def test_another_user_loading_keeps_the_shared_insight_cache(hosted):
+    with TestClient(web_app.app) as client:
+        client.post("/api/projects/load", headers=ALICE, json={"path": hosted})
+        alice = web_app._user_states["alice"]
+        alice.put_insight_cache("overview", {"tables": 2})
+        client.post("/api/projects/load", headers=BOB, json={"path": hosted})
+        bob = web_app._user_states["bob"]
+    assert bob.system_prompt == alice.system_prompt != ""
+    assert bob.get_insight_cache("overview") == {"tables": 2}

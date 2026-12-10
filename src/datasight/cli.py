@@ -38,7 +38,7 @@ from datasight.query_log import QueryLogger
 from datasight.runner import is_s3_path
 from datasight.settings import Settings, load_global_env
 from datasight.user_store import QueryLogStore, StoreError, open_project_db
-from datasight.web.hosted import local_user
+from datasight.web.hosted import is_hosted, local_user
 
 
 # One-line log format that shows the module name but not the function or
@@ -1444,7 +1444,9 @@ def prepare_web_runtime(
     if resolved_project_dir:
         resolved_project_dir = str(Path(resolved_project_dir).resolve())
         env_path = os.path.join(resolved_project_dir, ".env")
-        if os.path.exists(env_path):
+        # Hosted: the project's .env is read per load, never into os.environ,
+        # which must stay the operator's baseline for every project.
+        if os.path.exists(env_path) and not is_hosted():
             load_dotenv(env_path, override=False)
     elif os.path.exists(".env"):
         load_dotenv(".env", override=False)
