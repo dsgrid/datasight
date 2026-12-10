@@ -59,6 +59,12 @@
     return document.documentElement.getAttribute("data-theme") || "light";
   }
 
+  // The sandboxed iframe can't read the parent's theme, so bake it in.
+  // currentTheme() isn't reactive: later changes go by postMessage, not a reload.
+  let themedHtml = $derived(
+    html?.replace("<html>", `<html data-theme="${currentTheme()}">`),
+  );
+
   function themedLayout(layout: Record<string, unknown>, theme: string) {
     const dark = theme === "dark";
     const font = { color: dark ? "#e6edf3" : "#1a1a1a" };
@@ -214,7 +220,7 @@
   <iframe
     bind:this={iframeEl}
     sandbox="allow-scripts allow-downloads"
-    srcdoc={html}
+    srcdoc={themedHtml}
     {title}
     onload={syncThemeToIframe}
     class={iframeClassName}

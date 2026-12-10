@@ -495,7 +495,7 @@ class AppState:
             dialect=self.sql_dialect,
         )
         self._response_cache.clear()
-        self._insight_cache.clear()
+        self._insight_cache = {}  # rebind: in hosted mode the old dict is shared
 
     def get_insight_cache(self, key: str) -> Any | None:
         """Return cached deterministic UI diagnostics."""
@@ -507,7 +507,7 @@ class AppState:
 
     def clear_insight_cache(self) -> None:
         """Drop cached deterministic UI diagnostics."""
-        self._insight_cache.clear()
+        self._insight_cache = {}  # rebind: in hosted mode the old dict is shared
 
     def clear_sql_cache(self) -> None:
         """Drop cached SQL results (if the runner is a CachingSqlRunner)."""
@@ -907,7 +907,11 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
             shared = _shared_projects.get(project_dir)
             if shared is None:
                 loader = AppState()
-                await _load_project_resources(project_dir, loader)
+                try:
+                    await _load_project_resources(project_dir, loader)
+                except BaseException:
+                    loader.clear_project()  # close the half-opened runner
+                    raise
                 shared = {name: getattr(loader, name) for name in _SHARED_PROJECT_FIELDS}
                 _shared_projects[project_dir] = shared
         state.clear_project()
@@ -958,7 +962,6 @@ _SHARED_PROJECT_FIELDS = (
     "time_series_configs",
     "example_queries_list",
     # Per-user toggles start from the project's defaults, so the prompt does too.
-    # (Rebuilding it here would clear the shared insight cache.)
     "system_prompt",
     "_insight_cache",
 )
@@ -3824,7 +3827,7 @@ def _requested_owner(request: Request, state: AppState) -> str:
 @app.get("/api/users")
 async def list_users(state: AppState = Depends(get_state)):
     """Users with content in the current project, and the caller."""
-    owners = set(state.db.owners()) if state.db is not None else set()
+    owners = set(await asyncio.to_thread(state.db.owners)) if state.db is not None else set()
     return {"users": sorted(owners | {state.user}), "me": state.user}
 
 
@@ -4556,7 +4559,7 @@ async def get_conversation(session_id: str, state: AppState = Depends(get_state)
         return SafeJSONResponse(
             {"events": [], "title": "Untitled", "dashboard": _empty_dashboard()}
         )
-    owner = state.conversations.owner_of(session_id) or state.user
+    owner = await asyncio.to_thread(state.conversations.owner_of, session_id) or state.user
     # Another user's is read through a fresh store, so their new turns show.
     store = state.conversations if owner == state.user else ConversationStore(state.db, None)
     data = await asyncio.to_thread(store.get, session_id)
@@ -4633,7 +4636,11 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
             media_type="text/event-stream",
         )
 
-    owner = state.conversations.owner_of(session_id) if state.conversations else None
+    owner = (
+        await asyncio.to_thread(state.conversations.owner_of, session_id)
+        if state.conversations
+        else None
+    )
     if owner not in (None, state.user):
         error = json.dumps(
             {"error": f"This conversation belongs to {owner}. Copy it to continue."}

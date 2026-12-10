@@ -119,9 +119,8 @@
     }
   });
 
-  // Initial render — use parent's theme if available
-  var initialTheme = 'light';
-  try { initialTheme = window.parent.document.documentElement.getAttribute('data-theme') || 'light'; } catch(e) {}
+  // Initial render — theme is set on <html> by the embedding page
+  var initialTheme = document.documentElement.getAttribute('data-theme') || 'light';
   var t = themes[initialTheme] || themes.light;
 
   layout.autosize = true;
