@@ -277,6 +277,9 @@ class DuckDBRunner:
                 asyncio.to_thread(self._execute, sql, cursor),
                 timeout=self._query_timeout,
             )
+        except asyncio.CancelledError:
+            cursor.interrupt()  # the caller gave up: stop the query, not just the wait
+            raise
         except TimeoutError:
             # Without this the query keeps running in its thread.
             cursor.interrupt()
@@ -436,8 +439,13 @@ class SQLiteRunner:
             from datasight.identifiers import quote_special_identifiers
 
             sql = quote_special_identifiers(sql, self.special_identifiers)
+        # A running query stops itself at the deadline: the wait_for in run_sql
+        # can't stop it, and it would hold this runner's only thread.
+        conn = self._conn  # close() may clear self._conn meanwhile
+        deadline = time.monotonic() + self._query_timeout
+        conn.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
         try:
-            cursor = self._conn.execute(sql)
+            cursor = conn.execute(sql)
             rows = cursor.fetchall()
             if not rows:
                 cols = [desc[0] for desc in cursor.description] if cursor.description else []
@@ -445,8 +453,16 @@ class SQLiteRunner:
             cols = [desc[0] for desc in cursor.description]
             return pd.DataFrame(rows, columns=cols)
         except sqlite3.Error as e:
+            if time.monotonic() > deadline and "interrupted" in str(e):
+                msg = (
+                    f"Query timed out after {self._query_timeout:.0f}s. "
+                    "Try a simpler query or add filters to reduce the result set."
+                )
+                raise QueryTimeoutError(msg) from None
             logger.debug(f"SQLite query error: {e}\nSQL: {sql[:500]}")
             raise QueryError(str(e)) from e
+        finally:
+            conn.set_progress_handler(None, 0)
 
     async def run_sql(self, sql: str) -> pd.DataFrame:
         """Execute SQL asynchronously with timeout."""

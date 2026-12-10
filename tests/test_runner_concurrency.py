@@ -43,6 +43,43 @@ async def test_timeout_interrupts_the_query(test_duckdb_path, monkeypatch):
         runner.close()
 
 
+async def test_cancellation_interrupts_the_query(test_duckdb_path, monkeypatch):
+    runner = DuckDBRunner(test_duckdb_path)
+    finished = threading.Event()
+    execute = runner._execute
+
+    def tracked_execute(sql, cursor=None):
+        try:
+            return execute(sql, cursor)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(runner, "_execute", tracked_execute)
+    try:
+        task = asyncio.create_task(runner.run_sql(SLOW_SQL))
+        await asyncio.sleep(0.3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(finished.wait, 5)
+    finally:
+        runner.close()
+
+
+async def test_sqlite_runaway_query_does_not_block_the_next(tmp_path):
+    runner = SQLiteRunner(str(tmp_path / "db.sqlite"), query_timeout=0.3)
+    runaway = (
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT max(n) FROM r"
+    )
+    try:
+        with pytest.raises(QueryTimeoutError):
+            await runner.run_sql(runaway)
+        df = await runner.run_sql("SELECT 1 AS one")  # the runner's only thread is free
+        assert int(df["one"].iloc[0]) == 1
+    finally:
+        runner.close()
+
+
 def test_hosted_runners_can_share_a_database_file(test_duckdb_path, monkeypatch):
     monkeypatch.setenv("DATASIGHT_HOSTED", "1")
     first = DuckDBRunner(test_duckdb_path)
