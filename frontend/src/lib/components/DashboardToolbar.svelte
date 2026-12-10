@@ -224,18 +224,38 @@
     });
   }
 
+  // Charts rendered from a Plotly spec live in this page, not in an iframe.
+  type PlotEl = HTMLElement & { data?: { y?: unknown[] }[] };
+  function plotYRange(el: PlotEl): [number, number] | null {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const trace of el.data ?? []) {
+      for (const v of trace.y ?? []) {
+        if (typeof v === "number") {
+          min = Math.min(min, v);
+          max = Math.max(max, v);
+        }
+      }
+    }
+    return Number.isFinite(min) && Number.isFinite(max) ? [min, max] : null;
+  }
+
   async function syncScales() {
     const iframes = [
       ...document.querySelectorAll<HTMLIFrameElement>("iframe.dashboard-chart-iframe"),
     ];
-    if (iframes.length < 2) {
+    const plots = [
+      ...document.querySelectorAll<PlotEl>("div.dashboard-chart-iframe .js-plotly-plot"),
+    ];
+    if (iframes.length + plots.length < 2) {
       toastStore.show("Need at least 2 charts to sync scales", "info");
       return;
     }
 
-    const ranges = (await Promise.all(iframes.map(requestYRange))).filter(
-      (r): r is [number, number] => r !== null,
-    );
+    const ranges = [
+      ...(await Promise.all(iframes.map(requestYRange))),
+      ...plots.map(plotYRange),
+    ].filter((r): r is [number, number] => r !== null);
     if (ranges.length === 0) return;
     const globalMin = Math.min(...ranges.map((r) => r[0]));
     const globalMax = Math.max(...ranges.map((r) => r[1]));
@@ -244,6 +264,12 @@
     const range = [globalMin - padding, globalMax + padding];
     for (const iframe of iframes) {
       iframe.contentWindow?.postMessage({ type: "datasight-set-y-range", range }, "*");
+    }
+    if (plots.length) {
+      const Plotly = (await import("plotly.js-dist-min")).default;
+      for (const plot of plots) {
+        await Plotly.relayout(plot, { "yaxis.range": range, "yaxis.autorange": false });
+      }
     }
 
     toastStore.show("Y-axis scales synced", "success");
