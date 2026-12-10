@@ -916,20 +916,24 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
         raise ProjectError(error)
 
     if is_hosted():
-        async with _shared_projects_lock:
-            shared = _shared_projects.get(project_dir)
-            if shared is None:
-                loader = AppState()
-                try:
-                    await _load_project_resources(project_dir, loader)
-                except BaseException:
-                    # Private to this load, so no chat turn can be using them.
-                    if loader.db is not None:
-                        loader.db.close()
-                    loader.clear_project()  # closes the half-opened runner
-                    raise
-                shared = {name: getattr(loader, name) for name in _SHARED_PROJECT_FIELDS}
-                _shared_projects[project_dir] = shared
+        # Lock-free hit first, so a cached project never waits on another project's load.
+        shared = _shared_projects.get(project_dir)
+        if shared is None:
+            # ponytail: one lock for all loads; per-project locks if uncached loads pile up.
+            async with _shared_projects_lock:
+                shared = _shared_projects.get(project_dir)
+                if shared is None:
+                    loader = AppState()
+                    try:
+                        await _load_project_resources(project_dir, loader)
+                    except BaseException:
+                        # Private to this load, so no chat turn can be using them.
+                        if loader.db is not None:
+                            loader.db.close()
+                        loader.clear_project()  # closes the half-opened runner
+                        raise
+                    shared = {name: getattr(loader, name) for name in _SHARED_PROJECT_FIELDS}
+                    _shared_projects[project_dir] = shared
         state.clear_project()
         for name, value in shared.items():
             setattr(state, name, value)

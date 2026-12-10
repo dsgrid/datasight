@@ -189,3 +189,10 @@ def test_connect_duckdb_s3_uses_given_env(monkeypatch):
     sql.clear()
     connect_duckdb_s3({})
     assert sql == ["CREATE SECRET (TYPE s3, PROVIDER credential_chain)"]
+
+    # Keys already in the process env: the chain sees them and ~/.aws/config's region.
+    sql.clear()
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIA")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "it's")
+    connect_duckdb_s3(env)
+    assert sql == ["CREATE SECRET (TYPE s3, PROVIDER credential_chain)"]

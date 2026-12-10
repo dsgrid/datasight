@@ -124,9 +124,14 @@ def connect_duckdb_s3(env: Mapping[str, str] | None = None) -> duckdb.DuckDBPyCo
             conn.install_extension(extension)
             conn.load_extension(extension)
     key_id, secret = env.get("AWS_ACCESS_KEY_ID"), env.get("AWS_SECRET_ACCESS_KEY")
-    if key_id and secret:
-        # Explicit, because the AWS chain reads the process environment, and
-        # in hosted mode a project's .env is not copied there.
+    # Explicit only for keys the AWS chain can't see: it reads the process
+    # environment, and in hosted mode a project's .env is not copied there.
+    # Otherwise the chain also finds the region and endpoint in ~/.aws/config.
+    in_process_env = (key_id, secret) == (
+        os.environ.get("AWS_ACCESS_KEY_ID"),
+        os.environ.get("AWS_SECRET_ACCESS_KEY"),
+    )
+    if key_id and secret and not in_process_env:
         options = {
             "KEY_ID": key_id,
             "SECRET": secret,
