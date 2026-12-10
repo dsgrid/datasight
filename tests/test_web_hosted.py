@@ -305,8 +305,23 @@ async def test_failed_auto_load_is_retried_after_a_cooldown(hosted, monkeypatch)
     assert not erin.project_loaded and calls == ["dave"]  # in the cooldown
 
     monkeypatch.setattr(web_app, "_auto_load_retry_at", 0.0)  # cooldown over
-    frank = await web_app.get_state(request("frank"))
-    assert frank.project_loaded and calls == ["dave", "frank"]
+    dave = await web_app.get_state(request("dave"))  # a cached unloaded state retries
+    assert dave.project_loaded and calls == ["dave", "dave"]
+    assert await web_app.get_state(request("dave")) is dave
+
+
+def test_hosted_web_runtime_does_not_load_the_project_env(hosted, monkeypatch):
+    import os
+
+    from datasight.cli import prepare_web_runtime
+
+    Path(hosted, ".env").write_text("DATASIGHT_LEAK_CHECK=1\n", encoding="utf-8")
+    monkeypatch.delenv("DATASIGHT_LEAK_CHECK", raising=False)
+    monkeypatch.setenv("PORT", os.environ.get("PORT", "8084"))
+    monkeypatch.setenv("DATASIGHT_AUTO_LOAD_PROJECT", "")
+    monkeypatch.setattr("datasight.cli.load_global_env", lambda override: False)
+    prepare_web_runtime(port=None, model=None, project_dir=hosted)
+    assert "DATASIGHT_LEAK_CHECK" not in os.environ
 
 
 def test_python_export_does_not_change_the_process_environment(two_users, hosted):

@@ -117,16 +117,6 @@
     if (!e.data || e.source !== window.parent) return;
     if (e.data.type === 'theme-change') {
       applyTheme(e.data.theme);
-    } else if (e.data.type === 'datasight-y-range-request') {
-      var min = Infinity, max = -Infinity;
-      (document.getElementById('chart').data || []).forEach(function(tr) {
-        (tr.y || []).forEach(function(v) {
-          if (typeof v === 'number') { min = Math.min(min, v); max = Math.max(max, v); }
-        });
-      });
-      window.parent.postMessage({ type: 'datasight-y-range', min: min, max: max }, '*');
-    } else if (e.data.type === 'datasight-set-y-range') {
-      Plotly.relayout('chart', { 'yaxis.range': e.data.range, 'yaxis.autorange': false });
     }
   });
 
