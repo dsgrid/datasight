@@ -489,8 +489,12 @@ class AppState:
         stores = self._stores()
         return stores.query_logger if stores else None
 
-    def rebuild_system_prompt(self) -> None:
-        """Rebuild the system prompt after settings change."""
+    def rebuild_system_prompt(self, *, clear_insights: bool = True) -> None:
+        """Rebuild the system prompt after settings change.
+
+        ``clear_insights=False`` keeps the insight cache, which doesn't depend
+        on the prompt toggles (and in hosted mode is shared with other users).
+        """
         self.system_prompt = build_system_prompt(
             self.schema_text,
             mode="web",
@@ -499,7 +503,8 @@ class AppState:
             dialect=self.sql_dialect,
         )
         self._response_cache.clear()
-        self._insight_cache = {}  # rebind: in hosted mode the old dict is shared
+        if clear_insights:
+            self._insight_cache = {}  # rebind: in hosted mode the old dict is shared
 
     def get_insight_cache(self, key: str) -> Any | None:
         """Return cached deterministic UI diagnostics."""
@@ -622,11 +627,13 @@ async def get_state(request: Request) -> AppState:
         if state is None:
             state = AppState(user)
             auto_load_project = os.environ.get("DATASIGHT_AUTO_LOAD_PROJECT")
-            if auto_load_project:
+            # Only if startup's load worked: then this is a cheap copy of the shared
+            # project, and a failed load isn't retried, under the lock, for every user.
+            if auto_load_project and _state.project_loaded:
                 try:
                     await load_project(auto_load_project, state)
-                except ProjectError as e:
-                    logger.error(f"Failed to auto-load project {auto_load_project}: {e}")
+                except Exception:
+                    logger.exception(f"Failed to auto-load project {auto_load_project}")
             _user_states[user] = state
     return state
 
@@ -916,7 +923,10 @@ async def load_project(project_dir: str, state: AppState) -> dict[str, Any]:  # 
                 try:
                     await _load_project_resources(project_dir, loader)
                 except BaseException:
-                    loader.clear_project()  # close the half-opened runner
+                    # Private to this load, so no chat turn can be using them.
+                    if loader.db is not None:
+                        loader.db.close()
+                    loader.clear_project()  # closes the half-opened runner
                     raise
                 shared = {name: getattr(loader, name) for name in _SHARED_PROJECT_FIELDS}
                 _shared_projects[project_dir] = shared
@@ -1022,6 +1032,7 @@ async def _load_project_resources(project_dir: str, state: AppState) -> None:  #
             settings.database,
             project_dir,
             sql_cache_max_bytes=settings.app.sql_cache_max_bytes,
+            env=env,
         )
     except Exception as e:
         project_db.close()
@@ -4248,9 +4259,7 @@ async def update_settings(request: Request, state: AppState = Depends(get_state)
         if "street_basemap" in body:
             state.street_basemap = bool(body["street_basemap"])
         if need_rebuild:
-            state.rebuild_system_prompt()
-        else:
-            state.clear_insight_cache()
+            state.rebuild_system_prompt(clear_insights=False)
     logger.info(
         f"Settings updated: confirm_sql={state.confirm_sql}, "
         f"explain_sql={state.explain_sql}, clarify_sql={state.clarify_sql}, "
@@ -4284,10 +4293,12 @@ async def get_llm_settings(state: AppState = Depends(get_state)):
     """Return current LLM configuration (never exposes actual API key)."""
     if is_hosted():
         # The operator configures the LLM; report only what the UI needs.
-        connected = state.llm_client is not None
+        # Before a project loads, the user's state has no client: show the operator's.
+        llm_state = state if state.llm_client is not None else _state
+        connected = llm_state.llm_client is not None
         return {
-            "provider": state.llm_provider,
-            "model": state.model or "",
+            "provider": llm_state.llm_provider,
+            "model": llm_state.model or "",
             "base_url": "",
             "has_api_key": connected,
             "connected": connected,

@@ -14,7 +14,7 @@ import sqlite3
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
@@ -100,14 +100,22 @@ def is_s3_path(path: str) -> bool:
     return path.startswith("s3://")
 
 
-def connect_duckdb_s3() -> duckdb.DuckDBPyConnection:
+def _sql_str(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def connect_duckdb_s3(env: Mapping[str, str] | None = None) -> duckdb.DuckDBPyConnection:
     """Open an in-memory DuckDB connection that can read ``s3://`` paths.
 
-    Credentials come from the standard AWS chain (environment variables,
-    profile, or an instance/Lambda role). ``DUCKDB_EXTENSION_DIRECTORY``
-    points at preinstalled extensions on read-only filesystems.
+    ``env`` (default ``os.environ``) may hold ``AWS_ACCESS_KEY_ID`` and
+    ``AWS_SECRET_ACCESS_KEY`` (plus ``AWS_SESSION_TOKEN``, ``AWS_REGION``);
+    without them, credentials come from the standard AWS chain (profile, or an
+    instance/Lambda role). ``DUCKDB_EXTENSION_DIRECTORY`` points at
+    preinstalled extensions on read-only filesystems.
     """
-    extension_dir = os.environ.get("DUCKDB_EXTENSION_DIRECTORY")
+    if env is None:
+        env = os.environ
+    extension_dir = env.get("DUCKDB_EXTENSION_DIRECTORY")
     conn = duckdb.connect(config={"extension_directory": extension_dir} if extension_dir else {})
     for extension in ("httpfs", "aws"):
         try:
@@ -115,15 +123,34 @@ def connect_duckdb_s3() -> duckdb.DuckDBPyConnection:
         except duckdb.Error:
             conn.install_extension(extension)
             conn.load_extension(extension)
-    conn.execute("CREATE SECRET (TYPE s3, PROVIDER credential_chain)")
+    key_id, secret = env.get("AWS_ACCESS_KEY_ID"), env.get("AWS_SECRET_ACCESS_KEY")
+    if key_id and secret:
+        # Explicit, because the AWS chain reads the process environment, and
+        # in hosted mode a project's .env is not copied there.
+        options = {
+            "KEY_ID": key_id,
+            "SECRET": secret,
+            "SESSION_TOKEN": env.get("AWS_SESSION_TOKEN"),
+            "REGION": env.get("AWS_REGION") or env.get("AWS_DEFAULT_REGION"),
+        }
+        params = ", ".join(f"{k} {_sql_str(v)}" for k, v in options.items() if v)
+        conn.execute(f"CREATE SECRET (TYPE s3, {params})")
+    else:
+        conn.execute("CREATE SECRET (TYPE s3, PROVIDER credential_chain)")
     return conn
 
 
 class DuckDBRunner:
     """Execute SQL against a local DuckDB file, or one attached read-only from S3."""
 
-    def __init__(self, database_path: str, query_timeout: float = DEFAULT_QUERY_TIMEOUT):
+    def __init__(
+        self,
+        database_path: str,
+        query_timeout: float = DEFAULT_QUERY_TIMEOUT,
+        env: Mapping[str, str] | None = None,
+    ):
         self._database_path = database_path
+        self._env = env
         self._conn: duckdb.DuckDBPyConnection | None = None
         self._query_timeout = query_timeout
         self.special_identifiers: list[str] | None = None
@@ -134,7 +161,7 @@ class DuckDBRunner:
         try:
             if is_s3_path(self._database_path):
                 # Read in place over HTTP range requests; nothing is downloaded.
-                self._conn = connect_duckdb_s3()
+                self._conn = connect_duckdb_s3(self._env)
                 escaped = self._database_path.replace("'", "''")
                 self._conn.execute(f"ATTACH '{escaped}' AS project (READ_ONLY)")
                 self._conn.execute("USE project")

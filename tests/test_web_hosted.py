@@ -261,6 +261,7 @@ async def test_new_user_state_is_published_only_after_auto_load(hosted, monkeypa
     from types import SimpleNamespace
 
     monkeypatch.setenv("DATASIGHT_AUTO_LOAD_PROJECT", hosted)
+    monkeypatch.setattr(web_app._state, "project_loaded", True)  # startup's load worked
     loading = asyncio.Event()
     original = web_app.load_project
 
@@ -276,6 +277,22 @@ async def test_new_user_state_is_published_only_after_auto_load(hosted, monkeypa
     second = await web_app.get_state(request)  # ty: ignore[invalid-argument-type]
     assert second.project_loaded
     assert await first is second
+
+
+async def test_failed_startup_auto_load_is_not_retried_per_user(hosted, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("DATASIGHT_AUTO_LOAD_PROJECT", hosted)
+    monkeypatch.setattr(web_app._state, "project_loaded", False)  # startup's load failed
+
+    async def fail(path, state):
+        pytest.fail("retried")
+
+    monkeypatch.setattr(web_app, "load_project", fail)
+    request = SimpleNamespace(state=SimpleNamespace(user="dave"))
+    state = await web_app.get_state(request)  # ty: ignore[invalid-argument-type]
+    assert not state.project_loaded
+    assert web_app._user_states["dave"] is state
 
 
 def test_python_export_does_not_change_the_process_environment(two_users, hosted):
