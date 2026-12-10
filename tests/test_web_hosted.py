@@ -26,8 +26,9 @@ def _drop_hosted_states():
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(monkeypatch):
     scrub_datasight_env()
+    monkeypatch.setattr(web_app, "_auto_load_retry_at", 0.0)
     web_app._state.clear_project()
     _drop_hosted_states()
     yield
@@ -261,7 +262,6 @@ async def test_new_user_state_is_published_only_after_auto_load(hosted, monkeypa
     from types import SimpleNamespace
 
     monkeypatch.setenv("DATASIGHT_AUTO_LOAD_PROJECT", hosted)
-    monkeypatch.setattr(web_app._state, "project_loaded", True)  # startup's load worked
     loading = asyncio.Event()
     original = web_app.load_project
 
@@ -279,20 +279,34 @@ async def test_new_user_state_is_published_only_after_auto_load(hosted, monkeypa
     assert await first is second
 
 
-async def test_failed_startup_auto_load_is_not_retried_per_user(hosted, monkeypatch):
+async def test_failed_auto_load_is_retried_after_a_cooldown(hosted, monkeypatch):
     from types import SimpleNamespace
 
+    from datasight.exceptions import ProjectError
+
     monkeypatch.setenv("DATASIGHT_AUTO_LOAD_PROJECT", hosted)
-    monkeypatch.setattr(web_app._state, "project_loaded", False)  # startup's load failed
+    original = web_app.load_project
+    calls = []
 
-    async def fail(path, state):
-        pytest.fail("retried")
+    async def flaky(path, state):
+        calls.append(state.user)
+        if len(calls) == 1:
+            msg = "S3 hiccup"
+            raise ProjectError(msg)
+        return await original(path, state)
 
-    monkeypatch.setattr(web_app, "load_project", fail)
-    request = SimpleNamespace(state=SimpleNamespace(user="dave"))
-    state = await web_app.get_state(request)  # ty: ignore[invalid-argument-type]
-    assert not state.project_loaded
-    assert web_app._user_states["dave"] is state
+    def request(user):
+        return SimpleNamespace(state=SimpleNamespace(user=user))
+
+    monkeypatch.setattr(web_app, "load_project", flaky)
+    dave = await web_app.get_state(request("dave"))
+    assert not dave.project_loaded and web_app._user_states["dave"] is dave
+    erin = await web_app.get_state(request("erin"))
+    assert not erin.project_loaded and calls == ["dave"]  # in the cooldown
+
+    monkeypatch.setattr(web_app, "_auto_load_retry_at", 0.0)  # cooldown over
+    frank = await web_app.get_state(request("frank"))
+    assert frank.project_loaded and calls == ["dave", "frank"]
 
 
 def test_python_export_does_not_change_the_process_environment(two_users, hosted):

@@ -401,8 +401,6 @@ class AppState:
         self.max_cost_usd_per_turn: float | None = 1.0
         # MAX_OUTPUT_TOKENS; None means the provider's default.
         self.output_token_limit: int | None = None
-        # Per-session locks to prevent concurrent chat on the same session
-        self._session_locks: dict[str, asyncio.Lock] = {}
         # Lock for state-level mutations (project load, settings changes)
         self.state_lock = asyncio.Lock()
         # Ephemeral explore session state
@@ -450,7 +448,6 @@ class AppState:
         self.is_ephemeral = False
         self.ephemeral_tables_info = []
         self._ephemeral_messages = {}
-        self._session_locks.clear()
         self.pre_tidy_schema = None
 
     def _stores(self) -> _UserStores | None:
@@ -543,12 +540,6 @@ class AppState:
         while len(self._response_cache) > self._response_cache_max:
             self._response_cache.popitem(last=False)
 
-    def get_session_lock(self, session_id: str) -> asyncio.Lock:
-        """Get or create a lock for the given session."""
-        if session_id not in self._session_locks:
-            self._session_locks[session_id] = asyncio.Lock()
-        return self._session_locks[session_id]
-
     def get_session_messages(self, session_id: str) -> list[dict[str, Any]]:
         """Get messages for a session."""
         if self.conversations is not None:
@@ -610,10 +601,17 @@ _state = AppState()
 # ponytail: never evicted; drop idle users' states if memory matters.
 _user_states: dict[str, AppState] = {}
 _user_states_lock = asyncio.Lock()
+# Monotonic time before which a failed auto-load is not retried.
+_auto_load_retry_at = 0.0
+_AUTO_LOAD_RETRY_SECONDS = 60
+# Chat locks per session id, shared by all users: two users on one unsaved
+# session id must not run turns at once. ponytail: never evicted.
+_session_locks: dict[str, asyncio.Lock] = {}
 
 
 async def get_state(request: Request) -> AppState:
     """Dependency that provides the caller's application state."""
+    global _auto_load_retry_at
     if not is_hosted():
         return _state
     user = current_user(request)
@@ -627,12 +625,13 @@ async def get_state(request: Request) -> AppState:
         if state is None:
             state = AppState(user)
             auto_load_project = os.environ.get("DATASIGHT_AUTO_LOAD_PROJECT")
-            # Only if startup's load worked: then this is a cheap copy of the shared
-            # project, and a failed load isn't retried, under the lock, for every user.
-            if auto_load_project and _state.project_loaded:
+            # Once loaded, this is a cheap copy of the shared project. A failed load
+            # waits before the next try, so it doesn't run, under the lock, per user.
+            if auto_load_project and time.monotonic() >= _auto_load_retry_at:
                 try:
                     await load_project(auto_load_project, state)
                 except Exception:
+                    _auto_load_retry_at = time.monotonic() + _AUTO_LOAD_RETRY_SECONDS
                     logger.exception(f"Failed to auto-load project {auto_load_project}")
             _user_states[user] = state
     return state
@@ -1154,6 +1153,8 @@ async def _startup() -> None:
             await load_project(auto_load_project, _state)
             logger.info(f"Auto-loaded project: {auto_load_project}")
         except ProjectError as e:
+            global _auto_load_retry_at
+            _auto_load_retry_at = time.monotonic() + _AUTO_LOAD_RETRY_SECONDS
             logger.error(f"Failed to auto-load project {auto_load_project}: {e}")
 
     socket_path = os.environ.get("DATASIGHT_UNIX_SOCKET", "").strip()
@@ -4576,7 +4577,7 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
             media_type="text/event-stream",
         )
 
-    session_lock = state.get_session_lock(session_id)
+    session_lock = _session_locks.setdefault(session_id, asyncio.Lock())
 
     async def locked_generator() -> AsyncIterator[str]:
         async with session_lock:
