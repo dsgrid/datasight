@@ -145,7 +145,8 @@ async def test_duckdb_spatial_error_is_still_recognized():
     ).fetchall() == [(True,)]:
         pytest.skip("spatial is already loaded")
     with pytest.raises(duckdb.CatalogException, match="exists in the spatial extension"):
-        conn.execute("SELECT ST_AsGeoJSON(NULL)")
+        # Not ST_AsGeoJSON: DuckDB 2 has it, and a few other ST_ functions, built in.
+        conn.execute("SELECT ST_Area(NULL)")
 
 
 @pytest.mark.asyncio
