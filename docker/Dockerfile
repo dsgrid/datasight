@@ -17,7 +17,7 @@ LABEL org.opencontainers.image.title="datasight" \
 
 # The wheel comes from the release job, so the image matches the PyPI release.
 COPY dist/datasight-${VERSION}-py3-none-any.whl /tmp/
-RUN pip install --no-cache-dir /tmp/datasight-${VERSION}-py3-none-any.whl \
+RUN pip install --no-cache-dir "/tmp/datasight-${VERSION}-py3-none-any.whl[hosted]" \
  && rm /tmp/datasight-*.whl
 
 # Hosted mode locks DuckDB's configuration, after which no extension can be

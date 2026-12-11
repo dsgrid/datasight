@@ -16,6 +16,7 @@ import re
 import sqlite3
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 from collections.abc import AsyncGenerator, Callable
@@ -147,6 +148,7 @@ from datasight.user_store import (
 )
 from datasight.web.throttle import TurnLimiter, TurnRefused
 from datasight.web.hosted import (
+    alb_arn,
     current_user,
     identity_middleware,
     in_catalog,
@@ -609,8 +611,11 @@ _user_states_lock = asyncio.Lock()
 _auto_load_retry_at = 0.0
 _AUTO_LOAD_RETRY_SECONDS = 60
 # Chat locks, shared by all users: two users on one unsaved conversation id
-# must not run turns at once. ponytail: never evicted.
-_session_locks: dict[tuple[str, str | None, str], asyncio.Lock] = {}
+# must not run turns at once. Weak, so a lock goes once no turn holds it:
+# session ids come from clients, and a kept lock per id would grow without bound.
+_session_locks: weakref.WeakValueDictionary[tuple[str, str | None, str], asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
 
 
 async def get_state(request: Request) -> AppState:
@@ -1157,6 +1162,13 @@ async def _startup() -> None:
     # switching. Global API keys persist across switches; project values are
     # dropped when restore_original_env() runs.
     capture_original_env()
+
+    if is_hosted() and alb_arn():
+        try:
+            import jwt  # noqa: F401
+        except ImportError as e:
+            msg = "DATASIGHT_ALB_ARN needs the hosted extra: pip install 'datasight[hosted]'"
+            raise RuntimeError(msg) from e
 
     init_llm_client(_state)
 

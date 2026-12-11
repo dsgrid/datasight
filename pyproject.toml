@@ -43,6 +43,10 @@ export = [
 spark = [
     "pyspark[connect]>=4.0,<5",
 ]
+# Verifies AWS load balancer identity tokens (DATASIGHT_ALB_ARN).
+hosted = [
+    "pyjwt[crypto]>=2.8,<3",
+]
 dev = [
     "pytest>=8.0,<10",
     "pytest-cov",
@@ -51,6 +55,7 @@ dev = [
     "ruff>=0.15,<1",
     "ty>=0.0.26",
     "prek>=0.2,<1",
+    "pyjwt[crypto]>=2.8,<3",
 ]
 
 [project.urls]

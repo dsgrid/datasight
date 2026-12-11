@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -112,13 +113,35 @@ def _sql_string_list(values: list[str]) -> str:
     return "[" + ", ".join("'" + v.replace("'", "''") + "'" for v in values) + "]"
 
 
-def restrict_duckdb_file_access(conn: duckdb.DuckDBPyConnection, database_path: str) -> None:
-    """Limit a connection to its database file and ``DATASIGHT_DUCKDB_ALLOWED_DIRS``.
+def _allowed_location(location: str) -> str:
+    """``location`` as DuckDB compares it: remote URLs as given, local paths resolved."""
+    return location if "://" in location else str(Path(location).resolve())
 
-    In hosted mode users run arbitrary SQL. Unrestricted, DuckDB can read any
-    file the server can, including the project's ``.env`` and the process
-    environment (API keys). Extensions are loaded first: none can load later.
-    The settings are locked, so SQL cannot undo them.
+
+def allowed_duckdb_dirs() -> list[str]:
+    """Directories (or ``s3://`` prefixes) from ``DATASIGHT_DUCKDB_ALLOWED_DIRS``.
+
+    Entries are separated by ``os.pathsep``; the ``:`` in ``s3://`` does not separate.
+    """
+    raw = os.environ.get("DATASIGHT_DUCKDB_ALLOWED_DIRS", "")
+    entries = re.split(rf"{re.escape(os.pathsep)}(?!//)", raw)
+    dirs = []
+    for entry in filter(None, (e.strip() for e in entries)):
+        location = _allowed_location(entry)
+        sep = "/" if "://" in location else os.sep
+        dirs.append(location.rstrip(sep) + sep)
+    return dirs
+
+
+def restrict_duckdb_file_access(conn: duckdb.DuckDBPyConnection, database_path: str) -> None:
+    """Limit a connection to its database and ``DATASIGHT_DUCKDB_ALLOWED_DIRS``.
+
+    In hosted mode users run arbitrary SQL. Unrestricted, DuckDB can read and
+    write any file the server can, including the project's ``.env`` and the
+    process environment (API keys), and, for a database on S3, any object the
+    server's AWS credentials reach. Extensions are loaded first: none can load
+    later. The settings are locked, so SQL cannot undo them. A database
+    attached before this call stays readable.
 
     Connections to one file in one process share a DuckDB instance; a later
     runner finds it already locked and, if external access is off, reuses it.
@@ -135,9 +158,9 @@ def restrict_duckdb_file_access(conn: duckdb.DuckDBPyConnection, database_path: 
             conn.load_extension(extension)
         except duckdb.Error:
             pass
-    raw = os.environ.get("DATASIGHT_DUCKDB_ALLOWED_DIRS", "")
-    dirs = [str(Path(d).resolve()) + os.sep for d in raw.split(os.pathsep) if d.strip()]
-    conn.execute(f"SET allowed_paths = {_sql_string_list([str(Path(database_path).resolve())])}")
+    allowed = _sql_string_list([_allowed_location(database_path)])
+    conn.execute(f"SET allowed_paths = {allowed}")
+    dirs = allowed_duckdb_dirs()
     if dirs:
         conn.execute(f"SET allowed_directories = {_sql_string_list(dirs)}")
     conn.execute("SET enable_external_access = false")
@@ -203,6 +226,8 @@ class DuckDBRunner:
                 self._conn.execute(f"ATTACH '{escaped}' AS project (READ_ONLY)")
                 self._conn.execute("USE project")
                 self._catalog = "project"
+                if _hosted():
+                    restrict_duckdb_file_access(self._conn, self._database_path)
             else:
                 self._conn = duckdb.connect(
                     self._database_path, read_only=True, config=_duckdb_config()
@@ -388,7 +413,12 @@ class SQLiteRunner:
     def _connect(self) -> None:
         """Establish connection to SQLite."""
         try:
-            self._conn = sqlite3.connect(self._database_path, check_same_thread=False)
+            if _hosted():
+                # Users run arbitrary SQL: read-only, so they can't change the shared data.
+                uri = f"{Path(self._database_path).resolve().as_uri()}?mode=ro"
+                self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            else:
+                self._conn = sqlite3.connect(self._database_path, check_same_thread=False)
             # One connection, used only by this one-thread executor: queries queue
             # here rather than block the shared default executor's threads.
             # ponytail: one SQLite query at a time; a connection per query if that is slow.

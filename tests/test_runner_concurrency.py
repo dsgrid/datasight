@@ -141,3 +141,51 @@ async def test_hosted_mode_refuses_sqlite_attach(tmp_path, monkeypatch):
             await runner.run_sql(f"ATTACH DATABASE '{tmp_path / 'other.sqlite'}' AS other")
     finally:
         runner.close()
+
+
+async def test_hosted_mode_opens_sqlite_read_only(tmp_path, monkeypatch):
+    import sqlite3
+
+    db_path = tmp_path / "project.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE t AS SELECT 1 AS y")
+    monkeypatch.setenv("DATASIGHT_HOSTED", "1")
+    runner = SQLiteRunner(str(db_path))
+    try:
+        assert int((await runner.run_sql("SELECT y FROM t"))["y"].iloc[0]) == 1
+        for sql in ("DROP TABLE t", "DELETE FROM t", "CREATE TABLE u (x)"):
+            with pytest.raises(QueryError):
+                await runner.run_sql(sql)
+    finally:
+        runner.close()
+
+
+async def test_hosted_mode_refuses_writes_outside_allowed_dirs(tmp_path, monkeypatch):
+    import duckdb
+
+    db_path = tmp_path / "project.duckdb"
+    duckdb.connect(str(db_path)).close()
+    monkeypatch.setenv("DATASIGHT_HOSTED", "1")
+    runner = DuckDBRunner(str(db_path))
+    try:
+        with pytest.raises(QueryError):
+            await runner.run_sql(f"COPY (SELECT 1) TO '{tmp_path / 'out.csv'}'")
+    finally:
+        runner.close()
+    assert not (tmp_path / "out.csv").exists()
+
+
+def test_allowed_dirs_keep_s3_prefixes(tmp_path, monkeypatch):
+    import os
+
+    from datasight.runner import allowed_duckdb_dirs
+
+    monkeypatch.setenv(
+        "DATASIGHT_DUCKDB_ALLOWED_DIRS",
+        os.pathsep.join(["s3://bucket/data", str(tmp_path), "s3://other/x/"]),
+    )
+    assert allowed_duckdb_dirs() == [
+        "s3://bucket/data/",
+        str(tmp_path.resolve()) + os.sep,
+        "s3://other/x/",
+    ]
