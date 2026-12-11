@@ -846,7 +846,7 @@ def _propose_via_llm(
     )
 
     async def _call():
-        # Close the SDK's httpx pool before asyncio.run tears down the
+        # Close the SDK's HTTP pool before asyncio.run tears down the
         # event loop. See `cli.run_ask_pipeline` for the rationale.
         try:
             return await propose_reshapes(

@@ -189,7 +189,7 @@ def verify(project_dir, model, queries_path, static_only, skip_grounding_check):
             timeout=settings.llm.timeout,
             model=resolved_model,
         )
-        # Close the SDK's httpx pool before asyncio.run tears down the
+        # Close the SDK's HTTP pool before asyncio.run tears down the
         # event loop. See `cli.run_ask_pipeline` for the rationale.
         try:
             sql_runner = create_sql_runner_from_settings(settings.database, project_dir)

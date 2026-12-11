@@ -310,7 +310,7 @@ def generate(  # noqa: C901
             timeout=settings.llm.timeout,
             model=resolved_model,
         )
-        # Close the SDK's httpx pool before asyncio.run tears down the
+        # Close the SDK's HTTP pool before asyncio.run tears down the
         # event loop. See `cli.run_ask_pipeline` for the rationale.
         try:
             if sqlite_source_path is not None:

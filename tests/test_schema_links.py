@@ -275,28 +275,28 @@ async def test_validate_url_safety_opt_out_skips_all_checks(monkeypatch):
 
 async def test_default_fetch_caps_oversized_stream(monkeypatch):
     """A body larger than max_bytes * oversample is truncated during streaming."""
-    import httpx
+    import httpx2
 
     monkeypatch.setenv("SCHEMA_INCLUDE_ALLOW_PRIVATE_HOSTS", "1")  # skip DNS
 
     # Serve 1 MB of text — much larger than 1 KB max_bytes * 4 oversample = 4 KB.
     big_body = b"A" * 1_000_000
 
-    def _handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
+    def _handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
             200,
             headers={"content-type": "text/plain"},
             content=big_body,
         )
 
-    transport = httpx.MockTransport(_handler)
-    real_client_cls = httpx.AsyncClient
+    transport = httpx2.MockTransport(_handler)
+    real_client_cls = httpx2.AsyncClient
 
     def _factory(*args, **kwargs):
         kwargs["transport"] = transport
         return real_client_cls(*args, **kwargs)
 
-    monkeypatch.setattr("httpx.AsyncClient", _factory)
+    monkeypatch.setattr("httpx2.AsyncClient", _factory)
 
     result = await _default_fetch("https://example.com/big.txt", timeout=5.0, max_bytes=1_000)
     # Result should be truncated to max_bytes of text plus the truncation marker.
@@ -305,46 +305,46 @@ async def test_default_fetch_caps_oversized_stream(monkeypatch):
 
 
 async def test_default_fetch_rejects_redirect(monkeypatch):
-    import httpx
+    import httpx2
 
     monkeypatch.setenv("SCHEMA_INCLUDE_ALLOW_PRIVATE_HOSTS", "1")
 
-    def _handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(302, headers={"location": "https://example.com/final"})
+    def _handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(302, headers={"location": "https://example.com/final"})
 
-    transport = httpx.MockTransport(_handler)
-    real_client_cls = httpx.AsyncClient
+    transport = httpx2.MockTransport(_handler)
+    real_client_cls = httpx2.AsyncClient
 
     def _factory(*args, **kwargs):
         kwargs["transport"] = transport
         return real_client_cls(*args, **kwargs)
 
-    monkeypatch.setattr("httpx.AsyncClient", _factory)
+    monkeypatch.setattr("httpx2.AsyncClient", _factory)
 
     with pytest.raises(ValueError, match="redirect"):
         await _default_fetch("https://example.com/start", timeout=5.0, max_bytes=1_000)
 
 
 async def test_default_fetch_rejects_unsupported_content_type(monkeypatch):
-    import httpx
+    import httpx2
 
     monkeypatch.setenv("SCHEMA_INCLUDE_ALLOW_PRIVATE_HOSTS", "1")
 
-    def _handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
+    def _handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
             200,
             headers={"content-type": "application/pdf"},
             content=b"%PDF-1.4 fake",
         )
 
-    transport = httpx.MockTransport(_handler)
-    real_client_cls = httpx.AsyncClient
+    transport = httpx2.MockTransport(_handler)
+    real_client_cls = httpx2.AsyncClient
 
     def _factory(*args, **kwargs):
         kwargs["transport"] = transport
         return real_client_cls(*args, **kwargs)
 
-    monkeypatch.setattr("httpx.AsyncClient", _factory)
+    monkeypatch.setattr("httpx2.AsyncClient", _factory)
 
     with pytest.raises(ValueError, match="content-type"):
         await _default_fetch("https://example.com/doc.pdf", timeout=5.0, max_bytes=1_000)

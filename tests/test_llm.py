@@ -1,19 +1,20 @@
 """Tests for LLM client implementations.
 
 Client tests drive the real provider SDKs against canned HTTP responses
-(``httpx.MockTransport``), so they also check the request and streaming
+(``httpx2.MockTransport``), so they also check the request and streaming
 event shapes each SDK speaks.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
-from datasight.exceptions import ConfigurationError, LLMResponseError
+from datasight.exceptions import ConfigurationError, LLMConnectionError, LLMResponseError
 from datasight.llm import (
     AnthropicLLMClient,
     LLMResponse,
@@ -304,16 +305,18 @@ def _sse(events: list[tuple[str | None, Any]]) -> bytes:
 class _Server:
     """Replies to each request with the next queued body or response."""
 
-    def __init__(self, *replies: bytes | httpx.Response) -> None:
+    def __init__(self, *replies: bytes | httpx2.Response | Exception) -> None:
         self.replies = list(replies)
-        self.requests: list[httpx.Request] = []
+        self.requests: list[httpx2.Request] = []
 
-    def __call__(self, request: httpx.Request) -> httpx.Response:
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
         reply = self.replies.pop(0)
-        if isinstance(reply, httpx.Response):
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, httpx2.Response):
             return reply
-        return httpx.Response(200, content=reply, headers={"content-type": "text/event-stream"})
+        return httpx2.Response(200, content=reply, headers={"content-type": "text/event-stream"})
 
     def body(self, index: int = -1) -> dict[str, Any]:
         return json.loads(self.requests[index].content)
@@ -322,14 +325,14 @@ class _Server:
 def _attach(client: Any, server: _Server) -> Any:
     """Point a datasight client's SDK at ``server``, keeping its other settings."""
     client._client = client._client.copy(
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(server))
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(server))
     )
     return client
 
 
-def _error(status: int, message: str) -> httpx.Response:
+def _error(status: int, message: str) -> httpx2.Response:
     # retry-after-ms keeps SDK retries in tests fast.
-    return httpx.Response(
+    return httpx2.Response(
         status,
         json={"type": "error", "error": {"type": "api_error", "message": message}},
         headers={"retry-after-ms": "1"},
@@ -663,6 +666,40 @@ async def test_anthropic_retries_overloaded_error_mid_stream(no_retry_delay):
     deltas, response = await _collect(client)
     assert deltas == ["ok"]
     assert len(server.requests) == 2
+
+
+class _BrokenBody(httpx2.AsyncByteStream):
+    """A response body that sends ``head`` and then loses the connection."""
+
+    def __init__(self, head: bytes) -> None:
+        self.head = head
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.head
+        msg = "connection reset"
+        raise httpx2.ReadError(msg)
+
+
+async def test_anthropic_retries_connection_dropped_mid_stream(no_retry_delay):
+    body = _anthropic_stream([{"type": "text", "parts": ["ok"]}])
+    head = body[: body.index(b"event: content_block_start")]
+    dropped = httpx2.Response(
+        200, stream=_BrokenBody(head), headers={"content-type": "text/event-stream"}
+    )
+    server = _Server(dropped, body)
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    deltas, _ = await _collect(client)
+    assert deltas == ["ok"]
+    assert len(server.requests) == 2
+
+
+async def test_anthropic_failed_connect_is_left_to_sdk_retries(no_retry_delay):
+    server = _Server(httpx2.ConnectError("refused"))
+    client = _attach(AnthropicLLMClient(api_key="sk-test"), server)
+    client._client = client._client.copy(max_retries=0)
+    with pytest.raises(LLMConnectionError, match="Failed to connect"):
+        await _collect(client)
+    assert len(server.requests) == 1
 
 
 async def test_anthropic_does_not_retry_after_text_was_streamed(no_retry_delay):

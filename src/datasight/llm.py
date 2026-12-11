@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
 import anthropic
-import httpx
+import httpx2
 import openai
 from anthropic.types import MessageParam, TextBlockParam, ToolUnionParam
 from loguru import logger
@@ -245,11 +245,23 @@ def _translate_errors(sdk: Any, label: str, key_hint: str) -> Iterator[None]:
         raise LLMConnectionError(msg) from e
     except sdk.APIStatusError as e:
         raise LLMResponseError(_augment_if_context_overflow(f"{label} API error: {e}")) from e
-    except httpx.TransportError as e:
-        # The SDKs wrap these on the initial request, but not once a stream
-        # has started.
-        msg = f"Connection to {label} API dropped: {e}"
-        raise LLMConnectionError(msg) from e
+
+
+@contextmanager
+def _stream_body(sdk: Any, label: str) -> Iterator[None]:
+    """Mark a connection lost while a response body streams in.
+
+    The SDKs raise ``APIConnectionError`` both for a failed request, which
+    they have already retried, and for a body that breaks off, which they
+    have not. Raising the transport error as the cause here lets the retry
+    checks tell the two apart.
+    """
+    try:
+        yield
+    except sdk.APIConnectionError as e:
+        cause = e.__cause__ or e
+        msg = f"Connection to {label} API dropped: {cause}"
+        raise LLMConnectionError(msg) from cause
 
 
 async def _retry_before_output(
@@ -285,7 +297,7 @@ def _anthropic_retryable(cause: BaseException | None) -> bool:
         error = cause.body.get("error") if isinstance(cause.body, dict) else None
         kind = error.get("type") if isinstance(error, dict) else None
         return kind in ("overloaded_error", "api_error")
-    return isinstance(cause, httpx.TransportError)
+    return isinstance(cause, httpx2.TransportError)
 
 
 def _ollama_retryable(cause: BaseException | None) -> bool:
@@ -347,7 +359,7 @@ class LLMClient(Protocol):
         """Close the underlying HTTP connection pool.
 
         Call this before the event loop shuts down. Without it the
-        SDK's httpx client gets garbage-collected after the loop is
+        SDK's HTTP client gets garbage-collected after the loop is
         already closed, which prints a noisy "Event loop is closed"
         traceback from asyncio.
         """
@@ -431,8 +443,9 @@ class AnthropicLLMClient:
                 ),
                 cache_control={"type": "ephemeral"},
             ) as stream:
-                async for text in stream.text_stream:
-                    yield text
+                with _stream_body(anthropic, "Anthropic"):
+                    async for text in stream.text_stream:
+                        yield text
                 message = await stream.get_final_message()
         yield _anthropic_response(message, time.monotonic() - t0)
 
@@ -453,7 +466,7 @@ class AnthropicLLMClient:
         )
 
     async def aclose(self) -> None:
-        """Close the SDK's httpx connection pool."""
+        """Close the SDK's HTTP connection pool."""
         await self._client.close()
 
 
@@ -684,24 +697,27 @@ class OllamaLLMClient:
                 stream_options={"include_usage": True},
             )
             # Close the HTTP response even if the caller stops early.
-            async with stream:
-                async for chunk in stream:
-                    if chunk.usage:
-                        usage = chunk.usage
-                    for choice in chunk.choices:
-                        delta = choice.delta
-                        if delta.content:
-                            text_parts.append(delta.content)
-                            yield delta.content
-                        for tc in delta.tool_calls or []:
-                            # Ollama sends each call whole and may omit the index.
-                            index = tc.index if tc.index is not None else len(calls)
-                            call = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
-                            call["id"] = tc.id or call["id"]
-                            if tc.function:
-                                call["name"] += tc.function.name or ""
-                                call["arguments"] += tc.function.arguments or ""
-                        finish = choice.finish_reason or finish
+            with _stream_body(openai, "Ollama"):
+                async with stream:
+                    async for chunk in stream:
+                        if chunk.usage:
+                            usage = chunk.usage
+                        for choice in chunk.choices:
+                            delta = choice.delta
+                            if delta.content:
+                                text_parts.append(delta.content)
+                                yield delta.content
+                            for tc in delta.tool_calls or []:
+                                # Ollama sends each call whole and may omit the index.
+                                index = tc.index if tc.index is not None else len(calls)
+                                call = calls.setdefault(
+                                    index, {"id": "", "name": "", "arguments": ""}
+                                )
+                                call["id"] = tc.id or call["id"]
+                                if tc.function:
+                                    call["name"] += tc.function.name or ""
+                                    call["arguments"] += tc.function.arguments or ""
+                            finish = choice.finish_reason or finish
         elapsed = time.monotonic() - t0
         if finish is None:
             msg = "Ollama stream ended before the model finished its response"
@@ -752,7 +768,7 @@ class OllamaLLMClient:
         )
 
     async def aclose(self) -> None:
-        """Close the SDK's httpx connection pool."""
+        """Close the SDK's HTTP connection pool."""
         await self._client.close()
 
 
@@ -861,25 +877,29 @@ class OpenAILLMClient:
                 stream=True,
             )
             # Close the HTTP response even if the caller stops early.
-            async with stream:
-                async for event in stream:
-                    if (
-                        event.type == "response.output_text.delta"
-                        or event.type == "response.refusal.delta"
-                    ):
-                        yield event.delta
-                    elif event.type == "response.completed" or event.type == "response.incomplete":
-                        final = event.response
-                    elif event.type == "response.failed":
-                        error = event.response.error
-                        detail = error.message if error else "unknown error"
-                        raise LLMResponseError(
-                            _augment_if_context_overflow(f"OpenAI API error: {detail}")
-                        )
-                    elif event.type == "error":
-                        raise LLMResponseError(
-                            _augment_if_context_overflow(f"OpenAI API error: {event.message}")
-                        )
+            with _stream_body(openai, "OpenAI"):
+                async with stream:
+                    async for event in stream:
+                        if (
+                            event.type == "response.output_text.delta"
+                            or event.type == "response.refusal.delta"
+                        ):
+                            yield event.delta
+                        elif (
+                            event.type == "response.completed"
+                            or event.type == "response.incomplete"
+                        ):
+                            final = event.response
+                        elif event.type == "response.failed":
+                            error = event.response.error
+                            detail = error.message if error else "unknown error"
+                            raise LLMResponseError(
+                                _augment_if_context_overflow(f"OpenAI API error: {detail}")
+                            )
+                        elif event.type == "error":
+                            raise LLMResponseError(
+                                _augment_if_context_overflow(f"OpenAI API error: {event.message}")
+                            )
         if final is None:
             msg = "OpenAI stream ended without a response"
             raise LLMResponseError(msg)
@@ -902,7 +922,7 @@ class OpenAILLMClient:
         )
 
     async def aclose(self) -> None:
-        """Close the SDK's httpx connection pool."""
+        """Close the SDK's HTTP connection pool."""
         await self._client.close()
 
 
