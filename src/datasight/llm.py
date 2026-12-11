@@ -27,7 +27,6 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
 import anthropic
-import httpx2
 import openai
 from anthropic.types import MessageParam, TextBlockParam, ToolUnionParam
 from loguru import logger
@@ -247,32 +246,35 @@ def _translate_errors(sdk: Any, label: str, key_hint: str) -> Iterator[None]:
         raise LLMResponseError(_augment_if_context_overflow(f"{label} API error: {e}")) from e
 
 
+class _StreamDropped(LLMConnectionError):
+    """The connection was lost while a response body streamed in."""
+
+
 @contextmanager
 def _stream_body(sdk: Any, label: str) -> Iterator[None]:
     """Mark a connection lost while a response body streams in.
 
     The SDKs raise ``APIConnectionError`` both for a failed request, which
     they have already retried, and for a body that breaks off, which they
-    have not. Raising the transport error as the cause here lets the retry
-    checks tell the two apart.
+    have not. ``_StreamDropped`` lets the retry checks tell the two apart.
     """
     try:
         yield
     except sdk.APIConnectionError as e:
         cause = e.__cause__ or e
         msg = f"Connection to {label} API dropped: {cause}"
-        raise LLMConnectionError(msg) from cause
+        raise _StreamDropped(msg) from cause
 
 
 async def _retry_before_output(
     open_stream: Callable[[], AsyncGenerator[str | LLMResponse, None]],
-    should_retry: Callable[[BaseException | None], bool],
+    should_retry: Callable[[LLMError], bool],
 ) -> AsyncGenerator[str | LLMResponse, None]:
     """Re-open a stream that failed before it yielded anything.
 
     Once text has gone to the caller a retry would repeat it, so later
-    failures are raised. ``should_retry`` gets the SDK error behind the
-    translated one.
+    failures are raised. ``should_retry`` gets the translated error; its
+    ``__cause__`` is the SDK error behind it.
     """
     for attempt in range(DEFAULT_MAX_RETRIES + 1):
         started = False
@@ -283,25 +285,29 @@ async def _retry_before_output(
                     yield item
             return
         except LLMError as e:
-            if started or attempt == DEFAULT_MAX_RETRIES or not should_retry(e.__cause__):
+            if started or attempt == DEFAULT_MAX_RETRIES or not should_retry(e):
                 raise
             delay = DEFAULT_RETRY_DELAY * 2**attempt
             logger.warning(f"Retrying LLM call in {delay:.0f}s: {e}")
             await asyncio.sleep(delay)
 
 
-def _anthropic_retryable(cause: BaseException | None) -> bool:
+def _anthropic_retryable(exc: LLMError) -> bool:
     """Errors after the stream opened, which the SDK does not retry."""
+    if isinstance(exc, _StreamDropped):
+        return True
+    cause = exc.__cause__
     if isinstance(cause, anthropic.APIStatusError) and cause.status_code == 200:
         # An ``error`` event inside a 200 stream, such as ``overloaded_error``.
         error = cause.body.get("error") if isinstance(cause.body, dict) else None
         kind = error.get("type") if isinstance(error, dict) else None
         return kind in ("overloaded_error", "api_error")
-    return isinstance(cause, httpx2.TransportError)
+    return False
 
 
-def _ollama_retryable(cause: BaseException | None) -> bool:
+def _ollama_retryable(exc: LLMError) -> bool:
     """A busy (503) or failing Ollama server; not timeouts or a server that isn't running."""
+    cause = exc.__cause__
     return isinstance(cause, openai.APIStatusError) and (
         cause.status_code == 429 or cause.status_code >= 500
     )

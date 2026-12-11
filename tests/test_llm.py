@@ -669,22 +669,26 @@ async def test_anthropic_retries_overloaded_error_mid_stream(no_retry_delay):
 
 
 class _BrokenBody(httpx2.AsyncByteStream):
-    """A response body that sends ``head`` and then loses the connection."""
+    """A response body that sends ``head`` and then raises ``error``."""
 
-    def __init__(self, head: bytes) -> None:
+    def __init__(self, head: bytes, error: Exception) -> None:
         self.head = head
+        self.error = error
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         yield self.head
-        msg = "connection reset"
-        raise httpx2.ReadError(msg)
+        raise self.error
 
 
-async def test_anthropic_retries_connection_dropped_mid_stream(no_retry_delay):
+# httpx2 lets some errors of the libraries under it through unwrapped.
+@pytest.mark.parametrize(
+    "error", [httpx2.ReadError("connection reset"), ConnectionResetError("connection reset")]
+)
+async def test_anthropic_retries_connection_dropped_mid_stream(no_retry_delay, error):
     body = _anthropic_stream([{"type": "text", "parts": ["ok"]}])
     head = body[: body.index(b"event: content_block_start")]
     dropped = httpx2.Response(
-        200, stream=_BrokenBody(head), headers={"content-type": "text/event-stream"}
+        200, stream=_BrokenBody(head, error), headers={"content-type": "text/event-stream"}
     )
     server = _Server(dropped, body)
     client = _attach(AnthropicLLMClient(api_key="sk-test"), server)

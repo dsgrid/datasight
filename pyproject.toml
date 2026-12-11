@@ -31,7 +31,7 @@ dependencies = [
     "truststore>=0.10.4",
     "sqlglot>=26,<31",
     "chevron>=0.14,<1",
-    "openai>=3,<4",
+    "openai>=3.14,<4",
     "openpyxl>=3.1,<4",
     "psycopg[binary]>=3.1,<4",
 ]

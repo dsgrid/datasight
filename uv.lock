@@ -322,7 +322,7 @@ requires-dist = [
     { name = "httpx2", specifier = ">=2.12,<3" },
     { name = "kaleido", marker = "extra == 'export'", specifier = ">=0.2,<2" },
     { name = "loguru", specifier = ">=0.7,<1" },
-    { name = "openai", specifier = ">=3,<4" },
+    { name = "openai", specifier = ">=3.14,<4" },
     { name = "openpyxl", specifier = ">=3.1,<4" },
     { name = "pandas", specifier = ">=2.0,<4" },
     { name = "plotly", specifier = ">=5.0,<8" },
