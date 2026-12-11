@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import Header from "$lib/components/Header.svelte";
   import LandingPage from "$lib/components/LandingPage.svelte";
+  import { ApiError } from "$lib/api/client";
   import SettingsPanel from "$lib/components/SettingsPanel.svelte";
   import ProjectsPanel from "$lib/components/ProjectsPanel.svelte";
   import Toast from "$lib/components/Toast.svelte";
@@ -70,6 +71,8 @@
   let exportMode = $state(false);
   let exportExcludeIndices = $state(new Set<number>());
   let booting = $state(true);
+  // Hosted server refused us: the auth layer sent no valid user header.
+  let notSignedIn = $state(false);
   let fromLanding = $state(false);
 
   function toggleTheme() {
@@ -175,8 +178,12 @@
       queriesStore.sessionQueries = replay.queries;
       queriesStore.sessionTotalCost = replay.totalCost;
       applyDashboardData(data.dashboard || { items: [], columns: 0, filters: [] });
-    } catch {
-      // No saved conversation — that's fine
+    } catch (e) {
+      // 404: the stored id is another user's conversation (a shared browser,
+      // or one used before hosted mode). Start a new one of our own.
+      if (e instanceof ApiError && e.status === 404) {
+        sessionStore.sessionId = crypto.randomUUID();
+      }
     }
   }
 
@@ -285,8 +292,10 @@
         // Restore previous conversation on reload
         await maybeRestoreSession();
       }
-    } catch {
-      // Server not running — show landing page
+    } catch (e) {
+      // 401: hosted server with no valid user header. Otherwise the server
+      // isn't running — show landing page.
+      notSignedIn = e instanceof ApiError && e.status === 401;
     } finally {
       booting = false;
     }
@@ -550,6 +559,15 @@
   {#if booting}
     <div class="flex-1 flex items-center justify-center text-text-secondary">
       <div class="text-sm">Loading...</div>
+    </div>
+  {:else if notSignedIn}
+    <div class="flex-1 flex items-center justify-center text-text-secondary">
+      <div class="text-sm text-center max-w-md">
+        <div class="text-base text-text-primary mb-2">Not signed in</div>
+        This datasight server needs a signed-in user, but your request did not
+        identify one. Sign in through your organization's login page, or ask
+        the server's administrator for help.
+      </div>
     </div>
   {:else if sessionStore.projectLoaded}
     <Sidebar onOpenMeasureEditor={() => (measureEditorOpen = true)} />

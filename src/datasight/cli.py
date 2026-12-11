@@ -160,9 +160,9 @@ async def run_ask_pipeline(
         timeout=settings.llm.timeout,
         model=resolved_model,
     )
-    # Close the SDK's httpx pool before the event loop shuts down.
+    # Close the SDK's HTTP pool before the event loop shuts down.
     # Without this, asyncio.run closes the loop, the GC later finalizes
-    # the httpx client, and its scheduled aclose() trips
+    # the HTTP client, and its scheduled aclose() trips
     # "RuntimeError: Event loop is closed" — noisy, especially in
     # `datasight ask --files` where this runs once per question.
     try:

@@ -224,7 +224,7 @@ async def _default_fetch(
     when the declared ``Content-Length`` lies. HTML pages are then stripped
     to text before a final truncation to ``max_bytes`` of output.
     """
-    import httpx
+    import httpx2
 
     await _validate_url_safety(url, env)
 
@@ -232,7 +232,7 @@ async def _default_fetch(
     # ``follow_redirects=False`` — a redirect target could bypass the SSRF
     # validation above (e.g. a public URL that 302s into 127.0.0.1). We'd
     # rather surface a clear error than silently chase the Location header.
-    async with httpx.AsyncClient(
+    async with httpx2.AsyncClient(
         timeout=timeout,
         follow_redirects=False,
         headers={"User-Agent": "datasight schema-link resolver"},
