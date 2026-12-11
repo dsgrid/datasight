@@ -35,7 +35,7 @@ jobs:
       - name: Build Python distributions
         run: uv build
 
-      - name: Upload distributions for the Lambda image build
+      - name: Upload distributions for the image build
         uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -50,8 +50,8 @@ jobs:
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
 
-  lambda-image:
-    name: Build and push Lambda image
+  server-image:
+    name: Build and push server image
     needs: release
     runs-on: ubuntu-latest
     permissions:
@@ -86,9 +86,6 @@ jobs:
           file: docker/Dockerfile
           platforms: linux/amd64
           push: true
-          # Lambda rejects image indexes; attestations would produce one.
-          provenance: false
-          sbom: false
           build-args: VERSION=${{ steps.meta.outputs.version }}
           tags: |
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}

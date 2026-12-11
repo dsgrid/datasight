@@ -2,7 +2,7 @@
 
 S3 itself is not exercised here; these cover path handling, the attached-catalog
 code path (using a local file in place of an ``s3://`` object), and the
-output options the Lambda handler relies on.
+output options for unattended runs.
 """
 
 import json
