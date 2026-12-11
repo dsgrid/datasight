@@ -409,10 +409,12 @@ def alb(hosted, monkeypatch):
 
     monkeypatch.setattr(hosted_module, "_fetch_alb_key", fetch)
 
-    def sign(claims=None, *, signer=ALB_ARN, signing_key=key, exp_in=60):
-        payload = {"sub": "123", "email": "alice@example.com", "exp": int(time.time()) + exp_in}
-        payload.update(claims or {})
+    def sign(claims=None, *, signer=ALB_ARN, signing_key=key, exp_in=60, header_exp=True):
+        # Like the load balancer's: expiry in the header, not the payload.
+        payload = {"sub": "123", "email": "alice@example.com", **(claims or {})}
         headers = {"kid": "1234-abcd", "signer": signer}
+        if header_exp:
+            headers["exp"] = int(time.time()) + exp_in
         token = jwt.encode(payload, signing_key, algorithm="ES256", headers=headers)
         return {"x-amzn-oidc-data": token}
 
@@ -435,6 +437,8 @@ def test_alb_user_claim_is_configurable(alb, monkeypatch):
 
 
 def test_alb_mode_refuses_bad_tokens_and_ignores_the_user_header(alb):
+    import time
+
     from cryptography.hazmat.primitives.asymmetric import ec
 
     other_key = ec.generate_private_key(ec.SECP256R1())
@@ -445,6 +449,8 @@ def test_alb_mode_refuses_bad_tokens_and_ignores_the_user_header(alb):
             sign(signer=ALB_ARN.replace("abc", "other")),
             sign(signing_key=other_key),
             sign(exp_in=-60),
+            sign(header_exp=False),
+            sign({"exp": int(time.time()) - 60}),  # an expired payload exp still counts
             {**sign(), **ALICE, "x-amzn-oidc-data": "not-a-token"},
         ):
             assert client.get("/api/project", headers=headers).status_code == 401
@@ -457,3 +463,12 @@ def test_alb_key_url_for_govcloud():
     assert _alb_key_url(arn, "k") == (
         "https://s3-us-gov-west-1.amazonaws.com/aws-elb-public-keys-prod-us-gov-west-1/k"
     )
+
+
+def test_alb_mode_refuses_to_start_without_es256(alb, monkeypatch):
+    import jwt.algorithms
+
+    monkeypatch.setattr(jwt.algorithms, "get_default_algorithms", lambda: {"HS256": None})
+    with pytest.raises(RuntimeError, match="hosted extra"):
+        with TestClient(web_app.app):
+            pass

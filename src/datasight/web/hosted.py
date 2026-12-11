@@ -21,6 +21,7 @@ import asyncio
 import getpass
 import os
 import re
+import time
 import urllib.request
 from contextvars import ContextVar
 from pathlib import Path
@@ -84,7 +85,8 @@ async def alb_user(token: str, arn: str) -> str | None:
     """The user named by an ALB ``x-amzn-oidc-data`` token, or None if it isn't valid.
 
     The token must be signed by AWS for the load balancer ``arn`` and unexpired.
-    The name is the claim ``DATASIGHT_USER_CLAIM`` (default ``email``).
+    The load balancer puts the expiry in the (signed) header; a payload ``exp``,
+    if any, is checked too. The name is the claim ``DATASIGHT_USER_CLAIM`` (default ``email``).
     """
     import jwt
 
@@ -97,13 +99,17 @@ async def alb_user(token: str, arn: str) -> str | None:
         if key is None:
             key = await asyncio.to_thread(_fetch_alb_key, _alb_key_url(arn, kid))
             _alb_keys[kid] = key
-        claims = jwt.decode(token, key, algorithms=["ES256"], options={"require": ["exp"]})
+        claims = jwt.decode(token, key, algorithms=["ES256"])
     except (jwt.PyJWTError, OSError, ValueError) as exc:
         logger.warning(f"Refused load balancer token: {exc}")
         return None
-    # The header is covered by the signature, so its signer can be trusted now.
+    # The header is covered by the signature, so its fields can be trusted now.
     if header.get("signer") != arn:
         logger.warning(f"Refused load balancer token signed by {header.get('signer')!r}")
+        return None
+    exp = header.get("exp")
+    if not isinstance(exp, int | float) or isinstance(exp, bool) or exp <= time.time():
+        logger.warning(f"Refused load balancer token with expiry {exp!r}")
         return None
     claim = os.environ.get("DATASIGHT_USER_CLAIM", "").strip() or DEFAULT_USER_CLAIM
     value = claims.get(claim)

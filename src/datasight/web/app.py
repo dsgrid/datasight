@@ -1165,10 +1165,15 @@ async def _startup() -> None:
 
     if is_hosted() and alb_arn():
         try:
-            import jwt  # noqa: F401
-        except ImportError as e:
+            # Plain PyJWT imports without its cryptography backend, but can't verify ES256.
+            from jwt.algorithms import get_default_algorithms
+
+            supported = "ES256" in get_default_algorithms()
+        except ImportError:
+            supported = False
+        if not supported:
             msg = "DATASIGHT_ALB_ARN needs the hosted extra: pip install 'datasight[hosted]'"
-            raise RuntimeError(msg) from e
+            raise RuntimeError(msg)
 
     init_llm_client(_state)
 
