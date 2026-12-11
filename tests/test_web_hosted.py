@@ -358,3 +358,145 @@ def test_another_user_loading_keeps_the_shared_insight_cache(hosted):
         bob = web_app._user_states["bob"]
     assert bob.system_prompt == alice.system_prompt != ""
     assert bob.get_insight_cache("overview") == {"tables": 2}
+
+
+@pytest.mark.parametrize("hosted_mode", [False, True])
+def test_cross_site_requests_are_refused(hosted_mode, monkeypatch, project_dir):
+    if hosted_mode:
+        monkeypatch.setenv("DATASIGHT_HOSTED", "1")
+        monkeypatch.setenv("DATASIGHT_PROJECTS", project_dir)
+    refused = [
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "same-site"},
+        # No Fetch Metadata (plain HTTP, not localhost): Origin decides.
+        {"Origin": "http://evil.example"},
+        {"Origin": "null"},
+    ]
+    allowed = [
+        {"Sec-Fetch-Site": "same-origin"},
+        {"Sec-Fetch-Site": "none"},
+        {"Origin": "http://testserver"},  # TestClient's Host
+        {},  # not a browser
+    ]
+    with TestClient(web_app.app) as client:
+        for headers in refused:
+            for method in ("POST", "GET"):  # some GETs run the LLM
+                response = client.request(
+                    method, "/api/settings", headers={**ALICE, **headers}, json={}
+                )
+                assert response.status_code == 403, (method, headers)
+        for headers in allowed:
+            response = client.post("/api/settings", headers={**ALICE, **headers}, json={})
+            assert response.status_code == 200, headers
+
+
+def test_alb_mode_refuses_unverified_email(alb, monkeypatch):
+    sign, _ = alb
+    with TestClient(web_app.app) as client:
+        assert (
+            client.get("/api/project", headers=sign({"email_verified": False})).status_code == 401
+        )
+        assert (
+            client.get("/api/project", headers=sign({"email_verified": "false"})).status_code
+            == 401
+        )
+        assert (
+            client.get("/api/project", headers=sign({"email_verified": True})).status_code == 200
+        )
+        # Another claim is the identity: email_verified doesn't matter.
+        monkeypatch.setenv("DATASIGHT_USER_CLAIM", "sub")
+        assert (
+            client.get("/api/project", headers=sign({"email_verified": False})).status_code == 200
+        )
+
+
+ALB_ARN = "arn:aws:elasticloadbalancing:us-west-2:123456789012:loadbalancer/app/ds/abc"
+
+
+@pytest.fixture()
+def alb(hosted, monkeypatch):
+    """Hosted behind a load balancer; returns (function that signs tokens, key URLs fetched)."""
+    import time
+
+    import jwt
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    import datasight.web.hosted as hosted_module
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    monkeypatch.setenv("DATASIGHT_ALB_ARN", ALB_ARN)
+    monkeypatch.setattr(hosted_module, "_alb_keys", {})
+    fetched = []
+
+    def fetch(url):
+        fetched.append(url)
+        return key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+
+    monkeypatch.setattr(hosted_module, "_fetch_alb_key", fetch)
+
+    def sign(claims=None, *, signer=ALB_ARN, signing_key=key, exp_in=60, header_exp=True):
+        # Like the load balancer's: expiry in the header, not the payload.
+        payload = {"sub": "123", "email": "alice@example.com", **(claims or {})}
+        headers = {"kid": "1234-abcd", "signer": signer}
+        if header_exp:
+            headers["exp"] = int(time.time()) + exp_in
+        token = jwt.encode(payload, signing_key, algorithm="ES256", headers=headers)
+        return {"x-amzn-oidc-data": token}
+
+    return sign, fetched
+
+
+def test_alb_token_names_the_user(alb):
+    sign, fetched = alb
+    with TestClient(web_app.app) as client:
+        assert client.get("/api/project", headers=sign()).json()["user"] == "alice@example.com"
+        assert client.get("/api/project", headers=sign()).status_code == 200
+    assert fetched == ["https://public-keys.auth.elb.us-west-2.amazonaws.com/1234-abcd"]
+
+
+def test_alb_user_claim_is_configurable(alb, monkeypatch):
+    monkeypatch.setenv("DATASIGHT_USER_CLAIM", "sub")
+    sign, _ = alb
+    with TestClient(web_app.app) as client:
+        assert client.get("/api/project", headers=sign()).json()["user"] == "123"
+
+
+def test_alb_mode_refuses_bad_tokens_and_ignores_the_user_header(alb):
+    import time
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    other_key = ec.generate_private_key(ec.SECP256R1())
+    sign, _ = alb
+    with TestClient(web_app.app) as client:
+        for headers in (
+            ALICE,  # the plain header is not trusted
+            sign(signer=ALB_ARN.replace("abc", "other")),
+            sign(signing_key=other_key),
+            sign(exp_in=-60),
+            sign(header_exp=False),
+            sign({"exp": int(time.time()) - 60}),  # an expired payload exp still counts
+            {**sign(), **ALICE, "x-amzn-oidc-data": "not-a-token"},
+        ):
+            assert client.get("/api/project", headers=headers).status_code == 401
+
+
+def test_alb_key_url_for_govcloud():
+    from datasight.web.hosted import _alb_key_url
+
+    arn = "arn:aws-us-gov:elasticloadbalancing:us-gov-west-1:1:loadbalancer/app/ds/abc"
+    assert _alb_key_url(arn, "k") == (
+        "https://s3-us-gov-west-1.amazonaws.com/aws-elb-public-keys-prod-us-gov-west-1/k"
+    )
+
+
+def test_alb_mode_refuses_to_start_without_es256(alb, monkeypatch):
+    import jwt.algorithms
+
+    monkeypatch.setattr(jwt.algorithms, "get_default_algorithms", lambda: {"HS256": None})
+    with pytest.raises(RuntimeError, match="hosted extra"):
+        with TestClient(web_app.app):
+            pass
