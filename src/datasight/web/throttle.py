@@ -22,8 +22,9 @@ import os
 import sqlite3
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Awaitable, Iterable
 from contextlib import asynccontextmanager, closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -60,37 +61,56 @@ def _spent(database: Path, user: str, day: str) -> float:
 
 
 # A reservation whose stream never started (the client left before the body
-# was sent) is released after this long.
+# was sent) is released after this long. A started stream holds it until it ends.
 _STALE_RESERVATION_SECONDS = 30 * 60
+
+
+class TurnRefused(Exception):
+    """The user may not start a turn now; the message says why."""
+
+
+@dataclass(eq=False)
+class Reservation:
+    """One admitted turn. Set ``started`` when its stream begins."""
+
+    user: str
+    admitted: float
+    started: bool = False
 
 
 class TurnLimiter:
     def __init__(self) -> None:
-        self._active: dict[str, float] = {}  # user -> when their turn was admitted
+        self._active: dict[str, Reservation] = {}
         self._starts: dict[str, deque[float]] = {}
         self._slots: asyncio.Semaphore | None = None
-        self._waiting = 0
+        self._limit = 0
+        self._in_turns = 0  # turns running or waiting for a slot
 
-    def admit(self, user: str, databases: Iterable[Path] = ()) -> str | None:
-        """Reserve a turn for ``user``, or return why they may not start one.
+    def admit(self, user: str, databases: Iterable[Path] = ()) -> Reservation:
+        """Reserve a turn for ``user``, or raise :class:`TurnRefused`.
 
         Checking and reserving happen in one synchronous step, so two requests
         can't both pass. Call :meth:`release` when an admitted turn ends.
         """
         refusal = self._refusal(user, databases)
-        if refusal is None:
-            now = time.monotonic()
-            self._active[user] = now
-            self._starts.setdefault(user, deque()).append(now)
-        return refusal
+        if refusal is not None:
+            raise TurnRefused(refusal)
+        now = time.monotonic()
+        reservation = self._active[user] = Reservation(user, now)
+        self._starts.setdefault(user, deque()).append(now)
+        return reservation
 
-    def release(self, user: str) -> None:
-        self._active.pop(user, None)
+    def release(self, reservation: Reservation) -> None:
+        # Only its own: an expired reservation's late release must not free a newer one.
+        if self._active.get(reservation.user) is reservation:
+            del self._active[reservation.user]
 
     def _refusal(self, user: str, databases: Iterable[Path]) -> str | None:
         now = time.monotonic()
-        admitted = self._active.get(user)
-        if admitted is not None and now - admitted < _STALE_RESERVATION_SECONDS:
+        active = self._active.get(user)
+        if active is not None and (
+            active.started or now - active.admitted < _STALE_RESERVATION_SECONDS
+        ):
             return "You already have a question running. Wait for it to finish."
         per_minute = _env_number("DATASIGHT_TURNS_PER_MINUTE", 10)
         starts = self._starts.setdefault(user, deque())
@@ -108,24 +128,31 @@ class TurnLimiter:
 
     def _get_slots(self) -> asyncio.Semaphore:
         if self._slots is None:
-            limit = _env_number("DATASIGHT_MAX_CONCURRENT_TURNS", 4) or 4
-            self._slots = asyncio.Semaphore(int(limit))
+            self._limit = int(_env_number("DATASIGHT_MAX_CONCURRENT_TURNS", 4) or 4)
+            self._slots = asyncio.Semaphore(self._limit)
         return self._slots
 
     def queue_position(self) -> int:
         """Place in line a turn starting now would have; 0 if it can run at once."""
-        return self._waiting + 1 if self._get_slots().locked() else 0
+        self._get_slots()
+        return max(0, self._in_turns - self._limit + 1)
 
     @asynccontextmanager
-    async def turn(self) -> AsyncIterator[None]:
-        """Run one admitted turn, waiting for a free slot first."""
+    async def turn(self) -> AsyncIterator[tuple[int, Awaitable[object]]]:
+        """Join the line for a slot at once; yield (place in line, wait for the slot).
+
+        The place is taken before the caller does anything that may suspend
+        (such as telling the client it is queued), so the line keeps its order.
+        """
         slots = self._get_slots()
-        self._waiting += 1
+        position = self.queue_position()
+        self._in_turns += 1
+        acquiring = asyncio.ensure_future(slots.acquire())  # in line now, in arrival order
         try:
-            await slots.acquire()
+            yield position, acquiring
         finally:
-            self._waiting -= 1
-        try:
-            yield
-        finally:
-            slots.release()
+            self._in_turns -= 1
+            if acquiring.done() and not acquiring.cancelled():
+                slots.release()
+            else:
+                acquiring.cancel()  # Semaphore passes a slot it was just given to the next

@@ -1187,6 +1187,9 @@ class ToolCalls:
     calls: list[ToolUseBlock]
     results: list[str] = field(default_factory=list)
     cancelled: bool = False
+    # Usage so far in the turn (updated in place), for a turn that ends early.
+    usage: Usage = field(default_factory=Usage)
+    api_calls: int = 0
 
 
 @dataclass
@@ -1340,6 +1343,8 @@ async def run_agent_turn(  # noqa: C901
             calls = ToolCalls(
                 text=text,
                 calls=[b for b in response.content if isinstance(b, ToolUseBlock)],
+                usage=totals,
+                api_calls=api_calls,
             )
             try:
                 yield calls
