@@ -23,6 +23,7 @@ import os
 import re
 import time
 import urllib.request
+from urllib.parse import urlsplit
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -112,6 +113,10 @@ async def alb_user(token: str, arn: str) -> str | None:
         logger.warning(f"Refused load balancer token with expiry {exp!r}")
         return None
     claim = os.environ.get("DATASIGHT_USER_CLAIM", "").strip() or DEFAULT_USER_CLAIM
+    if claim == "email" and claims.get("email_verified") in (False, "false"):
+        # Anyone could claim this address; it would give them its owner's content.
+        logger.warning("Refused load balancer token with an unverified email")
+        return None
     value = claims.get(claim)
     return value.strip() if isinstance(value, str) else None
 
@@ -156,30 +161,30 @@ def _blocked(method: str, path: str) -> bool:
     return any((m == "*" or m == method) and path.startswith(p) for m, p in _BLOCKED)
 
 
-# Requests that can change something. A browser sends these cross-site without
-# asking first when the body is text/plain, and request.json() parses it anyway.
-_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-
-
 def _cross_site(request: Request) -> bool:
-    """A browser request another site started (CSRF). Clients that aren't browsers send no header.
+    """A browser request another site started (CSRF).
 
-    ponytail: browsers from before 2023 omit Sec-Fetch-Site; check Origin too if they matter.
+    Browsers send these without asking first (a POST with a text/plain body,
+    which request.json() parses anyway; a GET that runs the LLM), with the
+    user's cookies. Clients that aren't browsers send neither header.
     """
     site = request.headers.get("sec-fetch-site")
-    return site is not None and site not in {"same-origin", "none"}
+    if site is not None:
+        return site not in {"same-origin", "none"}
+    # No Fetch Metadata: plain HTTP to a host other than localhost, or an old
+    # browser. Its Origin, sent with every POST, must be this server.
+    origin = request.headers.get("origin")
+    if origin is None:
+        return False
+    return urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower()
 
 
 async def identity_middleware(request: Request, call_next):
     """Set ``request.state.user``; in hosted mode, require it and refuse local-only routes.
 
-    In both modes, refuse state-changing ``/api`` requests that another site started.
+    In both modes, refuse ``/api`` requests that another site started.
     """
-    if (
-        request.method in _UNSAFE_METHODS
-        and request.url.path.startswith("/api/")
-        and _cross_site(request)
-    ):
+    if request.url.path.startswith("/api/") and _cross_site(request):
         return JSONResponse({"error": "Cross-site request refused"}, status_code=403)
     if not is_hosted():
         request.state.user = local_user()

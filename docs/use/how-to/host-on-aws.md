@@ -56,7 +56,14 @@ against AWS's public key for the load balancer's region, checks that the
 token was signed by that load balancer and hasn't expired, and refuses it
 otherwise. The user's name is the token's `email` claim; set
 `DATASIGHT_USER_CLAIM` to use another, such as `sub` (the identity
-provider's user id). Request the claim's scope (`email`) in the
+provider's user id).
+
+!!! warning
+    A user's email is their key to their content. Keep `email` only if the
+    identity provider verifies addresses and gives each to one account, as a
+    corporate directory does. datasight refuses tokens marked
+    `email_verified: false`, but not every provider sends that claim.
+    Otherwise use `sub`. Request the claim's scope (`email`) in the
 authenticate action.
 
 This needs the `hosted` extra (`pip install 'datasight[hosted]'`), which
@@ -83,11 +90,11 @@ balancer: reference the load balancer's security group in the task's.
 
 ### Cross-site requests
 
-datasight refuses requests that change something (`POST`, `PUT`, `PATCH`,
-`DELETE`) when the browser marks them as started by another site
-(`Sec-Fetch-Site`). The load balancer's session cookie is sent with
-cross-site requests, so without this check another site could act as a
-signed-in user. Serve the UI and the API from the same origin.
+datasight refuses `/api/` requests that a browser says another site
+started (`Sec-Fetch-Site`), or, when the browser doesn't send that header,
+whose `Origin` is not the server's own host. The load balancer's session
+cookie is sent with cross-site requests, so without this check another site
+could act as a signed-in user. Serve the UI and the API from the same origin.
 
 `GET /healthz` needs no user; point the load balancer's health check at it.
 

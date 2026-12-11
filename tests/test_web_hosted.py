@@ -361,24 +361,52 @@ def test_another_user_loading_keeps_the_shared_insight_cache(hosted):
 
 
 @pytest.mark.parametrize("hosted_mode", [False, True])
-def test_cross_site_writes_are_refused(hosted_mode, monkeypatch, project_dir):
+def test_cross_site_requests_are_refused(hosted_mode, monkeypatch, project_dir):
     if hosted_mode:
         monkeypatch.setenv("DATASIGHT_HOSTED", "1")
         monkeypatch.setenv("DATASIGHT_PROJECTS", project_dir)
+    refused = [
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "same-site"},
+        # No Fetch Metadata (plain HTTP, not localhost): Origin decides.
+        {"Origin": "http://evil.example"},
+        {"Origin": "null"},
+    ]
+    allowed = [
+        {"Sec-Fetch-Site": "same-origin"},
+        {"Sec-Fetch-Site": "none"},
+        {"Origin": "http://testserver"},  # TestClient's Host
+        {},  # not a browser
+    ]
     with TestClient(web_app.app) as client:
-        for site in ("cross-site", "same-site"):
-            response = client.post(
-                "/api/settings", headers={**ALICE, "Sec-Fetch-Site": site}, json={}
-            )
-            assert response.status_code == 403
-        for headers in ({**ALICE, "Sec-Fetch-Site": "same-origin"}, ALICE):
-            assert client.post("/api/settings", headers=headers, json={}).status_code == 200
-        # Reads are harmless: another site can't see the response.
+        for headers in refused:
+            for method in ("POST", "GET"):  # some GETs run the LLM
+                response = client.request(
+                    method, "/api/settings", headers={**ALICE, **headers}, json={}
+                )
+                assert response.status_code == 403, (method, headers)
+        for headers in allowed:
+            response = client.post("/api/settings", headers={**ALICE, **headers}, json={})
+            assert response.status_code == 200, headers
+
+
+def test_alb_mode_refuses_unverified_email(alb, monkeypatch):
+    sign, _ = alb
+    with TestClient(web_app.app) as client:
         assert (
-            client.get(
-                "/api/settings", headers={**ALICE, "Sec-Fetch-Site": "cross-site"}
-            ).status_code
-            == 200
+            client.get("/api/project", headers=sign({"email_verified": False})).status_code == 401
+        )
+        assert (
+            client.get("/api/project", headers=sign({"email_verified": "false"})).status_code
+            == 401
+        )
+        assert (
+            client.get("/api/project", headers=sign({"email_verified": True})).status_code == 200
+        )
+        # Another claim is the identity: email_verified doesn't matter.
+        monkeypatch.setenv("DATASIGHT_USER_CLAIM", "sub")
+        assert (
+            client.get("/api/project", headers=sign({"email_verified": False})).status_code == 200
         )
 
 
