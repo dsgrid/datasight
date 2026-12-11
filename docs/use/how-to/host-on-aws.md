@@ -59,7 +59,9 @@ completely, so:
 Put each project directory on the EBS volume and list them in
 `DATASIGHT_PROJECTS`, separated by `:`. Each project's `.env` supplies its
 LLM and database settings as usual; it overrides the container's
-environment for that project only.
+environment for that project only. AWS settings are the exception: a
+database on S3 is read with the task role's credentials, and AWS variables
+in a project's `.env` are ignored.
 
 User content lives in `.datasight/datasight.db` (SQLite) inside each
 project, so the volume must be writable by the container's user (UID 1000).
@@ -118,6 +120,6 @@ server process, so run one task, not several.
   Manager). `.datasight/datasight.db` uses SQLite's write-ahead log, so a
   snapshot holds a consistent database.
 - Send the container's logs to CloudWatch with the `awslogs` driver. Each
-  project's `query_log.jsonl` records every query and its cost, tagged with
-  the user.
+  project's `.datasight/datasight.db` records every query and its cost,
+  tagged with the user.
 - Restart the task to pick up changes to a project's files or `.env`.
