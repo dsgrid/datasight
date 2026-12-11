@@ -18,6 +18,7 @@ import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, AsyncIterator
 
 import anyio
@@ -38,6 +39,7 @@ from loguru import logger
 from datasight.agent import (
     MAX_MAP_LAYERS,
     TextDelta,
+    ToolCalls,
     TurnEnd,
     run_agent_turn,
     df_to_html_table,
@@ -139,9 +141,11 @@ from datasight.user_store import (
     ReportStore,
     StoreError,
     _empty_dashboard,
+    db_path as user_db_path,
     open_project_db,
     sanitize_non_finite,
 )
+from datasight.web.throttle import TurnLimiter, TurnRefused
 from datasight.web.hosted import (
     current_user,
     identity_middleware,
@@ -1436,6 +1440,51 @@ async def generate_chat_response(  # noqa: C901
     _evt_start = len(evt_log)
     _msg_start = len(messages)
     turn_end: TurnEnd | None = None
+    last_calls: ToolCalls | None = None  # usage so far, if the turn ends early
+
+    async def log_turn_cost(usage: Any, api_calls: int) -> dict[str, Any]:
+        log_query_cost(
+            state.model,
+            api_calls,
+            usage.input_tokens,
+            usage.output_tokens,
+            cache_creation_input_tokens=usage.cache_creation_input_tokens,
+            cache_read_input_tokens=usage.cache_read_input_tokens,
+            provider=state.llm_provider,
+        )
+        cost_data = build_cost_data(
+            state.model,
+            api_calls,
+            usage.input_tokens,
+            usage.output_tokens,
+            cache_creation_input_tokens=usage.cache_creation_input_tokens,
+            cache_read_input_tokens=usage.cache_read_input_tokens,
+            provider=state.llm_provider,
+        )
+        if state.query_logger:
+            await asyncio.to_thread(
+                state.query_logger.log_cost,
+                session_id=session_id,
+                user_question=message,
+                api_calls=api_calls,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_creation_input_tokens=usage.cache_creation_input_tokens,
+                cache_read_input_tokens=usage.cache_read_input_tokens,
+                estimated_cost=cost_data.get("estimated_cost"),
+                turn_id=turn_id,
+            )
+        return cost_data
+
+    async def log_early_end_cost() -> None:
+        # A turn that ends early still spent its finished calls, and budgets count them.
+        done = turn_end or last_calls
+        if done is None:
+            return
+        try:
+            await log_turn_cost(done.usage, done.api_calls)
+        except Exception:  # cleanup: don't replace the error that ended the turn
+            logger.exception("Failed to log the cost of an unfinished turn")
 
     turn = run_agent_turn(
         llm_client=state.llm_client,
@@ -1456,6 +1505,7 @@ async def generate_chat_response(  # noqa: C901
             if isinstance(event, TurnEnd):
                 turn_end = event
                 continue
+            last_calls = event
 
             # Tool calls: close the explanation the model wrote before them.
             if event.text.strip():
@@ -1574,6 +1624,7 @@ async def generate_chat_response(  # noqa: C901
             logger.exception("Unexpected LLM error")
         evt_log.append({"event": EventType.ASSISTANT_MESSAGE, "data": {"text": f"Error: {e}"}})
         await state.save_session(session_id)
+        await log_early_end_cost()
         yield f"event: token\ndata: {json.dumps({'text': f'Error: {e}'})}\n\n"
         yield "event: done\ndata: {}\n\n"
         return
@@ -1585,12 +1636,14 @@ async def generate_chat_response(  # noqa: C901
         with anyio.CancelScope(shield=True):
             await turn.aclose()
             await state.save_session(session_id)
+            await log_early_end_cost()
         raise
 
     if turn_end is None:
         # Cancelled: the client is gone, so there is no one to send the rest to.
         logger.info(f"[chat] Client disconnected, stopped generation for session {session_id}")
         await state.save_session(session_id)
+        await log_early_end_cost()
         return
 
     text = turn_end.text
@@ -1602,37 +1655,7 @@ async def generate_chat_response(  # noqa: C901
     await state.save_session(session_id)
 
     usage = turn_end.usage
-    log_query_cost(
-        state.model,
-        turn_end.api_calls,
-        usage.input_tokens,
-        usage.output_tokens,
-        cache_creation_input_tokens=usage.cache_creation_input_tokens,
-        cache_read_input_tokens=usage.cache_read_input_tokens,
-        provider=state.llm_provider,
-    )
-    cost_data = build_cost_data(
-        state.model,
-        turn_end.api_calls,
-        usage.input_tokens,
-        usage.output_tokens,
-        cache_creation_input_tokens=usage.cache_creation_input_tokens,
-        cache_read_input_tokens=usage.cache_read_input_tokens,
-        provider=state.llm_provider,
-    )
-    if state.query_logger:
-        await asyncio.to_thread(
-            state.query_logger.log_cost,
-            session_id=session_id,
-            user_question=message,
-            api_calls=turn_end.api_calls,
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-            cache_creation_input_tokens=usage.cache_creation_input_tokens,
-            cache_read_input_tokens=usage.cache_read_input_tokens,
-            estimated_cost=cost_data.get("estimated_cost"),
-            turn_id=turn_id,
-        )
+    cost_data = await log_turn_cost(usage, turn_end.api_calls)
 
     provenance = _build_turn_provenance(
         turn_id=turn_id,
@@ -1922,6 +1945,31 @@ async def get_recipes(state: AppState = Depends(get_state)):
     return {"recipes": recipes, "cached": cached}
 
 
+def _log_summary_cost(state: AppState, usage: Any) -> None:
+    """Log a summary's cost like a chat turn's, so it counts toward budgets."""
+    if not state.query_logger:
+        return
+    cost = build_cost_data(
+        state.model,
+        1,
+        usage.input_tokens,
+        usage.output_tokens,
+        cache_creation_input_tokens=usage.cache_creation_input_tokens,
+        cache_read_input_tokens=usage.cache_read_input_tokens,
+        provider=state.llm_provider,
+    )
+    state.query_logger.log_cost(
+        session_id="",
+        user_question="(dataset summary)",
+        api_calls=1,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cache_creation_input_tokens=usage.cache_creation_input_tokens,
+        cache_read_input_tokens=usage.cache_read_input_tokens,
+        estimated_cost=cost.get("estimated_cost"),
+    )
+
+
 @app.get("/api/summarize")
 async def summarize_dataset(state: AppState = Depends(get_state)):
     """Generate an LLM-powered summary of the dataset."""
@@ -1971,12 +2019,14 @@ Be concise and helpful. Use markdown formatting.
                 async for item in stream:
                     if isinstance(item, str):
                         yield f"event: token\ndata: {json.dumps({'text': item})}\n\n"
+                    else:
+                        _log_summary_cost(state, item.usage)
             yield "event: done\ndata: {}\n\n"
         except Exception as e:
             logger.exception("Summarize error")
             yield f"event: {EventType.ERROR}\ndata: {json.dumps({'error': str(e)})}\n\n"
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    return _throttled_stream(state, generate)
 
 
 @app.get("/api/project")
@@ -4595,7 +4645,7 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
     )
     session_lock = _session_locks.setdefault(lock_key, asyncio.Lock())
 
-    async def locked_generator() -> AsyncIterator[str]:
+    async def locked_generator() -> AsyncGenerator[str, None]:
         async with session_lock:
             try:
                 async for event in generate_chat_response(
@@ -4611,10 +4661,38 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
                 yield f"event: {EventType.ERROR}\ndata: {json.dumps({'error': str(exc)})}\n\n"
                 yield "event: done\ndata: {}\n\n"
 
-    return StreamingResponse(
-        locked_generator(),
-        media_type="text/event-stream",
-    )
+    return _throttled_stream(state, locked_generator)
+
+
+_turn_limiter = TurnLimiter()
+
+
+def _throttled_stream(
+    state: AppState, events: Callable[[], AsyncGenerator[str, None]]
+) -> StreamingResponse | JSONResponse:
+    """Stream an LLM turn; in hosted mode, refuse it (429) or queue it behind others."""
+    if not is_hosted():
+        return StreamingResponse(events(), media_type="text/event-stream")
+    # The budget spans every catalog project's query log.
+    try:
+        reservation = _turn_limiter.admit(state.user, [user_db_path(p) for p in project_catalog()])
+    except TurnRefused as refusal:
+        return JSONResponse({"error": str(refusal)}, status_code=429)
+
+    async def limited() -> AsyncGenerator[str, None]:
+        reservation.started = True  # from now on, only release() ends it
+        try:
+            async with _turn_limiter.turn() as (position, slot):
+                if position:
+                    yield f"event: queued\ndata: {json.dumps({'position': position})}\n\n"
+                await slot
+                async with aclosing(events()) as stream:
+                    async for event in stream:
+                        yield event
+        finally:
+            _turn_limiter.release(reservation)
+
+    return StreamingResponse(limited(), media_type="text/event-stream")
 
 
 @app.post("/api/clear")

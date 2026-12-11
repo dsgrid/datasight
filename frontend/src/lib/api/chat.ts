@@ -7,6 +7,7 @@ import { sessionStore } from "$lib/stores/session.svelte";
 import { settingsStore } from "$lib/stores/settings.svelte";
 import type { ProvenanceData, ToolMeta } from "$lib/stores/chat.svelte";
 import type { PlotlySpecRef } from "$lib/types/plotly";
+import { toastStore } from "$lib/stores/toast.svelte";
 
 export type SSEEventType =
   | "tool_start"
@@ -19,6 +20,7 @@ export type SSEEventType =
   | "sql_confirm"
   | "sql_rejected"
   | "explanation_done"
+  | "queued"
   | "error";
 
 interface ToolStartData {
@@ -72,6 +74,10 @@ interface ErrorData {
   error: string;
 }
 
+interface QueuedData {
+  position: number;
+}
+
 type SSEData =
   | ToolStartData
   | ToolResultData
@@ -81,6 +87,7 @@ type SSEData =
   | ProvenanceData
   | SuggestionsData
   | SqlConfirmData
+  | QueuedData
   | ErrorData;
 
 function isPlotlySpecRef(value: unknown): value is PlotlySpecRef {
@@ -278,12 +285,34 @@ function handleSSEEvent(eventType: SSEEventType, data: SSEData): void {
       // Visual feedback handled by the SqlConfirmDialog component
       break;
 
+    case "queued":
+      showQueued(data as QueuedData);
+      break;
+
     case "error": {
       const d = data as ErrorData;
       chatStore.pushMessage({ type: "error", error: d.error });
       break;
     }
   }
+}
+
+/** Hosted server at capacity: the turn waits for a free slot. */
+export function showQueued({ position }: QueuedData): void {
+  toastStore.show(`Server busy: your question is number ${position} in line.`);
+}
+
+/** Show a hosted-mode refusal (HTTP 429: a turn already running, per-minute
+ *  limit or daily budget) as a chat error; returns whether ``resp`` was one. */
+export async function showRefusal(resp: Response): Promise<boolean> {
+  if (resp.status !== 429) return false;
+  const detail = (await resp.json().catch(() => null)) as { error?: string } | null;
+  chatStore.messages = chatStore.messages.filter((m) => m.type !== "typing");
+  chatStore.pushMessage({
+    type: "error",
+    error: detail?.error ?? "Too many requests. Try again shortly.",
+  });
+  return true;
 }
 
 export interface SendMessageOptions {
@@ -329,6 +358,11 @@ export async function sendMessage(
       signal: controller.signal,
     });
 
+    if (await showRefusal(resp)) {
+      chatStore.isStreaming = false;
+      chatStore.abortController = null;
+      return;
+    }
     if (!resp.ok) throw new Error(`Chat API error: ${resp.status}`);
 
     const reader = resp.body!.getReader();
@@ -349,7 +383,7 @@ export async function sendMessage(
         if (line.startsWith("event: ")) {
           eventType = line.slice(7).trim() as SSEEventType;
         } else if (line.startsWith("data: ")) {
-          if (!typingRemoved) {
+          if (!typingRemoved && eventType !== "queued") {
             // Remove typing indicator
             chatStore.messages = chatStore.messages.filter(
               (m) => m.type !== "typing",
