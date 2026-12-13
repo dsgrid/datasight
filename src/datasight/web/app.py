@@ -380,10 +380,10 @@ class AppState:
         self.system_prompt: str = ""
         self.model: str = "claude-haiku-5-5"
         self.llm_provider: str = "anthropic"
-        # Verification model for "Ask another model"; None when not configured.
-        self.verify_llm_client: LLMClient | None = None
-        self.verify_model: str = ""
-        self.verify_provider: str = ""
+        # Second-opinion model for "Ask another model"; None when not configured.
+        self.second_opinion_client: LLMClient | None = None
+        self.second_opinion_model: str = ""
+        self.second_opinion_provider: str = ""
         self.db: ProjectDB | None = None
         # The user's stores, so every read and write is scoped to self.user.
         self._user_stores: dict[str, _UserStores] = {}
@@ -445,9 +445,9 @@ class AppState:
         self.llm_client = None
         self.model = ""
         self.llm_provider = ""
-        self.verify_llm_client = None
-        self.verify_model = ""
-        self.verify_provider = ""
+        self.second_opinion_client = None
+        self.second_opinion_model = ""
+        self.second_opinion_provider = ""
         # Don't close: a chat turn may still be saving through it in a thread.
         # The connection closes when the last reference goes away.
         self.db = None
@@ -692,27 +692,27 @@ def init_llm_client(state: AppState, settings: Settings | None = None) -> None:
         state.llm_provider = ""
 
 
-def init_verify_llm_client(state: AppState, settings: Settings | None = None) -> None:
-    """Initialize the verification model's client from ``settings`` (default: the environment)."""
+def init_second_opinion_client(state: AppState, settings: Settings | None = None) -> None:
+    """Initialize the second-opinion model's client from ``settings`` (default: the environment)."""
     settings = settings or Settings.from_env()
-    state.verify_llm_client = None
-    state.verify_model = ""
-    state.verify_provider = ""
-    verify = settings.verify_llm
-    if verify is None:
+    state.second_opinion_client = None
+    state.second_opinion_model = ""
+    state.second_opinion_provider = ""
+    second = settings.second_opinion_llm
+    if second is None:
         return
     try:
-        state.verify_llm_client = create_llm_client(
-            provider=verify.provider,
-            api_key=verify.api_key,
-            base_url=verify.base_url,
-            timeout=verify.timeout,
-            model=verify.model,
+        state.second_opinion_client = create_llm_client(
+            provider=second.provider,
+            api_key=second.api_key,
+            base_url=second.base_url,
+            timeout=second.timeout,
+            model=second.model,
         )
-        state.verify_model = verify.model
-        state.verify_provider = verify.provider
+        state.second_opinion_model = second.model
+        state.second_opinion_provider = second.provider
     except (LLMError, ConfigurationError) as e:
-        logger.warning(f"Failed to initialize the verification LLM client: {e}")
+        logger.warning(f"Failed to initialize the second-opinion LLM client: {e}")
 
 
 async def _build_project_health(state: AppState) -> dict[str, Any]:  # noqa: C901
@@ -1010,9 +1010,9 @@ _SHARED_PROJECT_FIELDS = (
     "llm_client",
     "model",
     "llm_provider",
-    "verify_llm_client",
-    "verify_model",
-    "verify_provider",
+    "second_opinion_client",
+    "second_opinion_model",
+    "second_opinion_provider",
     "sql_dialect",
     "sql_runner",
     "project_dir",
@@ -1061,7 +1061,7 @@ async def _load_project_resources(project_dir: str, state: AppState) -> None:  #
 
     # Reinitialize LLM client
     init_llm_client(state, settings)
-    init_verify_llm_client(state, settings)
+    init_second_opinion_client(state, settings)
     if state.llm_client is None:
         msg = "Failed to initialize LLM client. Check API key and provider settings."
         raise ProjectError(msg)
@@ -1432,19 +1432,19 @@ async def generate_chat_response(  # noqa: C901
 ) -> AsyncIterator[str]:
     """Generate SSE events for a chat message.
 
-    With ``second_opinion``, the verification model answers the latest
+    With ``second_opinion``, the second-opinion model answers the latest
     question again, as a new turn. It sees the conversation before that
     question but not the answer it is a second opinion on.
     """
     llm_client, model, provider = state.llm_client, state.model, state.llm_provider
     if second_opinion:
         llm_client, model, provider = (
-            state.verify_llm_client,
-            state.verify_model,
-            state.verify_provider,
+            state.second_opinion_client,
+            state.second_opinion_model,
+            state.second_opinion_provider,
         )
         if llm_client is None:
-            msg = "No verification model configured. Open Settings to choose one."
+            msg = "No second-opinion model configured. Open Settings to choose one."
             raise ConfigurationError(msg)
     if llm_client is None:
         msg = "LLM not configured. Open Settings to add your API key."
@@ -4473,7 +4473,7 @@ async def get_llm_settings(state: AppState = Depends(get_state)):
             "connected": connected,
             "env_keys": {},
             "env_models": {},
-            "verification": _verification_info(llm_state),
+            "second_opinion": _second_opinion_info(llm_state),
         }
     provider = os.environ.get("LLM_PROVIDER", "anthropic")
 
@@ -4504,16 +4504,16 @@ async def get_llm_settings(state: AppState = Depends(get_state)):
             "ollama": os.environ.get("OLLAMA_MODEL", ""),
             "openai": os.environ.get("OPENAI_MODEL", ""),
         },
-        "verification": _verification_info(state),
+        "second_opinion": _second_opinion_info(state),
     }
 
 
-def _verification_info(state: AppState) -> dict[str, Any]:
-    """The verification model as the settings UI shows it."""
+def _second_opinion_info(state: AppState) -> dict[str, Any]:
+    """The second-opinion model as the settings UI shows it."""
     return {
-        "enabled": state.verify_llm_client is not None,
-        "provider": state.verify_provider,
-        "model": state.verify_model,
+        "enabled": state.second_opinion_client is not None,
+        "provider": state.second_opinion_provider,
+        "model": state.second_opinion_model,
     }
 
 
@@ -4623,12 +4623,12 @@ async def _ping_llm(client: LLMClient, model: str) -> str:
     return ""
 
 
-@app.post("/api/settings/verify-llm")
-async def update_verify_llm_settings(request: Request, state: AppState = Depends(get_state)):
-    """Configure or turn off the verification model.
+@app.post("/api/settings/second-opinion-llm")
+async def update_second_opinion_settings(request: Request, state: AppState = Depends(get_state)):
+    """Configure or turn off the second-opinion model.
 
     Request body:
-        enabled: false turns the verification model off.
+        enabled: false turns the second-opinion model off.
         provider: "anthropic" | "ollama" | "openai"
         model: model name (default: the provider's configured model)
         api_key, base_url: optional; shared with the primary model's provider settings
@@ -4636,10 +4636,10 @@ async def update_verify_llm_settings(request: Request, state: AppState = Depends
     body = await request.json()
     if body.get("enabled") is False:
         async with state.state_lock:
-            os.environ.pop("VERIFY_LLM_PROVIDER", None)
-            os.environ.pop("VERIFY_MODEL", None)
-            init_verify_llm_client(state)
-        return {**_verification_info(state), "connected": False, "error": ""}
+            os.environ.pop("SECOND_OPINION_LLM_PROVIDER", None)
+            os.environ.pop("SECOND_OPINION_MODEL", None)
+            init_second_opinion_client(state)
+        return {**_second_opinion_info(state), "connected": False, "error": ""}
 
     provider = body.get("provider", "anthropic")
     if not isinstance(provider, str) or provider not in SUPPORTED_PROVIDERS:
@@ -4649,29 +4649,31 @@ async def update_verify_llm_settings(request: Request, state: AppState = Depends
         )
     model = str(body.get("model") or "").strip()
     async with state.state_lock:
-        os.environ["VERIFY_LLM_PROVIDER"] = provider
+        os.environ["SECOND_OPINION_LLM_PROVIDER"] = provider
         if model:
-            os.environ["VERIFY_MODEL"] = model
+            os.environ["SECOND_OPINION_MODEL"] = model
         else:
-            os.environ.pop("VERIFY_MODEL", None)
+            os.environ.pop("SECOND_OPINION_MODEL", None)
         _set_provider_env(
             provider, api_key=body.get("api_key") or "", base_url=body.get("base_url") or ""
         )
         try:
-            init_verify_llm_client(state)
+            init_second_opinion_client(state)
         except ConfigurationError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
     error_msg = "Failed to create the client. Check the API key and settings."
-    if state.verify_llm_client is not None:
-        error_msg = await _ping_llm(state.verify_llm_client, state.verify_model)
+    if state.second_opinion_client is not None:
+        error_msg = await _ping_llm(state.second_opinion_client, state.second_opinion_model)
     if error_msg:
-        logger.warning(f"Verification LLM validation failed for provider={provider}: {error_msg}")
+        logger.warning(
+            f"Second-opinion LLM validation failed for provider={provider}: {error_msg}"
+        )
     else:
         logger.info(
-            f"Verification LLM configured: provider={provider}, model={state.verify_model}"
+            f"Second-opinion LLM configured: provider={provider}, model={state.second_opinion_model}"
         )
-    return {**_verification_info(state), "connected": not error_msg, "error": error_msg}
+    return {**_second_opinion_info(state), "connected": not error_msg, "error": error_msg}
 
 
 @app.post("/api/sql-confirm/{request_id}")

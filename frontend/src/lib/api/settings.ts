@@ -46,7 +46,7 @@ export async function saveLlmConfig(config: {
   return data;
 }
 
-export interface VerifyLlmStatus {
+export interface SecondOpinionStatus {
   enabled: boolean;
   provider: string;
   model: string;
@@ -54,30 +54,30 @@ export interface VerifyLlmStatus {
   error: string;
 }
 
-function applyVerification(data: VerifyLlmStatus): void {
+function applySecondOpinion(data: SecondOpinionStatus): void {
   if (settingsStore.llmConfig) {
     settingsStore.llmConfig = {
       ...settingsStore.llmConfig,
-      verification: { enabled: data.enabled, provider: data.provider, model: data.model },
+      second_opinion: { enabled: data.enabled, provider: data.provider, model: data.model },
     };
   }
 }
 
-/** Configure the verification model used for second opinions. */
-export async function saveVerifyLlmConfig(config: {
+/** Configure the second-opinion model used for second opinions. */
+export async function saveSecondOpinionConfig(config: {
   provider: string;
   api_key?: string;
   model?: string;
   base_url?: string;
-}): Promise<VerifyLlmStatus> {
-  const data = await postJson<VerifyLlmStatus>("/api/settings/verify-llm", config);
-  applyVerification(data);
+}): Promise<SecondOpinionStatus> {
+  const data = await postJson<SecondOpinionStatus>("/api/settings/second-opinion-llm", config);
+  applySecondOpinion(data);
   return data;
 }
 
-export async function turnOffVerifyLlm(): Promise<VerifyLlmStatus> {
-  const data = await postJson<VerifyLlmStatus>("/api/settings/verify-llm", { enabled: false });
-  applyVerification(data);
+export async function turnOffSecondOpinion(): Promise<SecondOpinionStatus> {
+  const data = await postJson<SecondOpinionStatus>("/api/settings/second-opinion-llm", { enabled: false });
+  applySecondOpinion(data);
   return data;
 }
 

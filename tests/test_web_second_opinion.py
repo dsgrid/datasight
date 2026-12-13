@@ -1,4 +1,4 @@
-"""Web tests for asking the verification model for a second opinion."""
+"""Web tests for asking the second-opinion model for a second opinion."""
 
 from __future__ import annotations
 
@@ -77,13 +77,15 @@ def test_second_opinion_reasks_latest_question_without_first_answer(
         _answer("SELECT 1 AS a", "First answer.")
         + _answer("SELECT COUNT(*) AS n FROM orders", "Primary says 10 orders.")
     )
-    verifier = ScriptedLLM(_answer("SELECT COUNT(*) AS orders FROM orders", "Verifier says 10."))
+    verifier = ScriptedLLM(
+        _answer("SELECT COUNT(*) AS orders FROM orders", "Second model says 10.")
+    )
     with TestClient(web_app.app) as client:
         client.post("/api/projects/load", json={"path": project_dir})
         web_app._state.llm_client = cast(Any, primary)
-        web_app._state.verify_llm_client = cast(Any, verifier)
-        web_app._state.verify_model = "verifier-model"
-        web_app._state.verify_provider = "openai"
+        web_app._state.second_opinion_client = cast(Any, verifier)
+        web_app._state.second_opinion_model = "second-model"
+        web_app._state.second_opinion_provider = "openai"
         client.post("/api/chat", json={"message": "Warm up", "session_id": "s1"})
         client.post("/api/chat", json={"message": "How many orders?", "session_id": "s1"})
         body = client.post(
@@ -92,7 +94,7 @@ def test_second_opinion_reasks_latest_question_without_first_answer(
         ).text
         conversation = client.get("/api/conversations/s1").json()
 
-    # The verifier saw the earlier turn and the question, not the answer it checks.
+    # The second model saw the earlier turn and the question, not the answer it checks.
     first_call = _texts(verifier.seen[0])
     assert "First answer." in first_call
     assert "How many orders?" in first_call
@@ -102,18 +104,16 @@ def test_second_opinion_reasks_latest_question_without_first_answer(
     assert "Do not ask a clarifying question" not in primary.system
     assert any(name == "token" for name, _ in _events(body))
     provenance = next(data for name, data in _events(body) if name == "provenance")
-    assert provenance["model"] == "verifier-model"
+    assert provenance["model"] == "second-model"
 
     # The second opinion is a turn of its own, labeled with the model.
     users = [e["data"] for e in conversation["events"] if e["event"] == "user_message"]
     assert [u["text"] for u in users] == ["Warm up", "How many orders?", "How many orders?"]
-    assert users[-1]["model"] == "verifier-model"
+    assert users[-1]["model"] == "second-model"
     assert "model" not in users[1]
 
 
-def test_second_opinion_requires_verification_model(
-    isolated_web_state: None, project_dir: str
-) -> None:
+def test_second_opinion_requires_a_model(isolated_web_state: None, project_dir: str) -> None:
     with TestClient(web_app.app) as client:
         client.post("/api/projects/load", json={"path": project_dir})
         web_app._state.llm_client = cast(Any, ScriptedLLM(_answer("SELECT 1 AS a", "One.")))
@@ -122,10 +122,10 @@ def test_second_opinion_requires_verification_model(
             "/api/chat", json={"message": "One?", "session_id": "s1", "second_opinion": True}
         ).text
     errors = [data for name, data in _events(body) if name == "error"]
-    assert "No verification model configured" in errors[0]["error"]
+    assert "No second-opinion model configured" in errors[0]["error"]
 
 
-def test_verify_llm_settings_endpoint(
+def test_second_opinion_settings_endpoint(
     isolated_web_state: None, project_dir: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     created: list[dict[str, Any]] = []
@@ -138,11 +138,15 @@ def test_verify_llm_settings_endpoint(
     with TestClient(web_app.app) as client:
         client.post("/api/projects/load", json={"path": project_dir})
         on = client.post(
-            "/api/settings/verify-llm", json={"provider": "ollama", "model": "qwen3:8b"}
+            "/api/settings/second-opinion-llm", json={"provider": "ollama", "model": "qwen3:8b"}
         ).json()
         settings = client.get("/api/settings/llm").json()
-        off = client.post("/api/settings/verify-llm", json={"enabled": False}).json()
+        off = client.post("/api/settings/second-opinion-llm", json={"enabled": False}).json()
     assert on["connected"] and on["model"] == "qwen3:8b"
-    assert settings["verification"] == {"enabled": True, "provider": "ollama", "model": "qwen3:8b"}
+    assert settings["second_opinion"] == {
+        "enabled": True,
+        "provider": "ollama",
+        "model": "qwen3:8b",
+    }
     assert created[-1]["model"] == "qwen3:8b"
     assert off["enabled"] is False

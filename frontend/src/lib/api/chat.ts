@@ -320,7 +320,7 @@ export interface SendMessageOptions {
    *  running this prompt. Used by the edit-and-replay flow so the first call
    *  truncates atomically with the new prompt. */
   truncateBeforeTurn?: number;
-  /** Re-ask the latest question of the verification model (named here for display). */
+  /** Re-ask the latest question of the second-opinion model (named here for display). */
   secondOpinionModel?: string;
 }
 
@@ -475,7 +475,7 @@ export async function replayFromEdit(
     await sendMessage(editedPrompt, { truncateBeforeTurn });
     if (replayShouldStop()) return;
     for (const prompt of subsequentPrompts) {
-      // A second opinion is re-asked of the verification model again.
+      // A second opinion is re-asked of the second-opinion model again.
       if (typeof prompt === "string") await sendMessage(prompt);
       else await sendMessage(prompt.content, { secondOpinionModel: prompt.model });
       if (replayShouldStop()) return;

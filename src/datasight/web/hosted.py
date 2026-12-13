@@ -44,7 +44,7 @@ _BLOCKED: tuple[tuple[str, str], ...] = (
     ("*", "/api/projects/validate"),
     ("DELETE", "/api/projects/recent/"),
     ("POST", "/api/settings/llm"),
-    ("POST", "/api/settings/verify-llm"),
+    ("POST", "/api/settings/second-opinion-llm"),
     ("*", "/api/tidy"),
     ("POST", "/api/measures/editor"),
 )

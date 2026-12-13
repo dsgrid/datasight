@@ -9,8 +9,8 @@ export interface LlmConfig {
   error?: string;
   env_keys?: Record<string, boolean>;
   env_models?: Record<string, string>;
-  /** The verification model the user can ask for a second opinion. */
-  verification?: { enabled: boolean; provider: string; model: string };
+  /** The second-opinion model the user can ask for a second opinion. */
+  second_opinion?: { enabled: boolean; provider: string; model: string };
 }
 
 function createSettingsStore() {

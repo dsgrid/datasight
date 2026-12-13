@@ -18,10 +18,10 @@
   import RunDetails from "./RunDetails.svelte";
   import { tick } from "svelte";
 
-  // The latest question, offered to the verification model for a second opinion.
-  let verifyModel = $derived(
-    settingsStore.llmConfig?.verification?.enabled
-      ? settingsStore.llmConfig.verification.model
+  // The latest question, offered to the second-opinion model.
+  let askModel = $derived(
+    settingsStore.llmConfig?.second_opinion?.enabled
+      ? settingsStore.llmConfig.second_opinion.model
       : "",
   );
   let latestQuestion = $derived.by(() => {
@@ -34,7 +34,7 @@
 
   function askSecondOpinion() {
     if (chatStore.isBusy || !latestQuestion) return;
-    sendMessage(latestQuestion, { secondOpinionModel: verifyModel });
+    sendMessage(latestQuestion, { secondOpinionModel: askModel });
   }
 
   interface Props {
@@ -324,16 +324,16 @@
     </div>
   {/each}
 
-  {#if verifyModel && latestQuestion && !chatStore.isBusy && !exportMode}
+  {#if askModel && latestQuestion && !chatStore.isBusy && !exportMode}
     <div class="mb-4">
       <button
         onclick={askSecondOpinion}
-        title="Ask the latest question again with the verification model. It won't see this answer."
+        title="Ask the latest question again with the second-opinion model. It won't see this answer."
         class="text-xs border border-border bg-surface text-text-secondary cursor-pointer
           hover:border-teal hover:text-teal transition-colors"
         style="padding: 4px 10px; border-radius: 6px; font-family: inherit;"
       >
-        Ask {verifyModel}
+        Ask {askModel}
       </button>
     </div>
   {/if}

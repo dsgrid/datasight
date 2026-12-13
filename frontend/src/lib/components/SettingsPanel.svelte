@@ -14,7 +14,7 @@
   let { open, onClose }: Props = $props();
 
   let healthData = $state<Record<string, unknown> | null>(null);
-  let verification = $derived(settingsStore.llmConfig?.verification);
+  let secondOpinion = $derived(settingsStore.llmConfig?.second_opinion);
   let healthError = $state("");
 
   async function toggleSetting(
@@ -246,15 +246,15 @@
         {/if}
       </div>
 
-      <!-- Verification model -->
+      <!-- Second-opinion model -->
       <div class="space-y-3">
         <div class="flex items-center gap-2">
-          <h3 class="text-sm font-semibold text-text-primary">Verification Model</h3>
+          <h3 class="text-sm font-semibold text-text-primary">Second-Opinion Model</h3>
           <span
             class="text-xs px-2 py-0.5 rounded-full font-medium
-              {verification?.enabled ? 'bg-teal/10 text-teal' : 'bg-surface-alt text-text-secondary'}"
+              {secondOpinion?.enabled ? 'bg-teal/10 text-teal' : 'bg-surface-alt text-text-secondary'}"
           >
-            {verification?.enabled ? verification.model : "Off"}
+            {secondOpinion?.enabled ? secondOpinion.model : "Off"}
           </span>
         </div>
         <p class="text-xs text-text-secondary">
@@ -263,7 +263,7 @@
           make the same mistakes.
         </p>
         {#if !sessionStore.hosted}
-          <LlmConfigForm compact target="verify" />
+          <LlmConfigForm compact target="second_opinion" />
         {/if}
       </div>
 

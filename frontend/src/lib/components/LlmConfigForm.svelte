@@ -1,17 +1,17 @@
 <script lang="ts">
-  import { saveLlmConfig, saveVerifyLlmConfig, turnOffVerifyLlm } from "$lib/api/settings";
+  import { saveLlmConfig, saveSecondOpinionConfig, turnOffSecondOpinion } from "$lib/api/settings";
   import { settingsStore } from "$lib/stores/settings.svelte";
 
   interface Props {
     onConnected?: () => void;
     compact?: boolean;
-    /** Configure the primary model, or the verification model used for second opinions. */
-    target?: "primary" | "verify";
+    /** Configure the primary model or the second-opinion model. */
+    target?: "primary" | "second_opinion";
   }
 
   let { onConnected, compact = false, target = "primary" }: Props = $props();
-  let isVerify = $derived(target === "verify");
-  let verification = $derived(settingsStore.llmConfig?.verification);
+  let isSecondOpinion = $derived(target === "second_opinion");
+  let secondOpinion = $derived(settingsStore.llmConfig?.second_opinion);
 
   const MODEL_DEFAULTS: Record<string, string> = {
     anthropic: "claude-haiku-5-5",
@@ -21,20 +21,20 @@
 
   // svelte-ignore state_referenced_locally
   let provider = $state(
-    (target === "verify" && settingsStore.llmConfig?.verification?.provider) ||
+    (target === "second_opinion" && settingsStore.llmConfig?.second_opinion?.provider) ||
       settingsStore.llmConfig?.provider ||
       "anthropic",
   );
   let apiKey = $state("");
   // svelte-ignore state_referenced_locally
   let model = $state(
-    target === "verify"
-      ? settingsStore.llmConfig?.verification?.model || ""
+    target === "second_opinion"
+      ? settingsStore.llmConfig?.second_opinion?.model || ""
       : settingsStore.llmConfig?.model || "",
   );
-  // The primary model's base URL belongs to its provider; the verification form starts empty.
+  // The primary model's base URL belongs to its provider; the second-opinion form starts empty.
   // svelte-ignore state_referenced_locally
-  let baseUrl = $state(target === "verify" ? "" : settingsStore.llmConfig?.base_url || "");
+  let baseUrl = $state(target === "second_opinion" ? "" : settingsStore.llmConfig?.base_url || "");
   let error = $state("");
   let saving = $state(false);
 
@@ -68,8 +68,8 @@
     saving = true;
 
     try {
-      if (isVerify) {
-        const data = await saveVerifyLlmConfig({
+      if (isSecondOpinion) {
+        const data = await saveSecondOpinionConfig({
           provider,
           api_key: apiKey || undefined,
           model: model || undefined,
@@ -163,21 +163,21 @@
     </label>
   {/if}
 
-  {#if isVerify && verification?.enabled}
+  {#if isSecondOpinion && secondOpinion?.enabled}
     <button
       onclick={async () => {
         error = "";
         try {
-          await turnOffVerifyLlm();
+          await turnOffSecondOpinion();
         } catch {
-          error = "Failed to turn off the verification model";
+          error = "Failed to turn off the second-opinion model";
         }
       }}
       class="w-full border border-border bg-surface text-text-primary cursor-pointer
         hover:border-teal transition-colors"
       style="padding: 8px 20px; border-radius: 8px; font-family: inherit; font-size: 0.85rem; margin-bottom: 8px;"
     >
-      Turn off verification model
+      Turn off second-opinion model
     </button>
   {/if}
 
@@ -188,7 +188,7 @@
       hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
     style="padding: 10px 20px; border: none; border-radius: 8px; font-family: inherit; font-size: 0.85rem;"
   >
-    {saving ? "Connecting..." : isVerify ? "Use as verification model" : "Connect"}
+    {saving ? "Connecting..." : isSecondOpinion ? "Use as second-opinion model" : "Connect"}
   </button>
 
   {#if error}

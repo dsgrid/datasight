@@ -124,8 +124,8 @@ exported dashboards include it as well.
 
 ### Ask another model
 
-With a verification model configured (**Settings → Verification Model**, or
-`VERIFY_MODEL` / `VERIFY_LLM_PROVIDER` in `.env`), an **Ask** button appears
+With a second-opinion model configured (**Settings → Second-Opinion Model**, or
+`SECOND_OPINION_MODEL` / `SECOND_OPINION_LLM_PROVIDER` in `.env`), an **Ask** button appears
 under the latest answer, such as **Ask gpt-4o**. It asks the same question
 again with that model, as a new turn below the first answer, labeled
 *Second opinion from gpt-4o*.

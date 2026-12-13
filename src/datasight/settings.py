@@ -86,9 +86,9 @@ _PROJECT_ENV_VARS = [
     "OPENAI_API_KEY",
     "OPENAI_MODEL",
     "OPENAI_BASE_URL",
-    # Verification LLM ("Ask another model")
-    "VERIFY_LLM_PROVIDER",
-    "VERIFY_MODEL",
+    # Second-opinion LLM ("Ask another model")
+    "SECOND_OPINION_LLM_PROVIDER",
+    "SECOND_OPINION_MODEL",
     # App settings
     "PORT",
     "LOG_QUERIES",
@@ -252,27 +252,27 @@ class LLMSettings:
                 return self.anthropic_base_url
 
 
-def verify_llm_settings(llm: LLMSettings, env: Mapping[str, str]) -> LLMSettings | None:
-    """The verification LLM: ``llm`` with VERIFY_LLM_PROVIDER / VERIFY_MODEL applied.
+def second_opinion_llm_settings(llm: LLMSettings, env: Mapping[str, str]) -> LLMSettings | None:
+    """The second-opinion LLM: ``llm`` with SECOND_OPINION_LLM_PROVIDER / SECOND_OPINION_MODEL applied.
 
     API keys and base URLs are shared with the primary model's per-provider
     settings. Returns None when neither variable is set.
     """
     from datasight.llm import SUPPORTED_PROVIDERS
 
-    provider = env.get("VERIFY_LLM_PROVIDER", "").strip()
-    model = env.get("VERIFY_MODEL", "").strip()
+    provider = env.get("SECOND_OPINION_LLM_PROVIDER", "").strip()
+    model = env.get("SECOND_OPINION_MODEL", "").strip()
     if not provider and not model:
         return None
     provider = provider or llm.provider
     if provider not in SUPPORTED_PROVIDERS:
         valid = ", ".join(sorted(SUPPORTED_PROVIDERS))
-        msg = f"Invalid VERIFY_LLM_PROVIDER: {provider!r}. Valid providers: {valid}"
+        msg = f"Invalid SECOND_OPINION_LLM_PROVIDER: {provider!r}. Valid providers: {valid}"
         raise ConfigurationError(msg)
-    verify = replace(llm, provider=cast("LLMProvider", provider))
+    second = replace(llm, provider=cast("LLMProvider", provider))
     if model:
-        setattr(verify, f"{provider}_model", model)
-    return verify
+        setattr(second, f"{provider}_model", model)
+    return second
 
 
 @dataclass
@@ -335,7 +335,7 @@ class Settings:
     database: DatabaseSettings = field(default_factory=DatabaseSettings)
     app: AppSettings = field(default_factory=AppSettings)
     # Second model the web UI can re-ask a question with; None when not configured.
-    verify_llm: LLMSettings | None = None
+    second_opinion_llm: LLMSettings | None = None
 
     @classmethod
     def from_env(cls, env_path: str | Path | None = None, *, override: bool = False) -> Settings:
@@ -414,7 +414,7 @@ class Settings:
         )
         return cls(
             llm=llm,
-            verify_llm=verify_llm_settings(llm, env),
+            second_opinion_llm=second_opinion_llm_settings(llm, env),
             database=DatabaseSettings(
                 mode=db_mode,
                 path=env.get("DB_PATH", "database.duckdb"),
