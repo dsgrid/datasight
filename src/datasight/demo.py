@@ -118,7 +118,7 @@ EXAMPLE_QUERIES = """\
     GROUP BY report_date, fuel_type_code_agg
     ORDER BY report_date, total_mwh DESC
 
-- question: Which states generate the most solar power?
+- question: Which 15 states generated the most solar power (MWh)?
   sql: |
     SELECT p.state, SUM(g.net_generation_mwh) AS solar_mwh
     FROM generation_fuel g
@@ -128,7 +128,7 @@ EXAMPLE_QUERIES = """\
     ORDER BY solar_mwh DESC
     LIMIT 15
 
-- question: Compare coal vs natural gas generation over time
+- question: Compare monthly coal vs natural gas generation
   sql: |
     SELECT report_date, fuel_type_code_agg,
            SUM(net_generation_mwh) AS total_mwh
@@ -146,7 +146,7 @@ EXAMPLE_QUERIES = """\
     GROUP BY year
     ORDER BY year
 
-- question: Generation mix for California
+- question: Generation mix for California, including fuels with negative net generation
   sql: |
     SELECT g.fuel_type_code_agg,
            SUM(g.net_generation_mwh) AS total_mwh
@@ -156,7 +156,7 @@ EXAMPLE_QUERIES = """\
     GROUP BY g.fuel_type_code_agg
     ORDER BY total_mwh DESC
 
-- question: Largest natural gas plants by state
+- question: Which natural gas plant generated the most in each state?
   sql: |
     SELECT p.state, p.plant_name_eia,
            SUM(g.net_generation_mwh) AS gas_mwh
@@ -177,7 +177,7 @@ EXAMPLE_QUERIES = """\
     GROUP BY g.report_date
     ORDER BY g.report_date
 
-- question: Solar generation over time for the top 5 generating states
+- question: Monthly solar generation for the top 5 solar states
   sql: |
     WITH top_states AS (
         SELECT p.state, SUM(g.net_generation_mwh) AS total
