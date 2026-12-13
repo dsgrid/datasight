@@ -17,6 +17,7 @@ from typing import Any
 
 import pandas as pd
 
+from datasight.compare import compare_results
 from datasight.llm import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     LLMClient,
@@ -290,21 +291,9 @@ async def run_single_verification(  # noqa: C901
                 else:
                     try:
                         gen_df = await run_sql(result.generated_sql)
-                        row_match = len(ref_df) == len(gen_df)
+                        passed, detail = compare_results(gen_df, ref_df)
                         result.checks.append(
-                            Check(
-                                name="row_count_vs_reference",
-                                passed=row_match,
-                                detail=f"reference={len(ref_df)}, generated={len(gen_df)}",
-                            )
-                        )
-                        col_match = list(ref_df.columns) == list(gen_df.columns)
-                        result.checks.append(
-                            Check(
-                                name="columns_vs_reference",
-                                passed=col_match,
-                                detail=f"reference={list(ref_df.columns)}, generated={list(gen_df.columns)}",
-                            )
+                            Check(name="values_vs_reference", passed=passed, detail=detail)
                         )
                     except Exception as e:
                         result.checks.append(

@@ -63,9 +63,24 @@ correct output looks like:
 | `contains` | Values that must appear somewhere in the results |
 | `not_contains` | Values that must NOT appear in the results |
 
-When no `expected` block is present, `datasight verify` falls back to
-comparing the LLM-generated SQL output against the reference SQL output
-(row count and column names).
+When no `expected` block is present, `datasight verify` compares the
+result of the generated SQL with the result of the reference SQL, value by
+value. It ignores how the result is presented:
+
+- **Column names and order.** Each reference column must match a generated
+  column with the same values; the generated result may have extra columns.
+- **Row order.** Rows are compared as a multiset, so missing or duplicated
+  rows fail.
+- **Units and rounding.** A numeric column may use other units for the whole
+  column (MWh as TWh, a fraction as a percent) and be rounded, keeping at
+  least two significant digits.
+- **Relabeled categories.** A text column may rename values one to one, such
+  as fuel codes to names (`COL` → `Coal`).
+
+A query with the right shape but different values fails, and the check
+shows the first row that differs. When a match needed units, rounding or
+relabeling, the check says so, for example `10 rows x 3 columns match
+(total_mwh: scaled x1e-06, rounded to 1 decimal)`.
 
 ## Run verification
 
