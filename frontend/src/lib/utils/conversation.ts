@@ -194,6 +194,14 @@ export function replayConversationEvents(events: unknown[]): ConversationReplay 
           )
         : [];
       messages.push({ type: "suggestions", suggestions });
+    } else if (type === "second_opinion") {
+      const differences = stringValue(payload.differences);
+      messages.push({
+        type: "second_opinion",
+        turnId: stringValue(payload.turn_id),
+        sameResult: payload.same_result === true,
+        ...(differences ? { differences } : {}),
+      });
     } else if (type === "provenance") {
       messages.push({ type: "provenance", provenance: asProvenanceData(payload) });
     } else if (type === "error") {

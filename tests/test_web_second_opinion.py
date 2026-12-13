@@ -150,3 +150,88 @@ def test_second_opinion_settings_endpoint(
     }
     assert created[-1]["model"] == "qwen3:8b"
     assert off["enabled"] is False
+
+
+def _second_opinion_events(body: str) -> list[dict[str, Any]]:
+    return [data for name, data in _events(body) if name == "second_opinion"]
+
+
+def _ask_twice(
+    project_dir: str, first_sql: str, second_sql: str, extra: list[LLMResponse] | None = None
+) -> tuple[TestClient, ScriptedLLM, str]:
+    primary = ScriptedLLM(_answer(first_sql, "First."))
+    second_model = ScriptedLLM(_answer(second_sql, "Second.") + (extra or []))
+    client = TestClient(web_app.app)
+    client.__enter__()
+    client.post("/api/projects/load", json={"path": project_dir})
+    web_app._state.llm_client = cast(Any, primary)
+    web_app._state.second_opinion_client = cast(Any, second_model)
+    web_app._state.second_opinion_model = "second-model"
+    web_app._state.second_opinion_provider = "openai"
+    client.post("/api/chat", json={"message": "How many orders?", "session_id": "s1"})
+    body = client.post(
+        "/api/chat",
+        json={"message": "How many orders?", "session_id": "s1", "second_opinion": True},
+    ).text
+    return client, second_model, body
+
+
+def test_second_opinion_with_same_result_says_so(
+    isolated_web_state: None, project_dir: str
+) -> None:
+    client, _, body = _ask_twice(
+        project_dir, "SELECT COUNT(*) AS n FROM orders", "SELECT COUNT(*) AS orders FROM orders"
+    )
+    client.__exit__(None, None, None)
+    (comparison,) = _second_opinion_events(body)
+    assert comparison["same_result"] is True
+    assert comparison["second_sql"] == "SELECT COUNT(*) AS orders FROM orders"
+
+
+def test_second_opinion_differences_are_described_once(
+    isolated_web_state: None, project_dir: str
+) -> None:
+    described = LLMResponse(
+        content=[TextBlock(text="- The second query subtracts 1.")], stop_reason="end_turn"
+    )
+    client, second_model, body = _ask_twice(
+        project_dir,
+        "SELECT COUNT(*) AS n FROM orders",
+        "SELECT COUNT(*) - 1 AS n FROM orders",
+        extra=[described],
+    )
+    (comparison,) = _second_opinion_events(body)
+    assert comparison["same_result"] is False
+    request = {"session_id": "s1", "turn_id": comparison["turn_id"]}
+    first = client.post("/api/second-opinion/differences", json=request).text
+    again = client.post("/api/second-opinion/differences", json=request).text
+    conversation = client.get("/api/conversations/s1").json()
+    client.__exit__(None, None, None)
+
+    assert _events(first) == [("differences", {"text": "- The second query subtracts 1."})]
+    assert _events(again) == _events(first)  # saved, not asked again
+    prompt = second_model.seen[-1][0]["content"]
+    assert "SELECT COUNT(*) - 1 AS n FROM orders" in prompt and "1 rows x 1 columns" in prompt
+    saved = next(e for e in conversation["events"] if e["event"] == "second_opinion")
+    assert saved["data"]["differences"] == "- The second query subtracts 1."
+
+
+def test_asking_twice_hides_every_earlier_answer(
+    isolated_web_state: None, project_dir: str
+) -> None:
+    client, second_model, _ = _ask_twice(
+        project_dir,
+        "SELECT COUNT(*) AS n FROM orders",
+        "SELECT COUNT(*) AS n FROM orders",
+        extra=_answer("SELECT COUNT(*) AS m FROM orders", "Third."),
+    )
+    body = client.post(
+        "/api/chat",
+        json={"message": "How many orders?", "session_id": "s1", "second_opinion": True},
+    ).text
+    client.__exit__(None, None, None)
+    third_call = _texts(second_model.seen[2])
+    assert "First." not in third_call and "Second." not in third_call
+    # Still compared with the first answer.
+    (comparison,) = _second_opinion_events(body)
+    assert comparison["first_sql"] == "SELECT COUNT(*) AS n FROM orders"

@@ -16,6 +16,7 @@
   import ClarifyOptions from "./ClarifyOptions.svelte";
   import StarterOverview from "./StarterOverview.svelte";
   import RunDetails from "./RunDetails.svelte";
+  import SecondOpinionNote from "./SecondOpinionNote.svelte";
   import { tick } from "svelte";
 
   // The latest question, offered to the second-opinion model.
@@ -24,10 +25,11 @@
       ? settingsStore.llmConfig.second_opinion.model
       : "",
   );
+  // Empty after a second opinion: ask again from the first answer's turn only.
   let latestQuestion = $derived.by(() => {
     for (let i = chatStore.messages.length - 1; i >= 0; i--) {
       const m = chatStore.messages[i];
-      if (m.type === "user_message") return m.content;
+      if (m.type === "user_message") return m.model ? "" : m.content;
     }
     return "";
   });
@@ -309,6 +311,13 @@
         style="color: var(--orange); background: rgba(254,93,38,0.06); border-color: rgba(254,93,38,0.2); font-size: 0.85rem;">
         {event.error}
       </div>
+    {:else if event.type === "second_opinion"}
+      <SecondOpinionNote
+        index={idx}
+        turnId={event.turnId}
+        sameResult={event.sameResult}
+        differences={event.differences}
+      />
     {:else if event.type === "typing"}
       <div class="w-full mb-4 animate-fade-in">
         <div class="inline-flex px-4 py-3">

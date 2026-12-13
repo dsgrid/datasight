@@ -132,10 +132,20 @@ again with that model, as a new turn below the first answer, labeled
 
 The second model sees the conversation up to the question, including earlier
 clarifications, but not the answer it is a second opinion on, so it works
-the answer out on its own. Compare the two answers' queries and results
-yourself: they can differ because one is wrong, or because the question
-allows more than one reading. A model from a different provider is less
-likely to make the same mistakes.
+the answer out on its own. A model from a different provider is less likely
+to make the same mistakes.
+
+When the second answer is done, datasight reruns both answers' final queries
+and compares the results, ignoring column names, row order, units and
+rounding:
+
+- **Same result as the first answer** means both queries returned the same
+  data.
+- Otherwise, click **What's different?** for the second-opinion model to list
+  how the two queries and results differ: filters, time range, grouping,
+  units, rows only one has. It doesn't say which answer is right: answers can
+  differ because one is wrong, or because the question allows more than one
+  reading.
 
 ## Troubleshooting
 

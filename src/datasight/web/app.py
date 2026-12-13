@@ -71,6 +71,7 @@ from datasight.data_profile import (
     build_quality_overview,
     build_trend_overview,
 )
+from datasight.compare import compare_results
 from datasight.events import EventType
 from datasight.cost import build_cost_data, log_query_cost
 from datasight.exceptions import (
@@ -84,6 +85,7 @@ from datasight.llm import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     REASONING_BLOCK_TYPES,
     LLMClient,
+    TextBlock,
     ToolUseBlock,
     create_llm_client,
     drop_blocks,
@@ -1414,6 +1416,68 @@ def _truncate_session_at_turn(
     del messages[msg_cut:]
 
 
+def _final_sql(events: list[dict[str, Any]]) -> str | None:
+    """The last query in ``events`` that ran without error (maps excluded)."""
+    for evt in reversed(events):
+        data = evt.get("data") or {}
+        if (
+            evt.get("event") == EventType.TOOL_DONE
+            and data.get("tool") in ("run_sql", "visualize_data")
+            and data.get("sql")
+            and not data.get("error")
+        ):
+            return data["sql"]
+    return None
+
+
+def _first_answer_start(events: list[dict[str, Any]], turn_start: int) -> int | None:
+    """Where the first answer to the question re-asked at ``turn_start`` begins."""
+    question = events[turn_start]["data"]["text"]
+    start = None
+    for i in range(turn_start - 1, -1, -1):
+        evt = events[i]
+        if evt.get("event") == EventType.USER_MESSAGE:
+            if (evt.get("data") or {}).get("text") != question:
+                break
+            start = i
+    return start
+
+
+async def _compare_second_opinion(
+    state: AppState, events: list[dict[str, Any]], turn_start: int, turn_id: str
+) -> dict[str, Any] | None:
+    """Compare a second opinion's final query result with the first answer's.
+
+    Returns None when either answer has no query result to compare.
+    """
+    first_start = _first_answer_start(events, turn_start)
+    if first_start is None or state.sql_runner is None:
+        return None
+    first_end = next(
+        i
+        for i in range(first_start + 1, turn_start + 1)
+        if events[i].get("event") == EventType.USER_MESSAGE
+    )
+    first_sql = _final_sql(events[first_start:first_end])
+    second_sql = _final_sql(events[turn_start:])
+    if not first_sql or not second_sql:
+        return None
+    try:
+        first = await state.sql_runner.run_sql(first_sql)
+        second = await state.sql_runner.run_sql(second_sql)
+    except Exception:
+        logger.exception("Could not rerun the queries to compare a second opinion")
+        return None
+    # Either result may have extra columns.
+    same = compare_results(second, first)[0] or compare_results(first, second)[0]
+    return {
+        "turn_id": turn_id,
+        "first_sql": first_sql,
+        "second_sql": second_sql,
+        "same_result": same,
+    }
+
+
 _SECOND_OPINION_PROMPT = (
     "\n\n## Second opinion\n"
     "The user is asking you this question again to compare your answer with "
@@ -1472,9 +1536,11 @@ async def generate_chat_response(  # noqa: C901
         if not starts:
             msg = "There is no question to ask another model."
             raise ConfigurationError(msg)
-        # Re-ask the latest question; hide its first answer from the model.
+        # Re-ask the latest question; hide every answer to it from the model.
+        message = messages[starts[-1]]["content"]
+        while len(starts) > 1 and messages[starts[-2]]["content"] == message:
+            starts.pop()
         hide_start, hide_end = starts[-1], len(messages)
-        message = messages[hide_start]["content"]
 
         def trim(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return state.trim_messages(history[:hide_start] + history[hide_end:])
@@ -1484,6 +1550,7 @@ async def generate_chat_response(  # noqa: C901
     tool_provenance: list[dict[str, Any]] = []
 
     evt_log = evt_log_pre
+    turn_start = len(evt_log)
     evt_log.append(
         {
             "event": EventType.USER_MESSAGE,
@@ -1773,6 +1840,13 @@ async def generate_chat_response(  # noqa: C901
     evt_log.append({"event": EventType.PROVENANCE, "data": provenance})
     await state.save_session(session_id)
     yield f"event: {EventType.PROVENANCE}\ndata: {json.dumps(provenance)}\n\n"
+
+    if second_opinion:
+        comparison = await _compare_second_opinion(state, evt_log, turn_start, turn_id)
+        if comparison is not None:
+            evt_log.append({"event": EventType.SECOND_OPINION, "data": comparison})
+            await state.save_session(session_id)
+            yield f"event: {EventType.SECOND_OPINION}\ndata: {json.dumps(comparison)}\n\n"
 
     # Cache complete first-turn answers
     if is_first_turn and turn_end.reason == "end_turn":
@@ -4807,12 +4881,7 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
         )
 
     # Conversation ids are unique per project; ephemeral sessions are per user.
-    lock_key = (
-        ("project", state.project_dir, session_id)
-        if state.conversations
-        else ("user", state.user, session_id)
-    )
-    session_lock = _session_locks.setdefault(lock_key, asyncio.Lock())
+    session_lock = _session_lock(state, session_id)
 
     async def locked_generator() -> AsyncGenerator[str, None]:
         async with session_lock:
@@ -4832,6 +4901,150 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
                 yield "event: done\ndata: {}\n\n"
 
     return _throttled_stream(state, locked_generator)
+
+
+def _session_lock(state: AppState, session_id: str) -> asyncio.Lock:
+    # Conversation ids are unique per project; ephemeral sessions are per user.
+    lock_key = (
+        ("project", state.project_dir, session_id)
+        if state.conversations
+        else ("user", state.user, session_id)
+    )
+    return _session_locks.setdefault(lock_key, asyncio.Lock())
+
+
+DIFFERENCES_PROMPT = """\
+Two models answered the same question about a database, each with its own \
+SQL query. Explain why their results differ.
+
+List only differences that change the numbers: which rows each query \
+includes (filters, codes or categories in one list but not the other, time \
+range, joins that drop or duplicate rows), how it aggregates, and units. Be \
+specific: name the codes, tables and values involved, and say roughly how \
+much each difference moves the result when you can tell. Put the biggest \
+difference first. Do not mention differences that leave the numbers \
+unchanged, such as query structure, column names, extra columns or row \
+order. Do not say which answer is right.
+
+If the results differ only in presentation, say so in one sentence. \
+Otherwise answer with at most 5 short Markdown bullets."""
+
+_DIFFERENCES_SAMPLE_ROWS = 20
+
+
+def _result_sample(df: pd.DataFrame) -> str:
+    shown = min(len(df), _DIFFERENCES_SAMPLE_ROWS)
+    csv = df.head(_DIFFERENCES_SAMPLE_ROWS).to_csv(index=False)
+    return f"{len(df)} rows x {df.shape[1]} columns (first {shown} shown):\n{csv}"
+
+
+async def _describe_differences(state: AppState, session_id: str, turn_id: str) -> str:
+    """Have the second-opinion model describe how a second opinion differs."""
+    if state.conversations is None:
+        msg = "Comparing answers needs a saved conversation."
+        raise ConfigurationError(msg)
+    client = state.second_opinion_client
+    if client is None or state.sql_runner is None:
+        msg = "No second-opinion model configured. Open Settings to choose one."
+        raise ConfigurationError(msg)
+    conv = await asyncio.to_thread(state.conversations.get, session_id)
+    evt = next(
+        (
+            e
+            for e in conv["events"]
+            if e.get("event") == EventType.SECOND_OPINION
+            and (e.get("data") or {}).get("turn_id") == turn_id
+        ),
+        None,
+    )
+    if evt is None:
+        msg = "That second opinion has no query results to compare."
+        raise ConfigurationError(msg)
+    data = evt["data"]
+    if data.get("differences"):
+        return data["differences"]
+    question = next(
+        e["data"]["text"]
+        for e in conv["events"]
+        if e.get("event") == EventType.USER_MESSAGE and e["data"].get("turn_id") == turn_id
+    )
+    first = await state.sql_runner.run_sql(data["first_sql"])
+    second = await state.sql_runner.run_sql(data["second_sql"])
+    prompt = (
+        f"Question: {question}\n\n"
+        f"First answer's SQL:\n{data['first_sql'].strip()}\n\n"
+        f"First answer's result: {_result_sample(first)}\n"
+        f"Second answer's SQL:\n{data['second_sql'].strip()}\n\n"
+        f"Second answer's result: {_result_sample(second)}"
+    )
+    model, provider = state.second_opinion_model, state.second_opinion_provider
+    response = await client.create_message(
+        model=model,
+        system=DIFFERENCES_PROMPT,
+        messages=[{"role": "user", "content": prompt}],
+        tools=[],
+        # Room for thinking: current models may think by default.
+        max_tokens=4096,
+    )
+    usage = response.usage
+    tokens: dict[str, Any] = {
+        "cache_creation_input_tokens": usage.cache_creation_input_tokens,
+        "cache_read_input_tokens": usage.cache_read_input_tokens,
+        "provider": provider,
+    }
+    log_query_cost(model, 1, usage.input_tokens, usage.output_tokens, **tokens)
+    if state.query_logger:
+        cost = build_cost_data(model, 1, usage.input_tokens, usage.output_tokens, **tokens)
+        await asyncio.to_thread(
+            state.query_logger.log_cost,
+            session_id=session_id,
+            user_question=question,
+            api_calls=1,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cache_creation_input_tokens=usage.cache_creation_input_tokens,
+            cache_read_input_tokens=usage.cache_read_input_tokens,
+            estimated_cost=cost.get("estimated_cost"),
+            turn_id=turn_id,
+        )
+    text = "".join(b.text for b in response.content if isinstance(b, TextBlock)).strip()
+    data["differences"] = text
+    await state.save_session(session_id)
+    return text
+
+
+@app.post("/api/second-opinion/differences")
+async def second_opinion_differences(request: Request, state: AppState = Depends(get_state)):
+    """Describe how a second opinion differs from the first answer, as one SSE event.
+
+    Request body: session_id, turn_id (the second opinion's turn).
+    """
+    body = await request.json()
+    session_id = body.get("session_id", "default")
+    turn_id = str(body.get("turn_id") or "")
+    try:
+        validate_session_id(session_id)
+    except InvalidSessionIdError:
+        raise HTTPException(status_code=400, detail="Invalid session ID") from None
+    owner = (
+        await asyncio.to_thread(state.conversations.owner_of, session_id)
+        if state.conversations
+        else None
+    )
+    if owner not in (None, state.user):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    async def events() -> AsyncGenerator[str, None]:
+        async with _session_lock(state, session_id):
+            try:
+                text = await _describe_differences(state, session_id, turn_id)
+            except Exception as exc:
+                logger.exception("Describing second-opinion differences failed")
+                yield f"event: {EventType.ERROR}\ndata: {json.dumps({'error': str(exc)})}\n\n"
+                return
+            yield f"event: differences\ndata: {json.dumps({'text': text})}\n\n"
+
+    return _throttled_stream(state, events)
 
 
 _turn_limiter = TurnLimiter()

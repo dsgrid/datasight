@@ -138,3 +138,23 @@ describe("replayFromEdit", () => {
     expect(requests[0].body).not.toHaveProperty("truncate_before_turn");
   });
 });
+
+describe("describeDifferences", () => {
+  it("returns the text after a queued event, and throws on errors", async () => {
+    const { fetchStub, requests } = makeFetchStub([
+      {
+        events: [
+          { event: "queued", data: { position: 1 } },
+          { event: "differences", data: { text: "- Top 10 vs top 15." } },
+        ],
+      },
+      { events: [{ event: "error", data: { error: "boom" } }] },
+    ]);
+    vi.stubGlobal("fetch", fetchStub);
+    const { describeDifferences } = await import("$lib/api/chat");
+
+    await expect(describeDifferences("t1")).resolves.toBe("- Top 10 vs top 15.");
+    expect(requests[0].body.turn_id).toBe("t1");
+    await expect(describeDifferences("t1")).rejects.toThrow("boom");
+  });
+});
