@@ -380,6 +380,10 @@ class AppState:
         self.system_prompt: str = ""
         self.model: str = "claude-haiku-5-5"
         self.llm_provider: str = "anthropic"
+        # Verification model for "Ask another model"; None when not configured.
+        self.verify_llm_client: LLMClient | None = None
+        self.verify_model: str = ""
+        self.verify_provider: str = ""
         self.db: ProjectDB | None = None
         # The user's stores, so every read and write is scoped to self.user.
         self._user_stores: dict[str, _UserStores] = {}
@@ -441,6 +445,9 @@ class AppState:
         self.llm_client = None
         self.model = ""
         self.llm_provider = ""
+        self.verify_llm_client = None
+        self.verify_model = ""
+        self.verify_provider = ""
         # Don't close: a chat turn may still be saving through it in a thread.
         # The connection closes when the last reference goes away.
         self.db = None
@@ -683,6 +690,29 @@ def init_llm_client(state: AppState, settings: Settings | None = None) -> None:
         state.llm_client = None
         state.model = ""
         state.llm_provider = ""
+
+
+def init_verify_llm_client(state: AppState, settings: Settings | None = None) -> None:
+    """Initialize the verification model's client from ``settings`` (default: the environment)."""
+    settings = settings or Settings.from_env()
+    state.verify_llm_client = None
+    state.verify_model = ""
+    state.verify_provider = ""
+    verify = settings.verify_llm
+    if verify is None:
+        return
+    try:
+        state.verify_llm_client = create_llm_client(
+            provider=verify.provider,
+            api_key=verify.api_key,
+            base_url=verify.base_url,
+            timeout=verify.timeout,
+            model=verify.model,
+        )
+        state.verify_model = verify.model
+        state.verify_provider = verify.provider
+    except (LLMError, ConfigurationError) as e:
+        logger.warning(f"Failed to initialize the verification LLM client: {e}")
 
 
 async def _build_project_health(state: AppState) -> dict[str, Any]:  # noqa: C901
@@ -980,6 +1010,9 @@ _SHARED_PROJECT_FIELDS = (
     "llm_client",
     "model",
     "llm_provider",
+    "verify_llm_client",
+    "verify_model",
+    "verify_provider",
     "sql_dialect",
     "sql_runner",
     "project_dir",
@@ -1028,6 +1061,7 @@ async def _load_project_resources(project_dir: str, state: AppState) -> None:  #
 
     # Reinitialize LLM client
     init_llm_client(state, settings)
+    init_verify_llm_client(state, settings)
     if state.llm_client is None:
         msg = "Failed to initialize LLM client. Check API key and provider settings."
         raise ProjectError(msg)
@@ -1380,15 +1414,39 @@ def _truncate_session_at_turn(
     del messages[msg_cut:]
 
 
+_SECOND_OPINION_PROMPT = (
+    "\n\n## Second opinion\n"
+    "The user is asking you this question again to compare your answer with "
+    "another model's. Do not ask a clarifying question: answer the most "
+    "reasonable reading of the question, and say which reading you chose."
+)
+
+
 async def generate_chat_response(  # noqa: C901
     message: str,
     session_id: str,
     state: AppState,
     request: Request | None = None,
     truncate_before_turn: int | None = None,
+    second_opinion: bool = False,
 ) -> AsyncIterator[str]:
-    """Generate SSE events for a chat message."""
-    if state.llm_client is None:
+    """Generate SSE events for a chat message.
+
+    With ``second_opinion``, the verification model answers the latest
+    question again, as a new turn. It sees the conversation before that
+    question but not the answer it is a second opinion on.
+    """
+    llm_client, model, provider = state.llm_client, state.model, state.llm_provider
+    if second_opinion:
+        llm_client, model, provider = (
+            state.verify_llm_client,
+            state.verify_model,
+            state.verify_provider,
+        )
+        if llm_client is None:
+            msg = "No verification model configured. Open Settings to choose one."
+            raise ConfigurationError(msg)
+    if llm_client is None:
         msg = "LLM not configured. Open Settings to add your API key."
         raise ConfigurationError(msg)
 
@@ -1404,13 +1462,37 @@ async def generate_chat_response(  # noqa: C901
         _truncate_session_at_turn(messages, evt_log_pre, truncate_before_turn)
         if conv and truncate_before_turn == 0:
             conv["title"] = "Untitled"
+    trim = state.trim_messages
+    if second_opinion:
+        starts = [
+            i
+            for i, m in enumerate(messages)
+            if m.get("role") == "user" and isinstance(m.get("content"), str)
+        ]
+        if not starts:
+            msg = "There is no question to ask another model."
+            raise ConfigurationError(msg)
+        # Re-ask the latest question; hide its first answer from the model.
+        hide_start, hide_end = starts[-1], len(messages)
+        message = messages[hide_start]["content"]
+
+        def trim(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return state.trim_messages(history[:hide_start] + history[hide_end:])
+
     messages.append({"role": "user", "content": message})
     turn_id = str(uuid.uuid4())
     tool_provenance: list[dict[str, Any]] = []
 
     evt_log = evt_log_pre
     evt_log.append(
-        {"event": EventType.USER_MESSAGE, "data": {"text": message, "turn_id": turn_id}}
+        {
+            "event": EventType.USER_MESSAGE,
+            "data": {
+                "text": message,
+                "turn_id": turn_id,
+                **({"model": model} if second_opinion else {}),
+            },
+        }
     )
 
     if conv and conv["title"] == "Untitled":
@@ -1461,22 +1543,22 @@ async def generate_chat_response(  # noqa: C901
 
     async def log_turn_cost(usage: Any, api_calls: int) -> dict[str, Any]:
         log_query_cost(
-            state.model,
+            model,
             api_calls,
             usage.input_tokens,
             usage.output_tokens,
             cache_creation_input_tokens=usage.cache_creation_input_tokens,
             cache_read_input_tokens=usage.cache_read_input_tokens,
-            provider=state.llm_provider,
+            provider=provider,
         )
         cost_data = build_cost_data(
-            state.model,
+            model,
             api_calls,
             usage.input_tokens,
             usage.output_tokens,
             cache_creation_input_tokens=usage.cache_creation_input_tokens,
             cache_read_input_tokens=usage.cache_read_input_tokens,
-            provider=state.llm_provider,
+            provider=provider,
         )
         if state.query_logger:
             await asyncio.to_thread(
@@ -1504,15 +1586,15 @@ async def generate_chat_response(  # noqa: C901
             logger.exception("Failed to log the cost of an unfinished turn")
 
     turn = run_agent_turn(
-        llm_client=state.llm_client,
-        model=state.model,
-        system_prompt=state.system_prompt,
+        llm_client=llm_client,
+        model=model,
+        system_prompt=state.system_prompt + (_SECOND_OPINION_PROMPT if second_opinion else ""),
         messages=messages,
         tools=WEB_TOOLS,
         max_tokens=state.max_output_tokens,
         max_cost_usd=state.max_cost_usd_per_turn,
-        provider=state.llm_provider,
-        trim=state.trim_messages,
+        provider=provider,
+        trim=trim,
     )
     try:
         async for event in turn:
@@ -1624,7 +1706,7 @@ async def generate_chat_response(  # noqa: C901
                             _build_tool_provenance(
                                 turn_id=turn_id,
                                 question=message,
-                                model=state.model,
+                                model=model,
                                 dialect=state.sql_dialect,
                                 project_dir=state.project_dir or "",
                                 tool_call_id=block.id,
@@ -1677,7 +1759,7 @@ async def generate_chat_response(  # noqa: C901
     provenance = _build_turn_provenance(
         turn_id=turn_id,
         question=message,
-        model=state.model,
+        model=model,
         dialect=state.sql_dialect,
         project_dir=state.project_dir or "",
         tools=tool_provenance,
@@ -4391,6 +4473,7 @@ async def get_llm_settings(state: AppState = Depends(get_state)):
             "connected": connected,
             "env_keys": {},
             "env_models": {},
+            "verification": _verification_info(llm_state),
         }
     provider = os.environ.get("LLM_PROVIDER", "anthropic")
 
@@ -4421,6 +4504,16 @@ async def get_llm_settings(state: AppState = Depends(get_state)):
             "ollama": os.environ.get("OLLAMA_MODEL", ""),
             "openai": os.environ.get("OPENAI_MODEL", ""),
         },
+        "verification": _verification_info(state),
+    }
+
+
+def _verification_info(state: AppState) -> dict[str, Any]:
+    """The verification model as the settings UI shows it."""
+    return {
+        "enabled": state.verify_llm_client is not None,
+        "provider": state.verify_provider,
+        "model": state.verify_model,
     }
 
 
@@ -4459,26 +4552,9 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
     async with state.state_lock:
         # Set environment variables for the chosen provider
         os.environ["LLM_PROVIDER"] = provider
-
-        if provider == "anthropic":
-            if api_key:
-                os.environ["ANTHROPIC_API_KEY"] = api_key
-            if model:
-                os.environ["ANTHROPIC_MODEL"] = model
-            if base_url:
-                os.environ["ANTHROPIC_BASE_URL"] = base_url
-        elif provider == "ollama":
-            if model:
-                os.environ["OLLAMA_MODEL"] = model
-            if base_url:
-                os.environ["OLLAMA_BASE_URL"] = base_url
-        elif provider == "openai":
-            if api_key:
-                os.environ["OPENAI_API_KEY"] = api_key
-            if model:
-                os.environ["OPENAI_MODEL"] = model
-            if base_url:
-                os.environ["OPENAI_BASE_URL"] = base_url
+        _set_provider_env(provider, api_key=api_key, base_url=base_url)
+        if model:
+            os.environ[f"{provider.upper()}_MODEL"] = model
 
         # Reinitialize LLM client
         init_llm_client(state)
@@ -4493,21 +4569,12 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
     # Validate the connection with a lightweight test request
     error_msg = ""
     if connected and state.llm_client is not None:
-        try:
-            await state.llm_client.create_message(
-                model=state.model,
-                # The Responses API's minimum. Thinking models may stop at the
-                # limit without answering, which still proves the connection.
-                max_tokens=16,
-                system="Reply with OK.",
-                messages=[{"role": "user", "content": "ping"}],
-                tools=[],
-            )
-            logger.info(f"LLM configured: provider={provider}, model={state.model}")
-        except Exception as e:
-            error_msg = str(e)
-            logger.warning(f"LLM validation failed for provider={provider}: {e}")
+        error_msg = await _ping_llm(state.llm_client, state.model)
+        if error_msg:
+            logger.warning(f"LLM validation failed for provider={provider}: {error_msg}")
             connected = False
+        else:
+            logger.info(f"LLM configured: provider={provider}, model={state.model}")
     else:
         logger.warning(f"LLM configuration failed for provider={provider}")
 
@@ -4529,6 +4596,82 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
             "openai": os.environ.get("OPENAI_MODEL", ""),
         },
     }
+
+
+def _set_provider_env(provider: str, *, api_key: str = "", base_url: str = "") -> None:
+    """Store a provider's API key and base URL in the environment (local mode only)."""
+    if api_key and provider in ("anthropic", "openai"):
+        os.environ[f"{provider.upper()}_API_KEY"] = api_key
+    if base_url:
+        os.environ[f"{provider.upper()}_BASE_URL"] = base_url
+
+
+async def _ping_llm(client: LLMClient, model: str) -> str:
+    """Send a tiny request; return the error message, or "" if it worked."""
+    try:
+        await client.create_message(
+            model=model,
+            # The Responses API's minimum. Thinking models may stop at the
+            # limit without answering, which still proves the connection.
+            max_tokens=16,
+            system="Reply with OK.",
+            messages=[{"role": "user", "content": "ping"}],
+            tools=[],
+        )
+    except Exception as e:
+        return str(e)
+    return ""
+
+
+@app.post("/api/settings/verify-llm")
+async def update_verify_llm_settings(request: Request, state: AppState = Depends(get_state)):
+    """Configure or turn off the verification model.
+
+    Request body:
+        enabled: false turns the verification model off.
+        provider: "anthropic" | "ollama" | "openai"
+        model: model name (default: the provider's configured model)
+        api_key, base_url: optional; shared with the primary model's provider settings
+    """
+    body = await request.json()
+    if body.get("enabled") is False:
+        async with state.state_lock:
+            os.environ.pop("VERIFY_LLM_PROVIDER", None)
+            os.environ.pop("VERIFY_MODEL", None)
+            init_verify_llm_client(state)
+        return {**_verification_info(state), "connected": False, "error": ""}
+
+    provider = body.get("provider", "anthropic")
+    if not isinstance(provider, str) or provider not in SUPPORTED_PROVIDERS:
+        valid = ", ".join(sorted(SUPPORTED_PROVIDERS))
+        raise HTTPException(
+            status_code=400, detail=f"Unknown LLM provider {provider!r}. Choose one of: {valid}."
+        )
+    model = str(body.get("model") or "").strip()
+    async with state.state_lock:
+        os.environ["VERIFY_LLM_PROVIDER"] = provider
+        if model:
+            os.environ["VERIFY_MODEL"] = model
+        else:
+            os.environ.pop("VERIFY_MODEL", None)
+        _set_provider_env(
+            provider, api_key=body.get("api_key") or "", base_url=body.get("base_url") or ""
+        )
+        try:
+            init_verify_llm_client(state)
+        except ConfigurationError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+    error_msg = "Failed to create the client. Check the API key and settings."
+    if state.verify_llm_client is not None:
+        error_msg = await _ping_llm(state.verify_llm_client, state.verify_model)
+    if error_msg:
+        logger.warning(f"Verification LLM validation failed for provider={provider}: {error_msg}")
+    else:
+        logger.info(
+            f"Verification LLM configured: provider={provider}, model={state.verify_model}"
+        )
+    return {**_verification_info(state), "connected": not error_msg, "error": error_msg}
 
 
 @app.post("/api/sql-confirm/{request_id}")
@@ -4620,6 +4763,7 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
     body = await request.json()
     message = body.get("message", "").strip()
     session_id = body.get("session_id", "default")
+    second_opinion = body.get("second_opinion") is True
     truncate_raw = body.get("truncate_before_turn")
     truncate_before_turn: int | None = None
     if truncate_raw is not None:
@@ -4677,6 +4821,7 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
                     state,
                     request=request,
                     truncate_before_turn=truncate_before_turn,
+                    second_opinion=second_opinion,
                 ):
                     yield event
             except Exception as exc:

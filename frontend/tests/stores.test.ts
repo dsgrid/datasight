@@ -369,6 +369,18 @@ describe("queriesStore", () => {
 });
 
 describe("conversation replay", () => {
+  it("keeps the model on second-opinion questions", async () => {
+    const { replayConversationEvents } = await import("$lib/utils/conversation");
+    const replay = replayConversationEvents([
+      { event: "user_message", data: { text: "Top wind states?" } },
+      { event: "user_message", data: { text: "Top wind states?", model: "gpt-4o" } },
+    ]);
+    expect(replay.messages).toEqual([
+      { type: "user_message", content: "Top wind states?" },
+      { type: "user_message", content: "Top wind states?", model: "gpt-4o" },
+    ]);
+  });
+
   it("hydrates chat messages and query history from persisted events", async () => {
     const { replayConversationEvents } = await import("$lib/utils/conversation");
 

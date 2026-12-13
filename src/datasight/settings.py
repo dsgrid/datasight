@@ -8,7 +8,7 @@ with support for environment variables and .env files.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Literal, cast
@@ -86,6 +86,9 @@ _PROJECT_ENV_VARS = [
     "OPENAI_API_KEY",
     "OPENAI_MODEL",
     "OPENAI_BASE_URL",
+    # Verification LLM ("Ask another model")
+    "VERIFY_LLM_PROVIDER",
+    "VERIFY_MODEL",
     # App settings
     "PORT",
     "LOG_QUERIES",
@@ -249,6 +252,29 @@ class LLMSettings:
                 return self.anthropic_base_url
 
 
+def verify_llm_settings(llm: LLMSettings, env: Mapping[str, str]) -> LLMSettings | None:
+    """The verification LLM: ``llm`` with VERIFY_LLM_PROVIDER / VERIFY_MODEL applied.
+
+    API keys and base URLs are shared with the primary model's per-provider
+    settings. Returns None when neither variable is set.
+    """
+    from datasight.llm import SUPPORTED_PROVIDERS
+
+    provider = env.get("VERIFY_LLM_PROVIDER", "").strip()
+    model = env.get("VERIFY_MODEL", "").strip()
+    if not provider and not model:
+        return None
+    provider = provider or llm.provider
+    if provider not in SUPPORTED_PROVIDERS:
+        valid = ", ".join(sorted(SUPPORTED_PROVIDERS))
+        msg = f"Invalid VERIFY_LLM_PROVIDER: {provider!r}. Valid providers: {valid}"
+        raise ConfigurationError(msg)
+    verify = replace(llm, provider=cast("LLMProvider", provider))
+    if model:
+        setattr(verify, f"{provider}_model", model)
+    return verify
+
+
 @dataclass
 class DatabaseSettings:
     """Settings for database connections."""
@@ -308,6 +334,8 @@ class Settings:
     llm: LLMSettings = field(default_factory=LLMSettings)
     database: DatabaseSettings = field(default_factory=DatabaseSettings)
     app: AppSettings = field(default_factory=AppSettings)
+    # Second model the web UI can re-ask a question with; None when not configured.
+    verify_llm: LLMSettings | None = None
 
     @classmethod
     def from_env(cls, env_path: str | Path | None = None, *, override: bool = False) -> Settings:
@@ -372,19 +400,21 @@ class Settings:
                 msg = f"Invalid DB_MODE: {db_mode_raw!r}. Valid modes: {valid_modes}"
                 raise ConfigurationError(msg)
 
+        llm = LLMSettings(
+            provider=llm_provider,
+            anthropic_api_key=env.get("ANTHROPIC_API_KEY", ""),
+            anthropic_model=env.get("ANTHROPIC_MODEL", "claude-haiku-5-5"),
+            anthropic_base_url=env.get("ANTHROPIC_BASE_URL"),
+            ollama_base_url=env.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
+            ollama_model=env.get("OLLAMA_MODEL", "qwen2.5:7b"),
+            openai_api_key=env.get("OPENAI_API_KEY", ""),
+            openai_model=env.get("OPENAI_MODEL", "gpt-6-luna"),
+            openai_base_url=env.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            timeout=_safe_float(env.get("LLM_TIMEOUT", ""), 120.0),
+        )
         return cls(
-            llm=LLMSettings(
-                provider=llm_provider,
-                anthropic_api_key=env.get("ANTHROPIC_API_KEY", ""),
-                anthropic_model=env.get("ANTHROPIC_MODEL", "claude-haiku-5-5"),
-                anthropic_base_url=env.get("ANTHROPIC_BASE_URL"),
-                ollama_base_url=env.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
-                ollama_model=env.get("OLLAMA_MODEL", "qwen2.5:7b"),
-                openai_api_key=env.get("OPENAI_API_KEY", ""),
-                openai_model=env.get("OPENAI_MODEL", "gpt-6-luna"),
-                openai_base_url=env.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-                timeout=_safe_float(env.get("LLM_TIMEOUT", ""), 120.0),
-            ),
+            llm=llm,
+            verify_llm=verify_llm_settings(llm, env),
             database=DatabaseSettings(
                 mode=db_mode,
                 path=env.get("DB_PATH", "database.duckdb"),

@@ -320,6 +320,8 @@ export interface SendMessageOptions {
    *  running this prompt. Used by the edit-and-replay flow so the first call
    *  truncates atomically with the new prompt. */
   truncateBeforeTurn?: number;
+  /** Re-ask the latest question of the verification model (named here for display). */
+  secondOpinionModel?: string;
 }
 
 /**
@@ -332,7 +334,11 @@ export async function sendMessage(
   if (dashboardStore.currentView !== "chat") {
     dashboardStore.currentView = "chat";
   }
-  chatStore.pushMessage({ type: "user_message", content: text });
+  chatStore.pushMessage(
+    options.secondOpinionModel
+      ? { type: "user_message", content: text, model: options.secondOpinionModel }
+      : { type: "user_message", content: text },
+  );
   chatStore.isStreaming = true;
   chatStore.currentAssistantText = "";
 
@@ -348,6 +354,9 @@ export async function sendMessage(
   };
   if (options.truncateBeforeTurn !== undefined) {
     body.truncate_before_turn = options.truncateBeforeTurn;
+  }
+  if (options.secondOpinionModel) {
+    body.second_opinion = true;
   }
 
   try {
@@ -456,7 +465,7 @@ export async function respondSqlConfirm(
 export async function replayFromEdit(
   truncateBeforeTurn: number,
   editedPrompt: string,
-  subsequentPrompts: string[],
+  subsequentPrompts: (string | { content: string; model?: string })[],
 ): Promise<void> {
   // Hold isReplaying for the whole sequence so user input, summarize, and
   // further edits can't interleave between turns while sendMessage briefly
@@ -466,7 +475,9 @@ export async function replayFromEdit(
     await sendMessage(editedPrompt, { truncateBeforeTurn });
     if (replayShouldStop()) return;
     for (const prompt of subsequentPrompts) {
-      await sendMessage(prompt);
+      // A second opinion is re-asked of the verification model again.
+      if (typeof prompt === "string") await sendMessage(prompt);
+      else await sendMessage(prompt.content, { secondOpinionModel: prompt.model });
       if (replayShouldStop()) return;
     }
   } finally {

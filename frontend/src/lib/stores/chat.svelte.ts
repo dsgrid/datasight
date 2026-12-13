@@ -64,7 +64,8 @@ export interface ProvenanceData {
 }
 
 export type ChatEvent =
-  | { type: "user_message"; content: string }
+  /** ``model`` marks a second opinion: the question re-asked of that model. */
+  | { type: "user_message"; content: string; model?: string }
   | { type: "assistant_message"; content: string }
   | { type: "tool_start"; tool: string; sql?: string; plotlySpec?: unknown }
   | {

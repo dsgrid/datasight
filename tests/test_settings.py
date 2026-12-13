@@ -214,3 +214,36 @@ class TestSettingsFromEnv:
         """Ensure clean env for each test."""
         for var in _PROJECT_ENV_VARS:
             monkeypatch.delenv(var, raising=False)
+
+
+class TestVerifyLlmSettings:
+    """The verification model the web UI can ask for a second opinion."""
+
+    def test_off_by_default(self):
+        assert Settings.from_mapping({}).verify_llm is None
+
+    def test_model_only_uses_primary_provider_and_keys(self):
+        settings = Settings.from_mapping(
+            {
+                "ANTHROPIC_API_KEY": "key",
+                "ANTHROPIC_MODEL": "primary",
+                "VERIFY_MODEL": "verifier",
+            }
+        )
+        verify = settings.verify_llm
+        assert verify is not None
+        assert (verify.provider, verify.model, verify.api_key) == ("anthropic", "verifier", "key")
+        assert settings.llm.model == "primary"
+
+    def test_other_provider_uses_its_configured_model(self):
+        settings = Settings.from_mapping(
+            {"OPENAI_API_KEY": "okey", "OPENAI_MODEL": "gpt-x", "VERIFY_LLM_PROVIDER": "openai"}
+        )
+        verify = settings.verify_llm
+        assert verify is not None
+        assert (verify.provider, verify.model, verify.api_key) == ("openai", "gpt-x", "okey")
+        assert settings.llm.provider == "anthropic"
+
+    def test_invalid_provider(self):
+        with pytest.raises(ConfigurationError, match="VERIFY_LLM_PROVIDER"):
+            Settings.from_mapping({"VERIFY_LLM_PROVIDER": "nope"})

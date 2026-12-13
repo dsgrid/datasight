@@ -80,6 +80,7 @@ def test_hosted_static_page_needs_no_header(hosted):
         ("POST", "/api/projects/validate"),
         ("DELETE", "/api/projects/recent/tmp/x"),
         ("POST", "/api/settings/llm"),
+        ("POST", "/api/settings/verify-llm"),
         ("POST", "/api/tidy/apply"),
         ("GET", "/api/tidy/detect"),
         ("POST", "/api/measures/editor/upsert"),

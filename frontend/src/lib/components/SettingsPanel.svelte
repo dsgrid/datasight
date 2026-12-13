@@ -14,6 +14,7 @@
   let { open, onClose }: Props = $props();
 
   let healthData = $state<Record<string, unknown> | null>(null);
+  let verification = $derived(settingsStore.llmConfig?.verification);
   let healthError = $state("");
 
   async function toggleSetting(
@@ -242,6 +243,27 @@
         </div>
         {#if !sessionStore.hosted}
           <LlmConfigForm compact />
+        {/if}
+      </div>
+
+      <!-- Verification model -->
+      <div class="space-y-3">
+        <div class="flex items-center gap-2">
+          <h3 class="text-sm font-semibold text-text-primary">Verification Model</h3>
+          <span
+            class="text-xs px-2 py-0.5 rounded-full font-medium
+              {verification?.enabled ? 'bg-teal/10 text-teal' : 'bg-surface-alt text-text-secondary'}"
+          >
+            {verification?.enabled ? verification.model : "Off"}
+          </span>
+        </div>
+        <p class="text-xs text-text-secondary">
+          A second model you can ask the latest question again, to compare answers.
+          It doesn't see the first answer. A different provider is less likely to
+          make the same mistakes.
+        </p>
+        {#if !sessionStore.hosted}
+          <LlmConfigForm compact target="verify" />
         {/if}
       </div>
 

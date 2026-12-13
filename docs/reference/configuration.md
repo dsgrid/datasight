@@ -69,6 +69,20 @@ For help picking a provider, see [Choosing an LLM](../use/concepts/choosing-an-l
 | `OLLAMA_MODEL` | `qwen2.5:7b` | Ollama model name (must support tool calling). `qwen2.5:7b` is the safest cross-platform default (~2 GB resident, fits on 16 GB Macs). For Apple Silicon with 48 GB+ unified memory, `qwen3.6:35b-a3b-coding-mxfp8` gives richer answers at comparable decode speed. See [Choosing an AI provider](../use/concepts/choosing-an-llm.md#apple-silicon-mlx-native-models). |
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Ollama API endpoint |
 
+### Verification model (optional)
+
+A second model the web UI can ask the latest question again, to compare
+answers. See [Ask another model](../use/how-to/ask-in-web-ui.md#ask-another-model).
+It uses the API key and base URL configured above for its provider.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `VERIFY_LLM_PROVIDER` | primary provider | `anthropic`, `openai` or `ollama` |
+| `VERIFY_MODEL` | that provider's configured model | Model name |
+
+Setting either variable turns the verification model on. You can also set it
+under **Settings → Verification Model** in the web UI.
+
 ### Database settings
 
 | Variable | Default | Description |

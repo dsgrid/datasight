@@ -144,7 +144,10 @@ export function replayConversationEvents(events: unknown[]): ConversationReplay 
 
     if (type === "user_message") {
       const content = stringValue(payload.text ?? payload.content);
-      messages.push({ type: "user_message", content });
+      const model = stringValue(payload.model);
+      messages.push(
+        model ? { type: "user_message", content, model } : { type: "user_message", content },
+      );
     } else if (type === "assistant_message") {
       const content = stringValue(payload.text ?? payload.content);
       messages.push({ type: "assistant_message", content });

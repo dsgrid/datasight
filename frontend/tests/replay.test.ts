@@ -72,6 +72,26 @@ describe("replayFromEdit", () => {
     expect(requests[2].body.truncate_before_turn).toBeUndefined();
   });
 
+  it("replays a second opinion as a second opinion", async () => {
+    const okResponse = {
+      events: [
+        { event: "token", data: { text: "ok" } },
+        { event: "done", data: {} },
+      ],
+    };
+    const { fetchStub, requests } = makeFetchStub([okResponse, okResponse]);
+    vi.stubGlobal("fetch", fetchStub);
+
+    const { replayFromEdit } = await import("$lib/api/chat");
+    const { chatStore } = await import("$lib/stores/chat.svelte");
+    await replayFromEdit(0, "edited q0", [{ content: "edited q0", model: "gpt-4o" }]);
+
+    expect(requests[0].body.second_opinion).toBeUndefined();
+    expect(requests[1].body.second_opinion).toBe(true);
+    const asked = chatStore.messages.filter((m) => m.type === "user_message");
+    expect(asked[1]).toEqual({ type: "user_message", content: "edited q0", model: "gpt-4o" });
+  });
+
   it("stops the replay loop after an error event", async () => {
     const okResponse = {
       events: [

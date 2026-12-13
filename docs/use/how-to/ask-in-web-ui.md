@@ -122,6 +122,21 @@ question, tool type, row and column counts, execution time, chart type, and
 the generated SQL. Pinned dashboard cards preserve this metadata and
 exported dashboards include it as well.
 
+### Ask another model
+
+With a verification model configured (**Settings → Verification Model**, or
+`VERIFY_MODEL` / `VERIFY_LLM_PROVIDER` in `.env`), an **Ask** button appears
+under the latest answer, such as **Ask gpt-4o**. It asks the same question
+again with that model, as a new turn below the first answer, labeled
+*Second opinion from gpt-4o*.
+
+The second model sees the conversation up to the question, including earlier
+clarifications, but not the answer it is a second opinion on, so it works
+the answer out on its own. Compare the two answers' queries and results
+yourself: they can differ because one is wrong, or because the question
+allows more than one reading. A model from a different provider is less
+likely to make the same mistakes.
+
 ## Troubleshooting
 
 ### "Maximum context length exceeded" or "request too large"

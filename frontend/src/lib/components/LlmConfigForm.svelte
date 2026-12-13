@@ -1,13 +1,17 @@
 <script lang="ts">
-  import { saveLlmConfig } from "$lib/api/settings";
+  import { saveLlmConfig, saveVerifyLlmConfig, turnOffVerifyLlm } from "$lib/api/settings";
   import { settingsStore } from "$lib/stores/settings.svelte";
 
   interface Props {
     onConnected?: () => void;
     compact?: boolean;
+    /** Configure the primary model, or the verification model used for second opinions. */
+    target?: "primary" | "verify";
   }
 
-  let { onConnected, compact = false }: Props = $props();
+  let { onConnected, compact = false, target = "primary" }: Props = $props();
+  let isVerify = $derived(target === "verify");
+  let verification = $derived(settingsStore.llmConfig?.verification);
 
   const MODEL_DEFAULTS: Record<string, string> = {
     anthropic: "claude-haiku-5-5",
@@ -15,10 +19,22 @@
     openai: "gpt-6-luna",
   };
 
-  let provider = $state(settingsStore.llmConfig?.provider || "anthropic");
+  // svelte-ignore state_referenced_locally
+  let provider = $state(
+    (target === "verify" && settingsStore.llmConfig?.verification?.provider) ||
+      settingsStore.llmConfig?.provider ||
+      "anthropic",
+  );
   let apiKey = $state("");
-  let model = $state(settingsStore.llmConfig?.model || "");
-  let baseUrl = $state(settingsStore.llmConfig?.base_url || "");
+  // svelte-ignore state_referenced_locally
+  let model = $state(
+    target === "verify"
+      ? settingsStore.llmConfig?.verification?.model || ""
+      : settingsStore.llmConfig?.model || "",
+  );
+  // The primary model's base URL belongs to its provider; the verification form starts empty.
+  // svelte-ignore state_referenced_locally
+  let baseUrl = $state(target === "verify" ? "" : settingsStore.llmConfig?.base_url || "");
   let error = $state("");
   let saving = $state(false);
 
@@ -52,6 +68,21 @@
     saving = true;
 
     try {
+      if (isVerify) {
+        const data = await saveVerifyLlmConfig({
+          provider,
+          api_key: apiKey || undefined,
+          model: model || undefined,
+          base_url: baseUrl || undefined,
+        });
+        if (data.connected) {
+          apiKey = "";
+          onConnected?.();
+        } else {
+          error = data.error || "Failed to connect. Check your API key and settings.";
+        }
+        return;
+      }
       const data = await saveLlmConfig({
         provider,
         api_key: apiKey || undefined,
@@ -132,6 +163,24 @@
     </label>
   {/if}
 
+  {#if isVerify && verification?.enabled}
+    <button
+      onclick={async () => {
+        error = "";
+        try {
+          await turnOffVerifyLlm();
+        } catch {
+          error = "Failed to turn off the verification model";
+        }
+      }}
+      class="w-full border border-border bg-surface text-text-primary cursor-pointer
+        hover:border-teal transition-colors"
+      style="padding: 8px 20px; border-radius: 8px; font-family: inherit; font-size: 0.85rem; margin-bottom: 8px;"
+    >
+      Turn off verification model
+    </button>
+  {/if}
+
   <button
     onclick={handleConnect}
     disabled={saving}
@@ -139,7 +188,7 @@
       hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
     style="padding: 10px 20px; border: none; border-radius: 8px; font-family: inherit; font-size: 0.85rem;"
   >
-    {saving ? "Connecting..." : "Connect"}
+    {saving ? "Connecting..." : isVerify ? "Use as verification model" : "Connect"}
   </button>
 
   {#if error}

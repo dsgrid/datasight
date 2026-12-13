@@ -46,6 +46,41 @@ export async function saveLlmConfig(config: {
   return data;
 }
 
+export interface VerifyLlmStatus {
+  enabled: boolean;
+  provider: string;
+  model: string;
+  connected: boolean;
+  error: string;
+}
+
+function applyVerification(data: VerifyLlmStatus): void {
+  if (settingsStore.llmConfig) {
+    settingsStore.llmConfig = {
+      ...settingsStore.llmConfig,
+      verification: { enabled: data.enabled, provider: data.provider, model: data.model },
+    };
+  }
+}
+
+/** Configure the verification model used for second opinions. */
+export async function saveVerifyLlmConfig(config: {
+  provider: string;
+  api_key?: string;
+  model?: string;
+  base_url?: string;
+}): Promise<VerifyLlmStatus> {
+  const data = await postJson<VerifyLlmStatus>("/api/settings/verify-llm", config);
+  applyVerification(data);
+  return data;
+}
+
+export async function turnOffVerifyLlm(): Promise<VerifyLlmStatus> {
+  const data = await postJson<VerifyLlmStatus>("/api/settings/verify-llm", { enabled: false });
+  applyVerification(data);
+  return data;
+}
+
 export interface HealthCheck {
   cached: boolean;
   [key: string]: unknown;
