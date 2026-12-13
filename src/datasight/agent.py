@@ -781,6 +781,12 @@ async def _log_query(
     )
 
 
+def _csv_preview(df: pd.DataFrame, limit: int = 500) -> str:
+    """The start of ``df`` as CSV, for the model to read."""
+    csv = df.to_csv(index=False)
+    return csv if len(csv) <= limit else csv[:limit] + "\n..."
+
+
 async def _execute_run_sql(
     input_data: dict[str, Any],
     run_sql: RunSql,
@@ -848,9 +854,7 @@ async def _execute_run_sql(
         )
 
     # Build success response
-    csv = df.to_csv(index=False)
-    preview = csv if len(csv) <= 500 else csv[:500] + "\n..."
-    result_text = f"{preview}\n\nReturned {len(df)} rows, {len(df.columns)} columns."
+    result_text = f"{_csv_preview(df)}\n\nReturned {len(df)} rows, {len(df.columns)} columns."
     if result.truncated:
         reason = result.truncation_reason or "Result truncated by client-side cap."
         result_text += f"\n\n⚠ Partial result — {reason}"
@@ -947,7 +951,11 @@ async def _execute_visualize_data(
             layout["title"] = title
             resolved["layout"] = layout
         chart_html = build_chart_html(resolved, title)
-        result_text = f"Created chart: {title} ({len(df)} rows, {len(df.columns)} columns)."
+        # Include the data so the answer can quote the numbers in the chart.
+        result_text = (
+            f"Created chart: {title} ({len(df)} rows, {len(df.columns)} columns).\n\n"
+            f"{_csv_preview(df)}"
+        )
 
         return ToolResult(
             result_text=result_text,

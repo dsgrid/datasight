@@ -328,6 +328,8 @@ async def test_execute_tool_visualize(test_duckdb_path):
     assert result.plotly_spec is not None
     assert result.result_html is not None
     assert "Price by Category" in result.result_text
+    # The model gets the charted data so it can quote the numbers.
+    assert "category,total" in result.result_text
 
 
 @pytest.mark.asyncio
