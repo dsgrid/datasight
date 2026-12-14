@@ -265,11 +265,12 @@ function handleSSEEvent(eventType: SSEEventType, data: SSEData): void {
     }
 
     case "second_opinion": {
-      const d = data as { turn_id: string; same_result: boolean };
+      const d = data as { turn_id: string; same_result: boolean; note?: string };
       chatStore.pushMessage({
         type: "second_opinion",
         turnId: d.turn_id,
         sameResult: d.same_result,
+        ...(d.note ? { note: d.note } : {}),
       });
       break;
     }

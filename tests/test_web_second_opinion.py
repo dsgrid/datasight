@@ -186,6 +186,21 @@ def test_second_opinion_with_same_result_says_so(
     (comparison,) = _second_opinion_events(body)
     assert comparison["same_result"] is True
     assert comparison["second_sql"] == "SELECT COUNT(*) AS orders FROM orders"
+    assert "note" not in comparison
+
+
+def test_second_opinion_same_result_notes_a_unit_change(
+    isolated_web_state: None, project_dir: str
+) -> None:
+    client, _, body = _ask_twice(
+        project_dir,
+        "SELECT COUNT(*) * 1000.0 AS mwh FROM orders",
+        "SELECT COUNT(*) * 1.0 AS gwh FROM orders",
+    )
+    client.__exit__(None, None, None)
+    (comparison,) = _second_opinion_events(body)
+    assert comparison["same_result"] is True
+    assert comparison["note"] == "mwh: scaled x0.001"
 
 
 def test_second_opinion_differences_are_described_once(

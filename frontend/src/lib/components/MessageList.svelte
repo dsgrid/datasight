@@ -316,6 +316,7 @@
         index={idx}
         turnId={event.turnId}
         sameResult={event.sameResult}
+        note={event.note}
         differences={event.differences}
       />
     {:else if event.type === "typing"}

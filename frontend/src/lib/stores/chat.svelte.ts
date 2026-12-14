@@ -79,7 +79,7 @@ export type ChatEvent =
   | { type: "tool_done"; meta: ToolMeta }
   | { type: "provenance"; provenance: ProvenanceData }
   /** How a second opinion's query result compares with the first answer's. */
-  | { type: "second_opinion"; turnId: string; sameResult: boolean; differences?: string }
+  | { type: "second_opinion"; turnId: string; sameResult: boolean; note?: string; differences?: string }
   | { type: "sql_confirm"; sql: string; requestId: string }
   | { type: "suggestions"; suggestions: string[] }
   | { type: "clarify_options"; options: string[] }

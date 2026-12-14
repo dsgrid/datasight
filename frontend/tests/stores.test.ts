@@ -372,14 +372,14 @@ describe("conversation replay", () => {
   it("replays second-opinion comparisons", async () => {
     const { replayConversationEvents } = await import("$lib/utils/conversation");
     const replay = replayConversationEvents([
-      { event: "second_opinion", data: { turn_id: "t1", same_result: true } },
+      { event: "second_opinion", data: { turn_id: "t1", same_result: true, note: "mwh: scaled x0.001" } },
       {
         event: "second_opinion",
         data: { turn_id: "t2", same_result: false, differences: "- Yearly vs monthly." },
       },
     ]);
     expect(replay.messages).toEqual([
-      { type: "second_opinion", turnId: "t1", sameResult: true },
+      { type: "second_opinion", turnId: "t1", sameResult: true, note: "mwh: scaled x0.001" },
       {
         type: "second_opinion",
         turnId: "t2",

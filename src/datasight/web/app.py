@@ -1470,12 +1470,18 @@ async def _compare_second_opinion(
         logger.exception("Could not rerun the queries to compare a second opinion")
         return None
     # Either result may have extra columns.
-    same = compare_results(second, first)[0] or compare_results(first, second)[0]
+    same, detail = compare_results(second, first)
+    if not same:
+        same, detail = compare_results(first, second)
+    # What the match allowed (units, rounding, relabeling), from "... match (notes)":
+    # shown to the user, since a x1000 difference can be a units bug.
+    note = detail.partition(" match (")[2].removesuffix(")") if same else ""
     return {
         "turn_id": turn_id,
         "first_sql": first_sql,
         "second_sql": second_sql,
         "same_result": same,
+        **({"note": note} if note else {}),
     }
 
 

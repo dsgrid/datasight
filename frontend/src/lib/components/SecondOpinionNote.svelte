@@ -7,10 +7,11 @@
     index: number;
     turnId: string;
     sameResult: boolean;
+    note?: string;
     differences?: string;
   }
 
-  let { index, turnId, sameResult, differences }: Props = $props();
+  let { index, turnId, sameResult, note, differences }: Props = $props();
   let loading = $state(false);
   let error = $state("");
 
@@ -34,6 +35,11 @@
 <div class="mb-4 text-sm">
   {#if sameResult}
     <div class="text-teal">✓ Same result as the first answer</div>
+    {#if note}
+      <div class="text-xs text-text-secondary" style="margin-top: 2px;">
+        After allowing for: {note}. Check that the units match.
+      </div>
+    {/if}
   {:else if differences}
     <div class="text-xs text-text-secondary" style="margin-bottom: 4px;">
       How the answers differ
