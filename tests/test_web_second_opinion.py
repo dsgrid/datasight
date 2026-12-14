@@ -141,6 +141,9 @@ def test_second_opinion_settings_endpoint(
             "/api/settings/second-opinion-llm", json={"provider": "ollama", "model": "qwen3:8b"}
         ).json()
         settings = client.get("/api/settings/llm").json()
+        primary = client.post(
+            "/api/settings/llm", json={"provider": "ollama", "model": "qwen3:8b"}
+        ).json()
         off = client.post("/api/settings/second-opinion-llm", json={"enabled": False}).json()
     assert on["connected"] and on["model"] == "qwen3:8b"
     assert settings["second_opinion"] == {
@@ -149,6 +152,8 @@ def test_second_opinion_settings_endpoint(
         "model": "qwen3:8b",
     }
     assert created[-1]["model"] == "qwen3:8b"
+    # Saving the primary model reports the second-opinion model too, so the UI keeps it.
+    assert primary["second_opinion"] == settings["second_opinion"]
     assert off["enabled"] is False
 
 
@@ -250,3 +255,33 @@ def test_asking_twice_hides_every_earlier_answer(
     # Still compared with the first answer.
     (comparison,) = _second_opinion_events(body)
     assert comparison["first_sql"] == "SELECT COUNT(*) AS n FROM orders"
+
+
+def test_saved_sql_that_writes_is_not_rerun(isolated_web_state: None, project_dir: str) -> None:
+    client, _, body = _ask_twice(
+        project_dir, "SELECT COUNT(*) AS n FROM orders", "SELECT COUNT(*) - 1 AS n FROM orders"
+    )
+    (comparison,) = _second_opinion_events(body)
+    # As in an imported session: the saved event holds SQL no model wrote here.
+    conversations = web_app._state.conversations
+    assert conversations is not None
+    saved = next(e for e in conversations.get("s1")["events"] if e["event"] == "second_opinion")
+    saved["data"]["first_sql"] = "DELETE FROM orders"
+    request = {"session_id": "s1", "turn_id": comparison["turn_id"]}
+    answer = client.post("/api/second-opinion/differences", json=request).text
+    client.__exit__(None, None, None)
+    ((name, data),) = _events(answer)
+    assert name == "error" and "not a read-only query" in data["error"]
+
+
+def test_file_exploration_sets_up_the_second_opinion_model(
+    isolated_web_state: None, test_duckdb_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(web_app, "create_llm_client", lambda **kwargs: ScriptedLLM([]))
+    monkeypatch.setenv("SECOND_OPINION_LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("SECOND_OPINION_MODEL", "qwen3:8b")
+    with TestClient(web_app.app) as client:
+        explored = client.post("/api/explore", json={"paths": [str(test_duckdb_path)]}).json()
+        settings = client.get("/api/settings/llm").json()
+    assert explored["success"], explored
+    assert settings["second_opinion"]["model"] == "qwen3:8b"

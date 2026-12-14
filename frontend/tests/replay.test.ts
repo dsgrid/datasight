@@ -84,7 +84,8 @@ describe("replayFromEdit", () => {
 
     const { replayFromEdit } = await import("$lib/api/chat");
     const { chatStore } = await import("$lib/stores/chat.svelte");
-    await replayFromEdit(0, "edited q0", [{ content: "edited q0", model: "gpt-4o" }]);
+    // The second opinion was captured with the question as it was before the edit.
+    await replayFromEdit(0, "edited q0", [{ content: "original q0", model: "gpt-4o" }]);
 
     expect(requests[0].body.second_opinion).toBeUndefined();
     expect(requests[1].body.second_opinion).toBe(true);

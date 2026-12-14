@@ -514,10 +514,13 @@ export async function replayFromEdit(
   try {
     await sendMessage(editedPrompt, { truncateBeforeTurn });
     if (replayShouldStop()) return;
+    let question = editedPrompt;
     for (const prompt of subsequentPrompts) {
-      // A second opinion is re-asked of the second-opinion model again.
-      if (typeof prompt === "string") await sendMessage(prompt);
-      else await sendMessage(prompt.content, { secondOpinionModel: prompt.model });
+      const { content, model } = typeof prompt === "string" ? { content: prompt } : prompt;
+      // A second opinion is re-asked of the second-opinion model. The server
+      // re-asks the latest question, which may be the edited one, so show that.
+      if (model) await sendMessage(question, { secondOpinionModel: model });
+      else await sendMessage((question = content));
       if (replayShouldStop()) return;
     }
   } finally {

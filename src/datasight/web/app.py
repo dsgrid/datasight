@@ -160,7 +160,12 @@ from datasight.web.hosted import (
     project_catalog,
     request_user,
 )
-from datasight.sql_validation import build_measure_rule_map, build_schema_map, validate_sql
+from datasight.sql_validation import (
+    build_measure_rule_map,
+    build_schema_map,
+    is_read_only_query,
+    validate_sql,
+)
 from datasight.tidy import _detect_period_groups, analyze_tidy_patterns
 from datasight.tidy_llm import propose_reshapes
 from datasight.tidy_review import (
@@ -1444,6 +1449,25 @@ def _first_answer_start(events: list[dict[str, Any]], turn_start: int) -> int | 
     return start
 
 
+async def _rerun_answers(
+    state: AppState, first_sql: str, second_sql: str
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Rerun two answers' final queries.
+
+    The SQL comes from saved events, and an imported session can hold any
+    SQL there, so only read-only queries run, on a read-only connection.
+    """
+    if state.sql_runner is None:
+        msg = "No database connection."
+        raise ConfigurationError(msg)
+    for sql in (first_sql, second_sql):
+        if not is_read_only_query(sql, state.sql_dialect):
+            msg = "An answer's saved SQL is not a read-only query, so it was not rerun."
+            raise ConfigurationError(msg)
+    async with uncached_read_only(state.sql_runner) as runner:
+        return await runner.run_sql(first_sql), await runner.run_sql(second_sql)
+
+
 async def _compare_second_opinion(
     state: AppState, events: list[dict[str, Any]], turn_start: int, turn_id: str
 ) -> dict[str, Any] | None:
@@ -1464,8 +1488,7 @@ async def _compare_second_opinion(
     if not first_sql or not second_sql:
         return None
     try:
-        first = await state.sql_runner.run_sql(first_sql)
-        second = await state.sql_runner.run_sql(second_sql)
+        first, second = await _rerun_answers(state, first_sql, second_sql)
     except Exception:
         logger.exception("Could not rerun the queries to compare a second opinion")
         return None
@@ -2349,6 +2372,7 @@ async def _explore_files(request: Request, state: AppState) -> dict[str, Any]:
 
         # Try to initialize LLM client (not required for data loading)
         init_llm_client(state)
+        init_second_opinion_client(state, settings)
 
         # Apply app settings
         state.confirm_sql = settings.app.confirm_sql
@@ -4666,6 +4690,7 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
         "has_api_key": _has_llm_api_key(),
         "base_url": "",
         "error": error_msg if not connected else "",
+        "second_opinion": _second_opinion_info(state),
         "env_keys": {
             "anthropic": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
             "ollama": True,
@@ -4971,8 +4996,7 @@ async def _describe_differences(state: AppState, session_id: str, turn_id: str) 
         for e in conv["events"]
         if e.get("event") == EventType.USER_MESSAGE and e["data"].get("turn_id") == turn_id
     )
-    first = await state.sql_runner.run_sql(data["first_sql"])
-    second = await state.sql_runner.run_sql(data["second_sql"])
+    first, second = await _rerun_answers(state, data["first_sql"], data["second_sql"])
     prompt = (
         f"Question: {question}\n\n"
         f"First answer's SQL:\n{data['first_sql'].strip()}\n\n"
