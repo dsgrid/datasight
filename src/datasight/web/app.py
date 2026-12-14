@@ -42,6 +42,7 @@ from datasight.agent import (
     TextDelta,
     ToolCalls,
     TurnEnd,
+    csv_preview,
     run_agent_turn,
     df_to_html_table,
     execute_tool,
@@ -4929,13 +4930,9 @@ order. Do not say which answer is right.
 If the results differ only in presentation, say so in one sentence. \
 Otherwise answer with at most 5 short Markdown bullets."""
 
-_DIFFERENCES_SAMPLE_ROWS = 20
-
 
 def _result_sample(df: pd.DataFrame) -> str:
-    shown = min(len(df), _DIFFERENCES_SAMPLE_ROWS)
-    csv = df.head(_DIFFERENCES_SAMPLE_ROWS).to_csv(index=False)
-    return f"{len(df)} rows x {df.shape[1]} columns (first {shown} shown):\n{csv}"
+    return f"{len(df)} rows x {df.shape[1]} columns:\n{csv_preview(df, limit=4000)}"
 
 
 async def _describe_differences(state: AppState, session_id: str, turn_id: str) -> str:

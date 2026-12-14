@@ -17,6 +17,7 @@ from typing import Any
 
 import pandas as pd
 
+from datasight.agent import csv_preview
 from datasight.compare import compare_results
 from datasight.llm import (
     DEFAULT_MAX_OUTPUT_TOKENS,
@@ -207,10 +208,9 @@ async def run_single_verification(  # noqa: C901
                         result.generated_sql = sql
                         try:
                             df = await run_sql(sql)
-                            csv = df.to_csv(index=False)
-                            preview = csv if len(csv) <= 1000 else csv[:1000] + "\n(truncated)"
                             tool_text = (
-                                f"{preview}\n\nReturned {len(df)} rows, {len(df.columns)} columns."
+                                f"{csv_preview(df)}\n\n"
+                                f"Returned {len(df)} rows, {len(df.columns)} columns."
                             )
                             tool_results.append(
                                 {
