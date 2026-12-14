@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import datasight.web.app as web_app
-from datasight.llm import LLMResponse, TextBlock, ToolUseBlock, Usage
+from datasight.llm import LLMResponse, TextBlock, ThinkingBlock, ToolUseBlock, Usage
 from tests._env_helpers import scrub_datasight_env
 from tests._llm_fakes import StreamFromCreate
 
@@ -285,3 +285,48 @@ def test_file_exploration_sets_up_the_second_opinion_model(
         settings = client.get("/api/settings/llm").json()
     assert explored["success"], explored
     assert settings["second_opinion"]["model"] == "qwen3:8b"
+
+
+def _thinking_answer(sql: str, text: str, signature: str) -> list[LLMResponse]:
+    """An answer whose tool call comes with a reasoning block, as Claude's do."""
+    call, final = _answer(sql, text)
+    thinking = ThinkingBlock(raw={"type": "thinking", "thinking": "", "signature": signature})
+    call.content.insert(0, thinking)
+    return [call, final]
+
+
+def test_reasoning_stays_in_the_view_it_was_written_in(
+    isolated_web_state: None, project_dir: str
+) -> None:
+    sql = "SELECT COUNT(*) AS n FROM orders"
+    primary = ScriptedLLM(
+        _thinking_answer(sql, "Zero.", "sig-zero")
+        + _thinking_answer(sql, "First.", "sig-first")
+        + _thinking_answer(sql, "Third.", "sig-third")
+    )
+    second_model = ScriptedLLM(_thinking_answer(sql, "Second.", "sig-second"))
+    with TestClient(web_app.app) as client:
+        client.post("/api/projects/load", json={"path": project_dir})
+        web_app._state.llm_client = cast(Any, primary)
+        web_app._state.second_opinion_client = cast(Any, second_model)
+        web_app._state.second_opinion_model = "second-model"
+        web_app._state.second_opinion_provider = "anthropic"
+        for message, second_opinion in [
+            ("How many plants?", False),
+            ("How many orders?", False),
+            ("How many orders?", True),
+            ("And by state?", False),
+        ]:
+            body = {"message": message, "session_id": "s1", "second_opinion": second_opinion}
+            client.post("/api/chat", json=body)
+
+    # The second opinion sees no reasoning written in another view, but keeps
+    # its own while its tool call is answered.
+    assert "sig-zero" not in _texts(second_model.seen[0])
+    assert "sig-first" not in _texts(second_model.seen[1])
+    assert "sig-zero" not in _texts(second_model.seen[1])
+    assert "sig-second" in _texts(second_model.seen[1])
+    # Later turns replay the primary model's reasoning, and never the second opinion's.
+    later = _texts(primary.seen[-1])
+    assert "sig-zero" in later and "sig-first" in later and "sig-third" in later
+    assert "Second." in later and "sig-second" not in later

@@ -1573,7 +1573,22 @@ async def generate_chat_response(  # noqa: C901
         hide_start, hide_end = starts[-1], len(messages)
 
         def trim(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            return state.trim_messages(history[:hide_start] + history[hide_end:])
+            # Claude ties reasoning to the system prompt and messages it was
+            # written after, and can reject it once they change. This view
+            # changes both, so send no reasoning from before this turn.
+            earlier = drop_blocks(history[:hide_start], REASONING_BLOCK_TYPES)
+            return state.trim_messages(earlier + history[hide_end:])
+
+    turn_first = len(messages)
+
+    def drop_second_opinion_reasoning() -> None:
+        """Remove a finished second opinion's reasoning from the saved history.
+
+        It was written in the view above, so it is valid in no later request,
+        which sends the first answer and the usual system prompt again.
+        """
+        if second_opinion:
+            messages[turn_first:] = drop_blocks(messages[turn_first:], REASONING_BLOCK_TYPES)
 
     messages.append({"role": "user", "content": message})
     turn_id = str(uuid.uuid4())
@@ -1814,6 +1829,7 @@ async def generate_chat_response(  # noqa: C901
     except Exception as e:
         # Lets the turn record results for tool calls it was waiting on.
         await turn.aclose()
+        drop_second_opinion_reasoning()
         if isinstance(e, LLMError):
             logger.error(f"LLM API error: {e}")
         else:
@@ -1831,10 +1847,12 @@ async def generate_chat_response(  # noqa: C901
         # in a cancelled scope every await here would be cancelled too.
         with anyio.CancelScope(shield=True):
             await turn.aclose()
+            drop_second_opinion_reasoning()
             await state.save_session(session_id)
             await log_early_end_cost()
         raise
 
+    drop_second_opinion_reasoning()
     if turn_end is None:
         # Cancelled: the client is gone, so there is no one to send the rest to.
         logger.info(f"[chat] Client disconnected, stopped generation for session {session_id}")
