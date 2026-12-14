@@ -10,9 +10,11 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from itertools import islice
 from typing import Any
 
 import numpy as np
@@ -206,7 +208,10 @@ def _relabel(
     for sig, ref_labels in ref_sigs.items():
         gen_labels = gen_sigs[sig]
         if len(ref_labels) == 1 and len(gen_labels) == 1:
-            labels[next(iter(ref_labels))] = next(iter(gen_labels))
+            ref_label, gen_label = next(iter(ref_labels)), next(iter(gen_labels))
+            if (ref_label is None) != (gen_label is None):
+                return None  # NULL matches only NULL
+            labels[ref_label] = gen_label
         elif ref_labels == gen_labels:
             labels.update((label, label) for label in ref_labels)
         else:
@@ -253,52 +258,92 @@ def _match_relabeled(
     return None
 
 
-def _match_columns(
+# ponytail: at most this many column mappings are tried against the rows. More
+# only matter when several columns hold the same values; raise it if that bites.
+_MAX_MAPPINGS = 24
+
+
+def _assignments(
+    candidates: list[list[tuple[int, _Fit]]], cols: list[int], used: frozenset[int] = frozenset()
+) -> Iterator[dict[int, tuple[int, _Fit]]]:
+    """Every way to give each of ``cols`` a distinct candidate, preferred candidates first."""
+    if not cols:
+        yield {}
+        return
+    for j, fit in candidates[cols[0]]:
+        if j not in used:
+            for rest in _assignments(candidates, cols[1:], used | {j}):
+                yield {cols[0]: (j, fit), **rest}
+
+
+def _match_columns(  # noqa: C901
     ref_cols: list[list[float | str | None]],
     gen_cols: list[list[float | str | None]],
     ref_names: list[str],
     gen_names: list[str],
     rel_tol: float,
     abs_tol: float,
-) -> list[tuple[int, _Fit]] | str:
-    """Map each reference column to a generated column with the same values.
+) -> Iterator[list[tuple[int, _Fit]] | str]:
+    """Ways to map each reference column to a generated column with the same values.
 
     A numeric column may be shown in other units (a power of 1,000, or
     percent) and rounded; a text column may be relabeled one-to-one (codes
-    to names, another date format). Column names are ignored except to break
-    ties: same name first, then same position. Returns the generated column
-    index and fit per reference column, or a message naming the first
-    reference column with no match.
+    to names, another date format). Column names are ignored except to rank
+    the mappings: same name first, then same position. Columns holding the
+    same values can pair more than one way, and only the rows tell which is
+    right, so every mapping is yielded, best first: the generated column
+    index and fit per reference column. If there is none, yields one
+    message naming a reference column with no match.
     """
-    # ponytail: greedy matching; columns with identical value sets can pair
-    # wrongly, which then fails the row comparison. Try all pairings if that bites.
-    used: set[int] = set()
-    mapping: dict[int, tuple[int, _Fit]] = {}
-    deferred: list[int] = []
 
     def prefer(i: int, j: int, fit: _Fit) -> tuple[bool, bool, bool]:
         exact = fit.scale == 1.0 and fit.decimals is None and fit.labels is None
         return (not exact, gen_names[j].lower() != ref_names[i].lower(), j != i)
 
+    def unmatched(i: int) -> str:
+        return f"no generated column has the values of reference column {ref_names[i]!r}"
+
+    candidates: list[list[tuple[int, _Fit]]] = []
     for i, ref in enumerate(ref_cols):
         fits = ((j, _column_fit(ref, gen, rel_tol, abs_tol)) for j, gen in enumerate(gen_cols))
-        candidates = [(j, fit) for j, fit in fits if j not in used and fit is not None]
-        if candidates:
-            best = min(candidates, key=lambda c: prefer(i, *c))
-            mapping[i] = best
-            used.add(best[0])
-        elif _is_numeric(ref):
-            return f"no generated column has the values of reference column {ref_names[i]!r}"
-        else:
-            deferred.append(i)
+        found = [(j, fit) for j, fit in fits if fit is not None]
+        candidates.append(sorted(found, key=lambda c, i=i: prefer(i, *c)))
+    # Text columns with no match may be relabeled: matched last, by their rows.
+    deferred = [i for i, found in enumerate(candidates) if not found]
+    cols = [i for i, found in enumerate(candidates) if found]
+    for i in deferred:
+        if _is_numeric(ref_cols[i]):
+            yield unmatched(i)
+            return
+    if deferred and not cols:
+        yield unmatched(deferred[0])
+        return
 
-    if deferred:
-        if not mapping:
-            return f"no generated column has the values of reference column {ref_names[deferred[0]]!r}"
-        missing = _match_relabeled(deferred, ref_cols, gen_cols, mapping, used, rel_tol)
-        if missing is not None:
-            return f"no generated column has the values of reference column {ref_names[missing]!r}"
-    return [mapping[i] for i in range(len(ref_cols))]
+    problem = ""
+    matched_any = False
+    for mapping in _assignments(candidates, cols):
+        used = {j for j, _ in mapping.values()}
+        missing = (
+            _match_relabeled(deferred, ref_cols, gen_cols, mapping, used, rel_tol)
+            if deferred
+            else None
+        )
+        if missing is None:
+            matched_any = True
+            yield [mapping[i] for i in range(len(ref_cols))]
+        else:
+            problem = problem or unmatched(missing)
+    if not matched_any:
+        if not problem:
+            # Columns compete for the same generated column: name the one left without.
+            taken: set[int] = set()
+            for i in cols:
+                free = [j for j, _ in candidates[i] if j not in taken]
+                if not free:
+                    problem = unmatched(i)
+                    break
+                taken.add(free[0])
+        yield problem
 
 
 def _format_row(row: tuple[float | str | None, ...]) -> str:
@@ -309,6 +354,54 @@ def _format_row(row: tuple[float | str | None, ...]) -> str:
         )
         + ")"
     )
+
+
+def _row_difference(
+    ref_cols: list[list[float | str | None]],
+    gen_cols: list[list[float | str | None]],
+    matched: list[tuple[int, _Fit]],
+    rel_tol: float,
+    order_sensitive: bool,
+) -> str:
+    """Where the rows first differ under this column mapping; "" when they match."""
+    if not matched:
+        return ""
+    fits = [fit for _, fit in matched]
+    ref = [[fit.apply(v) for v in col] for col, fit in zip(ref_cols, fits, strict=True)]
+    gen = [gen_cols[j] for j, _ in matched]
+    ref_rows = list(zip(*ref, strict=True))
+    gen_rows = list(zip(*gen, strict=True))
+    if not order_sensitive:
+        # Sort both sides the same way although their numbers differ within
+        # tolerance: by text columns, then by the numbers' ranks (shared across
+        # both sides, so 100.1 and its rounded 100 sort together), then by value.
+        # ponytail: not a full row matching. Two rounded numeric columns with
+        # ties and no text column to tell the rows apart can still pair wrongly
+        # and fail; match rows as a bipartite graph if that bites.
+        ranked = [
+            _ranks(r + g, rel_tol, fit.abs_tol) for r, g, fit in zip(ref, gen, fits, strict=True)
+        ]
+        text_first = sorted(range(len(fits)), key=lambda k: _is_numeric(gen[k]))
+
+        def ordered(rows: list[tuple[Any, ...]], offset: int) -> list[tuple[Any, ...]]:
+            def key(item: tuple[int, tuple[Any, ...]]) -> tuple[Any, ...]:
+                n, row = item
+                ranks = (ranked[k][offset + n] for k in text_first)
+                return (
+                    tuple(_sort_key(float(v) if isinstance(v, int) else v) for v in ranks),
+                    tuple(_sort_key(v) for v in row),
+                )
+
+            return [row for _, row in sorted(enumerate(rows), key=key)]
+
+        ref_rows, gen_rows = ordered(ref_rows, 0), ordered(gen_rows, len(ref_rows))
+    for n, (r, g) in enumerate(zip(ref_rows, gen_rows, strict=True), 1):
+        if not all(
+            _equal(a, b, rel_tol, fit.abs_tol) for a, b, fit in zip(r, g, fits, strict=True)
+        ):
+            where = f"row {n}" if order_sensitive else "sorted row " + str(n)
+            return f"{where}: reference {_format_row(r)}, generated {_format_row(g)}"
+    return ""
 
 
 def compare_results(
@@ -328,10 +421,14 @@ def compare_results(
     to fewer decimals; a text column may be relabeled one-to-one (codes to
     names). The detail says what was allowed. Rows are compared as a
     multiset (duplicates count) unless ``order_sensitive``. Numbers match
-    within ``rel_tol``/``abs_tol``; NULLs match NULLs.
+    within ``rel_tol``/``abs_tol``; NULLs match NULLs. A result the runner cut
+    short (``attrs["truncated"]``) never matches.
 
     Returns ``(passed, detail)``.
     """
+    if generated.attrs.get("truncated") or reference.attrs.get("truncated"):
+        # A capped result is a prefix: equal prefixes say nothing about the rest.
+        return False, "a result was cut short at the size limit, so the values can't be compared"
     if len(generated) != len(reference):
         return False, f"reference has {len(reference)} rows, generated has {len(generated)}"
     if generated.shape[1] < reference.shape[1]:
@@ -339,58 +436,30 @@ def compare_results(
             f"reference has {reference.shape[1]} columns, generated has {generated.shape[1]}"
         )
     ref_names = [str(c) for c in reference.columns]
+    gen_names = [str(c) for c in generated.columns]
     ref_cols = _columns(reference)
     gen_cols = _columns(generated)
-    matched = _match_columns(
-        ref_cols,
-        gen_cols,
-        ref_names,
-        [str(c) for c in generated.columns],
-        rel_tol,
-        abs_tol,
-    )
-    problem = ""
-    if isinstance(matched, str):
-        # Pair columns by name, else position, to show where the values differ.
-        problem = matched
-        gen_names = [str(c).lower() for c in generated.columns]
-        matched = [
-            (
-                gen_names.index(name.lower()) if name.lower() in gen_names else i,
-                _Fit(abs_tol=abs_tol),
-            )
-            for i, name in enumerate(ref_names)
-        ]
-    fits = [fit for _, fit in matched]
-    ref_rows = (
-        list(
-            zip(
-                *([fit.apply(v) for v in col] for col, fit in zip(ref_cols, fits, strict=True)),
-                strict=True,
-            )
-        )
-        if ref_cols
-        else []
-    )
-    gen_rows = list(zip(*(gen_cols[j] for j, _ in matched), strict=True)) if matched else []
-    if not order_sensitive:
-
-        def key(row: tuple[float | str | None, ...]) -> tuple[tuple[int, Any], ...]:
-            return tuple(_sort_key(v) for v in row)
-
-        ref_rows.sort(key=key)
-        gen_rows.sort(key=key)
-    for n, (r, g) in enumerate(zip(ref_rows, gen_rows, strict=True), 1):
-        if not all(
-            _equal(a, b, rel_tol, fit.abs_tol) for a, b, fit in zip(r, g, fits, strict=True)
-        ):
-            where = f"row {n}" if order_sensitive else "sorted row " + str(n)
-            diff = f"{where}: reference {_format_row(r)}, generated {_format_row(g)}"
-            return False, f"{problem}; {diff}" if problem else diff
-    if problem:
-        return False, problem
-    detail = f"{len(reference)} rows x {reference.shape[1]} columns match"
-    notes = [
-        f"{name}: {fit.note()}" for name, fit in zip(ref_names, fits, strict=True) if fit.note()
-    ]
-    return True, f"{detail} ({'; '.join(notes)})" if notes else detail
+    first = ""
+    mappings = _match_columns(ref_cols, gen_cols, ref_names, gen_names, rel_tol, abs_tol)
+    for matched in islice(mappings, _MAX_MAPPINGS):
+        problem = ""
+        if isinstance(matched, str):
+            # Pair columns by name, else position, to show where the values differ.
+            problem = matched
+            lower = [name.lower() for name in gen_names]
+            matched = [
+                (lower.index(name.lower()) if name.lower() in lower else i, _Fit(abs_tol=abs_tol))
+                for i, name in enumerate(ref_names)
+            ]
+        diff = _row_difference(ref_cols, gen_cols, matched, rel_tol, order_sensitive)
+        if not problem and not diff:
+            detail = f"{len(reference)} rows x {reference.shape[1]} columns match"
+            notes = [
+                f"{name}: {fit.note()}"
+                for name, (_, fit) in zip(ref_names, matched, strict=True)
+                if fit.note()
+            ]
+            return True, f"{detail} ({'; '.join(notes)})" if notes else detail
+        # Report the preferred mapping's difference.
+        first = first or "; ".join(filter(None, [problem, diff]))
+    return False, first

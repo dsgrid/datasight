@@ -144,3 +144,40 @@ def test_compare_relabel_keeps_indistinguishable_unchanged_labels():
     # Renamed and indistinguishable: no way to check, so no match.
     renamed = generated.assign(fuel=["Natural Gas", "Solar", "Residual", "Coke"])
     assert not compare_results(renamed, reference)[0]
+
+
+def test_compare_null_is_not_a_relabeled_category():
+    reference = pd.DataFrame({"state": ["TX", None], "net_generation_mwh": [10, 20]})
+    generated = pd.DataFrame({"state": ["TX", "CO"], "net_generation_mwh": [10, 20]})
+    assert not compare_results(generated, reference)[0]
+    assert not compare_results(reference, generated)[0]
+    assert compare_results(reference.copy(), reference)[0]
+
+
+def test_compare_truncated_result_never_matches():
+    cut = REFERENCE.copy()
+    cut.attrs["truncated"] = True
+    assert "cut short" in compare_results(cut, REFERENCE)[1]
+    assert not compare_results(REFERENCE, cut)[0]
+
+
+def test_compare_tries_other_pairings_of_columns_with_the_same_values():
+    reference = pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]})
+    generated = pd.DataFrame({"x": [2, 3, 1], "y": [1, 2, 3]})
+    assert compare_results(generated, reference) == (True, "3 rows x 2 columns match")
+    # Same values per column, but no pairing makes the rows agree.
+    wrong = pd.DataFrame({"x": [1, 2, 3], "y": [1, 2, 3]})
+    assert "sorted row 1" in compare_results(wrong, reference)[1]
+
+
+def test_compare_rounded_ties_match_in_either_column_order():
+    reference = pd.DataFrame({"net_generation_mwh": [100.1, 100.2], "fuel": ["B", "A"]})
+    generated = pd.DataFrame({"net_generation_mwh": [100, 100], "fuel": ["B", "A"]})
+    detail = "2 rows x 2 columns match (net_generation_mwh: rounded to 0 decimals)"
+    assert compare_results(generated, reference) == (True, detail)
+    assert compare_results(generated[["fuel", "net_generation_mwh"]], reference)[0]
+    swapped = pd.DataFrame({"net_generation_mwh": [100, 100], "fuel": ["A", "B"]})
+    assert compare_results(swapped, reference)[0]  # both round to 100: indistinguishable
+    assert not compare_results(
+        pd.DataFrame({"net_generation_mwh": [100, 101], "fuel": ["B", "A"]}), reference
+    )[0]
