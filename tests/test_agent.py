@@ -328,6 +328,8 @@ async def test_execute_tool_visualize(test_duckdb_path):
     assert result.plotly_spec is not None
     assert result.result_html is not None
     assert "Price by Category" in result.result_text
+    # The model gets the charted data so it can quote the numbers.
+    assert "category,total" in result.result_text
 
 
 @pytest.mark.asyncio
@@ -360,3 +362,24 @@ async def test_execute_tool_unknown_tool(test_duckdb_path):
     result = await execute_tool("bogus_tool", {}, run_sql=runner.run_sql)
     runner.close()
     assert "unknown tool" in result.result_text.lower()
+
+
+def test_csv_preview_sends_whole_rows_from_both_ends():
+    from datasight.agent import csv_preview
+
+    small = pd.DataFrame({"state": ["TX", "IA"], "mwh": [1.0, 2.0]})
+    assert csv_preview(small) == small.to_csv(index=False)
+
+    monthly = pd.DataFrame({"month": [f"2024-{i:04d}" for i in range(1000)], "mwh": range(1000)})
+    text = csv_preview(monthly, limit=500)
+    assert len(text) <= 500
+    lines = text.splitlines()
+    assert lines[0] == "month,mwh"
+    assert lines[1] == "2024-0000,0"  # first row
+    assert lines[-1] == "2024-0999,999"  # last row, latest value
+    omitted = next(line for line in lines if "rows omitted" in line)
+    shown = len(lines) - 2  # minus header and the omitted line
+    assert omitted == f"... {1000 - shown} rows omitted ..."
+
+    wide = pd.DataFrame({"text": ["x" * 2000, "y"]})
+    assert csv_preview(wide, limit=500).endswith("(cut at 500 characters of 2 rows)")

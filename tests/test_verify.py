@@ -296,9 +296,31 @@ async def test_run_single_verification_no_expectations_reference_compare(run_sql
         run_sql=run_sql,
     )
     assert result.passed
-    names = {c.name for c in result.checks}
-    assert "row_count_vs_reference" in names
-    assert "columns_vs_reference" in names
+    assert [c.name for c in result.checks] == ["values_vs_reference"]
+
+
+async def test_verify_compares_values_not_shape(run_sql):
+    """Other aliases pass; the same shape with wrong values fails."""
+    reference = "SELECT category, SUM(price) AS total FROM products GROUP BY 1"
+
+    async def verify(sql: str):
+        return await run_single_verification(
+            question="Price by category",
+            reference_sql=reference,
+            expectation=Expectation(),
+            llm_client=FakeLLMClient([_tool_use(sql), _end()]),
+            model="m",
+            system_prompt="sys",
+            run_sql=run_sql,
+        )
+
+    renamed = await verify(
+        "SELECT category AS c, SUM(price) AS price_sum FROM products GROUP BY 1"
+    )
+    assert renamed.passed
+    wrong = await verify("SELECT category, SUM(price) + 1 AS total FROM products GROUP BY 1")
+    assert not wrong.passed
+    assert "sorted row" in wrong.checks[0].detail
 
 
 async def test_run_single_verification_reference_sql_empty(run_sql):

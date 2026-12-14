@@ -122,6 +122,31 @@ question, tool type, row and column counts, execution time, chart type, and
 the generated SQL. Pinned dashboard cards preserve this metadata and
 exported dashboards include it as well.
 
+### Ask another model
+
+With a second-opinion model configured (**Settings → Second-Opinion Model**, or
+`SECOND_OPINION_MODEL` / `SECOND_OPINION_LLM_PROVIDER` in `.env`), an **Ask** button appears
+under the latest answer, such as **Ask gpt-4o**. It asks the same question
+again with that model, as a new turn below the first answer, labeled
+*Second opinion from gpt-4o*.
+
+The second model sees the conversation up to the question, including earlier
+clarifications, but not the answer it is a second opinion on, so it works
+the answer out on its own. A model from a different provider is less likely
+to make the same mistakes.
+
+When the second answer is done, datasight reruns both answers' final queries
+and compares the results, ignoring column names, row order, units and
+rounding:
+
+- **Same result as the first answer** means both queries returned the same
+  data.
+- Otherwise, click **What's different?** for the second-opinion model to list
+  how the two queries and results differ: filters, time range, grouping,
+  units, rows only one has. It doesn't say which answer is right: answers can
+  differ because one is wrong, or because the question allows more than one
+  reading.
+
 ## Troubleshooting
 
 ### "Maximum context length exceeded" or "request too large"

@@ -16,6 +16,7 @@ export type SSEEventType =
   | "token"
   | "done"
   | "provenance"
+  | "second_opinion"
   | "suggestions"
   | "sql_confirm"
   | "sql_rejected"
@@ -263,6 +264,17 @@ function handleSSEEvent(eventType: SSEEventType, data: SSEData): void {
       break;
     }
 
+    case "second_opinion": {
+      const d = data as { turn_id: string; same_result: boolean; note?: string };
+      chatStore.pushMessage({
+        type: "second_opinion",
+        turnId: d.turn_id,
+        sameResult: d.same_result,
+        ...(d.note ? { note: d.note } : {}),
+      });
+      break;
+    }
+
     case "suggestions": {
       const d = data as SuggestionsData;
       if (d.suggestions?.length) {
@@ -315,11 +327,41 @@ export async function showRefusal(resp: Response): Promise<boolean> {
   return true;
 }
 
+/**
+ * Ask the second-opinion model how its answer differs from the first one.
+ */
+export async function describeDifferences(turnId: string): Promise<string> {
+  const resp = await fetch("/api/second-opinion/differences", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionStore.sessionId, turn_id: turnId }),
+  });
+  if (!resp.ok) {
+    const detail = (await resp.json().catch(() => null)) as {
+      error?: string;
+      detail?: string;
+    } | null;
+    throw new Error(detail?.error ?? detail?.detail ?? `Request failed: ${resp.status}`);
+  }
+  // One event, after an optional "queued" event in hosted mode.
+  for (const block of (await resp.text()).split("\n\n")) {
+    const event = block.match(/^event: (.*)$/m)?.[1];
+    const data = block.match(/^data: (.*)$/m)?.[1];
+    if (!event || !data) continue;
+    const parsed = JSON.parse(data) as { text?: string; error?: string };
+    if (event === "differences") return parsed.text ?? "";
+    if (event === "error") throw new Error(parsed.error ?? "Request failed");
+  }
+  throw new Error("No answer from the second-opinion model");
+}
+
 export interface SendMessageOptions {
   /** When provided, the server drops turn N and everything after it before
    *  running this prompt. Used by the edit-and-replay flow so the first call
    *  truncates atomically with the new prompt. */
   truncateBeforeTurn?: number;
+  /** Re-ask the latest question of the second-opinion model (named here for display). */
+  secondOpinionModel?: string;
 }
 
 /**
@@ -332,7 +374,11 @@ export async function sendMessage(
   if (dashboardStore.currentView !== "chat") {
     dashboardStore.currentView = "chat";
   }
-  chatStore.pushMessage({ type: "user_message", content: text });
+  chatStore.pushMessage(
+    options.secondOpinionModel
+      ? { type: "user_message", content: text, model: options.secondOpinionModel }
+      : { type: "user_message", content: text },
+  );
   chatStore.isStreaming = true;
   chatStore.currentAssistantText = "";
 
@@ -348,6 +394,9 @@ export async function sendMessage(
   };
   if (options.truncateBeforeTurn !== undefined) {
     body.truncate_before_turn = options.truncateBeforeTurn;
+  }
+  if (options.secondOpinionModel) {
+    body.second_opinion = true;
   }
 
   try {
@@ -456,7 +505,7 @@ export async function respondSqlConfirm(
 export async function replayFromEdit(
   truncateBeforeTurn: number,
   editedPrompt: string,
-  subsequentPrompts: string[],
+  subsequentPrompts: (string | { content: string; model?: string })[],
 ): Promise<void> {
   // Hold isReplaying for the whole sequence so user input, summarize, and
   // further edits can't interleave between turns while sendMessage briefly
@@ -465,8 +514,25 @@ export async function replayFromEdit(
   try {
     await sendMessage(editedPrompt, { truncateBeforeTurn });
     if (replayShouldStop()) return;
+    let question = editedPrompt;
     for (const prompt of subsequentPrompts) {
-      await sendMessage(prompt);
+      const { content, model } = typeof prompt === "string" ? { content: prompt } : prompt;
+      if (!model) {
+        await sendMessage((question = content));
+      } else {
+        // A second opinion is re-asked as one. The server re-asks the latest
+        // question (maybe the edited one) of the model configured now, so show
+        // those, not the question and model the turn had before.
+        const current = settingsStore.llmConfig?.second_opinion;
+        if (!current?.enabled) {
+          chatStore.pushMessage({
+            type: "error",
+            error: `Replay stopped: no second-opinion model is configured to re-ask ${model}'s second opinion.`,
+          });
+          return;
+        }
+        await sendMessage(question, { secondOpinionModel: current.model });
+      }
       if (replayShouldStop()) return;
     }
   } finally {

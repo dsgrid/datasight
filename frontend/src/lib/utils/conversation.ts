@@ -144,7 +144,10 @@ export function replayConversationEvents(events: unknown[]): ConversationReplay 
 
     if (type === "user_message") {
       const content = stringValue(payload.text ?? payload.content);
-      messages.push({ type: "user_message", content });
+      const model = stringValue(payload.model);
+      messages.push(
+        model ? { type: "user_message", content, model } : { type: "user_message", content },
+      );
     } else if (type === "assistant_message") {
       const content = stringValue(payload.text ?? payload.content);
       messages.push({ type: "assistant_message", content });
@@ -191,6 +194,16 @@ export function replayConversationEvents(events: unknown[]): ConversationReplay 
           )
         : [];
       messages.push({ type: "suggestions", suggestions });
+    } else if (type === "second_opinion") {
+      const differences = stringValue(payload.differences);
+      const note = stringValue(payload.note);
+      messages.push({
+        type: "second_opinion",
+        turnId: stringValue(payload.turn_id),
+        sameResult: payload.same_result === true,
+        ...(note ? { note } : {}),
+        ...(differences ? { differences } : {}),
+      });
     } else if (type === "provenance") {
       messages.push({ type: "provenance", provenance: asProvenanceData(payload) });
     } else if (type === "error") {

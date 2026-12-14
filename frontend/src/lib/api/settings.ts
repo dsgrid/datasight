@@ -46,6 +46,41 @@ export async function saveLlmConfig(config: {
   return data;
 }
 
+export interface SecondOpinionStatus {
+  enabled: boolean;
+  provider: string;
+  model: string;
+  connected: boolean;
+  error: string;
+}
+
+function applySecondOpinion(data: SecondOpinionStatus): void {
+  if (settingsStore.llmConfig) {
+    settingsStore.llmConfig = {
+      ...settingsStore.llmConfig,
+      second_opinion: { enabled: data.enabled, provider: data.provider, model: data.model },
+    };
+  }
+}
+
+/** Configure the second-opinion model used for second opinions. */
+export async function saveSecondOpinionConfig(config: {
+  provider: string;
+  api_key?: string;
+  model?: string;
+  base_url?: string;
+}): Promise<SecondOpinionStatus> {
+  const data = await postJson<SecondOpinionStatus>("/api/settings/second-opinion-llm", config);
+  applySecondOpinion(data);
+  return data;
+}
+
+export async function turnOffSecondOpinion(): Promise<SecondOpinionStatus> {
+  const data = await postJson<SecondOpinionStatus>("/api/settings/second-opinion-llm", { enabled: false });
+  applySecondOpinion(data);
+  return data;
+}
+
 export interface HealthCheck {
   cached: boolean;
   [key: string]: unknown;

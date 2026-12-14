@@ -14,6 +14,7 @@
   let { open, onClose }: Props = $props();
 
   let healthData = $state<Record<string, unknown> | null>(null);
+  let secondOpinion = $derived(settingsStore.llmConfig?.second_opinion);
   let healthError = $state("");
 
   async function toggleSetting(
@@ -242,6 +243,27 @@
         </div>
         {#if !sessionStore.hosted}
           <LlmConfigForm compact />
+        {/if}
+      </div>
+
+      <!-- Second-opinion model -->
+      <div class="space-y-3">
+        <div class="flex items-center gap-2">
+          <h3 class="text-sm font-semibold text-text-primary">Second-Opinion Model</h3>
+          <span
+            class="text-xs px-2 py-0.5 rounded-full font-medium
+              {secondOpinion?.enabled ? 'bg-teal/10 text-teal' : 'bg-surface-alt text-text-secondary'}"
+          >
+            {secondOpinion?.enabled ? secondOpinion.model : "Off"}
+          </span>
+        </div>
+        <p class="text-xs text-text-secondary">
+          A second model you can ask the latest question again, to compare answers.
+          It doesn't see the first answer. A different provider is less likely to
+          make the same mistakes.
+        </p>
+        {#if !sessionStore.hosted}
+          <LlmConfigForm compact target="second_opinion" />
         {/if}
       </div>
 

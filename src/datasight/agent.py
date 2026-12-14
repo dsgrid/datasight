@@ -781,6 +781,38 @@ async def _log_query(
     )
 
 
+# About 2,000 tokens: enough for most aggregated results in full.
+RESULT_PREVIEW_CHARS = 8000
+
+
+def csv_preview(df: pd.DataFrame, limit: int = RESULT_PREVIEW_CHARS) -> str:
+    """``df`` as CSV for the model to read.
+
+    The whole result when it fits in ``limit`` characters. Otherwise whole
+    rows from the start and the end (rankings put the answer first, time
+    series put the latest values last), with a line saying how many rows
+    in between were left out.
+    """
+    csv = df.to_csv(index=False)
+    if len(csv) <= limit:
+        return csv
+    # Estimate how many rows fit, then shrink until the preview does.
+    rows = max(2, int(len(df) * limit / len(csv)))
+    while rows > 1:
+        head, tail = df.head(rows - rows // 2), df.tail(rows // 2)
+        omitted = len(df) - len(head) - len(tail)
+        text = (
+            head.to_csv(index=False)
+            + f"... {omitted} rows omitted ...\n"
+            + tail.to_csv(index=False, header=False)
+        )
+        if len(text) <= limit:
+            return text
+        rows = rows * 3 // 4 if rows > 4 else rows - 1
+    # Even one row is too wide: cut it.
+    return csv[:limit] + f"\n... (cut at {limit} characters of {len(df)} rows)"
+
+
 async def _execute_run_sql(
     input_data: dict[str, Any],
     run_sql: RunSql,
@@ -848,9 +880,7 @@ async def _execute_run_sql(
         )
 
     # Build success response
-    csv = df.to_csv(index=False)
-    preview = csv if len(csv) <= 500 else csv[:500] + "\n..."
-    result_text = f"{preview}\n\nReturned {len(df)} rows, {len(df.columns)} columns."
+    result_text = f"{csv_preview(df)}\n\nReturned {len(df)} rows, {len(df.columns)} columns."
     if result.truncated:
         reason = result.truncation_reason or "Result truncated by client-side cap."
         result_text += f"\n\n⚠ Partial result — {reason}"
@@ -947,7 +977,11 @@ async def _execute_visualize_data(
             layout["title"] = title
             resolved["layout"] = layout
         chart_html = build_chart_html(resolved, title)
-        result_text = f"Created chart: {title} ({len(df)} rows, {len(df.columns)} columns)."
+        # Include the data so the answer can quote the numbers in the chart.
+        result_text = (
+            f"Created chart: {title} ({len(df)} rows, {len(df.columns)} columns).\n\n"
+            f"{csv_preview(df)}"
+        )
 
         return ToolResult(
             result_text=result_text,

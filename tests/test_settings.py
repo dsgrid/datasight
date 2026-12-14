@@ -214,3 +214,44 @@ class TestSettingsFromEnv:
         """Ensure clean env for each test."""
         for var in _PROJECT_ENV_VARS:
             monkeypatch.delenv(var, raising=False)
+
+
+class TestSecondOpinionLlmSettings:
+    """The second-opinion model the web UI can ask for a second opinion."""
+
+    def test_off_by_default(self):
+        assert Settings.from_mapping({}).second_opinion_llm is None
+
+    def test_model_only_uses_primary_provider_and_keys(self):
+        settings = Settings.from_mapping(
+            {
+                "ANTHROPIC_API_KEY": "key",
+                "ANTHROPIC_MODEL": "primary",
+                "SECOND_OPINION_MODEL": "second-model",
+            }
+        )
+        second = settings.second_opinion_llm
+        assert second is not None
+        assert (second.provider, second.model, second.api_key) == (
+            "anthropic",
+            "second-model",
+            "key",
+        )
+        assert settings.llm.model == "primary"
+
+    def test_other_provider_uses_its_configured_model(self):
+        settings = Settings.from_mapping(
+            {
+                "OPENAI_API_KEY": "okey",
+                "OPENAI_MODEL": "gpt-x",
+                "SECOND_OPINION_LLM_PROVIDER": "openai",
+            }
+        )
+        second = settings.second_opinion_llm
+        assert second is not None
+        assert (second.provider, second.model, second.api_key) == ("openai", "gpt-x", "okey")
+        assert settings.llm.provider == "anthropic"
+
+    def test_invalid_provider(self):
+        with pytest.raises(ConfigurationError, match="SECOND_OPINION_LLM_PROVIDER"):
+            Settings.from_mapping({"SECOND_OPINION_LLM_PROVIDER": "nope"})

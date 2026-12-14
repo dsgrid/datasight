@@ -42,6 +42,7 @@ from datasight.agent import (
     TextDelta,
     ToolCalls,
     TurnEnd,
+    csv_preview,
     run_agent_turn,
     df_to_html_table,
     execute_tool,
@@ -71,6 +72,7 @@ from datasight.data_profile import (
     build_quality_overview,
     build_trend_overview,
 )
+from datasight.compare import compare_results
 from datasight.events import EventType
 from datasight.cost import build_cost_data, log_query_cost
 from datasight.exceptions import (
@@ -84,6 +86,7 @@ from datasight.llm import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     REASONING_BLOCK_TYPES,
     LLMClient,
+    TextBlock,
     ToolUseBlock,
     create_llm_client,
     drop_blocks,
@@ -157,7 +160,12 @@ from datasight.web.hosted import (
     project_catalog,
     request_user,
 )
-from datasight.sql_validation import build_measure_rule_map, build_schema_map, validate_sql
+from datasight.sql_validation import (
+    build_measure_rule_map,
+    build_schema_map,
+    is_read_only_query,
+    validate_sql,
+)
 from datasight.tidy import _detect_period_groups, analyze_tidy_patterns
 from datasight.tidy_llm import propose_reshapes
 from datasight.tidy_review import (
@@ -380,6 +388,10 @@ class AppState:
         self.system_prompt: str = ""
         self.model: str = "claude-haiku-5-5"
         self.llm_provider: str = "anthropic"
+        # Second-opinion model for "Ask another model"; None when not configured.
+        self.second_opinion_client: LLMClient | None = None
+        self.second_opinion_model: str = ""
+        self.second_opinion_provider: str = ""
         self.db: ProjectDB | None = None
         # The user's stores, so every read and write is scoped to self.user.
         self._user_stores: dict[str, _UserStores] = {}
@@ -441,6 +453,9 @@ class AppState:
         self.llm_client = None
         self.model = ""
         self.llm_provider = ""
+        self.second_opinion_client = None
+        self.second_opinion_model = ""
+        self.second_opinion_provider = ""
         # Don't close: a chat turn may still be saving through it in a thread.
         # The connection closes when the last reference goes away.
         self.db = None
@@ -683,6 +698,29 @@ def init_llm_client(state: AppState, settings: Settings | None = None) -> None:
         state.llm_client = None
         state.model = ""
         state.llm_provider = ""
+
+
+def init_second_opinion_client(state: AppState, settings: Settings | None = None) -> None:
+    """Initialize the second-opinion model's client from ``settings`` (default: the environment)."""
+    settings = settings or Settings.from_env()
+    state.second_opinion_client = None
+    state.second_opinion_model = ""
+    state.second_opinion_provider = ""
+    second = settings.second_opinion_llm
+    if second is None:
+        return
+    try:
+        state.second_opinion_client = create_llm_client(
+            provider=second.provider,
+            api_key=second.api_key,
+            base_url=second.base_url,
+            timeout=second.timeout,
+            model=second.model,
+        )
+        state.second_opinion_model = second.model
+        state.second_opinion_provider = second.provider
+    except (LLMError, ConfigurationError) as e:
+        logger.warning(f"Failed to initialize the second-opinion LLM client: {e}")
 
 
 async def _build_project_health(state: AppState) -> dict[str, Any]:  # noqa: C901
@@ -980,6 +1018,9 @@ _SHARED_PROJECT_FIELDS = (
     "llm_client",
     "model",
     "llm_provider",
+    "second_opinion_client",
+    "second_opinion_model",
+    "second_opinion_provider",
     "sql_dialect",
     "sql_runner",
     "project_dir",
@@ -1028,6 +1069,7 @@ async def _load_project_resources(project_dir: str, state: AppState) -> None:  #
 
     # Reinitialize LLM client
     init_llm_client(state, settings)
+    init_second_opinion_client(state, settings)
     if state.llm_client is None:
         msg = "Failed to initialize LLM client. Check API key and provider settings."
         raise ProjectError(msg)
@@ -1380,15 +1422,125 @@ def _truncate_session_at_turn(
     del messages[msg_cut:]
 
 
+def _final_sql(events: list[dict[str, Any]]) -> str | None:
+    """The last query in ``events`` that ran without error (maps excluded)."""
+    for evt in reversed(events):
+        data = evt.get("data") or {}
+        if (
+            evt.get("event") == EventType.TOOL_DONE
+            and data.get("tool") in ("run_sql", "visualize_data")
+            and data.get("sql")
+            and not data.get("error")
+        ):
+            return data["sql"]
+    return None
+
+
+def _first_answer_start(events: list[dict[str, Any]], turn_start: int) -> int | None:
+    """Where the first answer to the question re-asked at ``turn_start`` begins."""
+    question = events[turn_start]["data"]["text"]
+    start = None
+    for i in range(turn_start - 1, -1, -1):
+        evt = events[i]
+        if evt.get("event") == EventType.USER_MESSAGE:
+            if (evt.get("data") or {}).get("text") != question:
+                break
+            start = i
+    return start
+
+
+async def _rerun_answers(
+    state: AppState, first_sql: str, second_sql: str
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Rerun two answers' final queries.
+
+    The SQL comes from saved events, and an imported session can hold any
+    SQL there, so only read-only queries run, on a read-only connection.
+    """
+    if state.sql_runner is None:
+        msg = "No database connection."
+        raise ConfigurationError(msg)
+    for sql in (first_sql, second_sql):
+        if not is_read_only_query(sql, state.sql_dialect):
+            msg = "An answer's saved SQL is not a read-only query, so it was not rerun."
+            raise ConfigurationError(msg)
+    async with uncached_read_only(state.sql_runner) as runner:
+        return await runner.run_sql(first_sql), await runner.run_sql(second_sql)
+
+
+async def _compare_second_opinion(
+    state: AppState, events: list[dict[str, Any]], turn_start: int, turn_id: str
+) -> dict[str, Any] | None:
+    """Compare a second opinion's final query result with the first answer's.
+
+    Returns None when either answer has no query result to compare.
+    """
+    first_start = _first_answer_start(events, turn_start)
+    if first_start is None or state.sql_runner is None:
+        return None
+    first_end = next(
+        i
+        for i in range(first_start + 1, turn_start + 1)
+        if events[i].get("event") == EventType.USER_MESSAGE
+    )
+    first_sql = _final_sql(events[first_start:first_end])
+    second_sql = _final_sql(events[turn_start:])
+    if not first_sql or not second_sql:
+        return None
+    try:
+        first, second = await _rerun_answers(state, first_sql, second_sql)
+    except Exception:
+        logger.exception("Could not rerun the queries to compare a second opinion")
+        return None
+    # Either result may have extra columns.
+    same, detail = compare_results(second, first)
+    if not same:
+        same, detail = compare_results(first, second)
+    # What the match allowed (units, rounding, relabeling), from "... match (notes)":
+    # shown to the user, since a x1000 difference can be a units bug.
+    note = detail.partition(" match (")[2].removesuffix(")") if same else ""
+    return {
+        "turn_id": turn_id,
+        "first_sql": first_sql,
+        "second_sql": second_sql,
+        "same_result": same,
+        **({"note": note} if note else {}),
+    }
+
+
+_SECOND_OPINION_PROMPT = (
+    "\n\n## Second opinion\n"
+    "The user is asking you this question again to compare your answer with "
+    "another model's. Do not ask a clarifying question: answer the most "
+    "reasonable reading of the question, and say which reading you chose."
+)
+
+
 async def generate_chat_response(  # noqa: C901
     message: str,
     session_id: str,
     state: AppState,
     request: Request | None = None,
     truncate_before_turn: int | None = None,
+    second_opinion: bool = False,
 ) -> AsyncIterator[str]:
-    """Generate SSE events for a chat message."""
-    if state.llm_client is None:
+    """Generate SSE events for a chat message.
+
+    With ``second_opinion``, the second-opinion model answers the latest
+    question again, as a new turn. It sees the conversation before that
+    question but not the answer it is a second opinion on.
+    """
+    llm_client, model, provider = state.llm_client, state.model, state.llm_provider
+    if second_opinion:
+        llm_client, model, provider = (
+            state.second_opinion_client,
+            state.second_opinion_model,
+            state.second_opinion_provider,
+        )
+        if llm_client is None:
+            msg = "No second-opinion model configured. Open Settings to choose one."
+            raise ConfigurationError(msg)
+    if llm_client is None:
         msg = "LLM not configured. Open Settings to add your API key."
         raise ConfigurationError(msg)
 
@@ -1404,13 +1556,55 @@ async def generate_chat_response(  # noqa: C901
         _truncate_session_at_turn(messages, evt_log_pre, truncate_before_turn)
         if conv and truncate_before_turn == 0:
             conv["title"] = "Untitled"
+    trim = state.trim_messages
+    if second_opinion:
+        starts = [
+            i
+            for i, m in enumerate(messages)
+            if m.get("role") == "user" and isinstance(m.get("content"), str)
+        ]
+        if not starts:
+            msg = "There is no question to ask another model."
+            raise ConfigurationError(msg)
+        # Re-ask the latest question; hide every answer to it from the model.
+        message = messages[starts[-1]]["content"]
+        while len(starts) > 1 and messages[starts[-2]]["content"] == message:
+            starts.pop()
+        hide_start, hide_end = starts[-1], len(messages)
+
+        def trim(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            # Claude ties reasoning to the system prompt and messages it was
+            # written after, and can reject it once they change. This view
+            # changes both, so send no reasoning from before this turn.
+            earlier = drop_blocks(history[:hide_start], REASONING_BLOCK_TYPES)
+            return state.trim_messages(earlier + history[hide_end:])
+
+    turn_first = len(messages)
+
+    def drop_second_opinion_reasoning() -> None:
+        """Remove a finished second opinion's reasoning from the saved history.
+
+        It was written in the view above, so it is valid in no later request,
+        which sends the first answer and the usual system prompt again.
+        """
+        if second_opinion:
+            messages[turn_first:] = drop_blocks(messages[turn_first:], REASONING_BLOCK_TYPES)
+
     messages.append({"role": "user", "content": message})
     turn_id = str(uuid.uuid4())
     tool_provenance: list[dict[str, Any]] = []
 
     evt_log = evt_log_pre
+    turn_start = len(evt_log)
     evt_log.append(
-        {"event": EventType.USER_MESSAGE, "data": {"text": message, "turn_id": turn_id}}
+        {
+            "event": EventType.USER_MESSAGE,
+            "data": {
+                "text": message,
+                "turn_id": turn_id,
+                **({"model": model} if second_opinion else {}),
+            },
+        }
     )
 
     if conv and conv["title"] == "Untitled":
@@ -1461,22 +1655,22 @@ async def generate_chat_response(  # noqa: C901
 
     async def log_turn_cost(usage: Any, api_calls: int) -> dict[str, Any]:
         log_query_cost(
-            state.model,
+            model,
             api_calls,
             usage.input_tokens,
             usage.output_tokens,
             cache_creation_input_tokens=usage.cache_creation_input_tokens,
             cache_read_input_tokens=usage.cache_read_input_tokens,
-            provider=state.llm_provider,
+            provider=provider,
         )
         cost_data = build_cost_data(
-            state.model,
+            model,
             api_calls,
             usage.input_tokens,
             usage.output_tokens,
             cache_creation_input_tokens=usage.cache_creation_input_tokens,
             cache_read_input_tokens=usage.cache_read_input_tokens,
-            provider=state.llm_provider,
+            provider=provider,
         )
         if state.query_logger:
             await asyncio.to_thread(
@@ -1504,15 +1698,15 @@ async def generate_chat_response(  # noqa: C901
             logger.exception("Failed to log the cost of an unfinished turn")
 
     turn = run_agent_turn(
-        llm_client=state.llm_client,
-        model=state.model,
-        system_prompt=state.system_prompt,
+        llm_client=llm_client,
+        model=model,
+        system_prompt=state.system_prompt + (_SECOND_OPINION_PROMPT if second_opinion else ""),
         messages=messages,
         tools=WEB_TOOLS,
         max_tokens=state.max_output_tokens,
         max_cost_usd=state.max_cost_usd_per_turn,
-        provider=state.llm_provider,
-        trim=state.trim_messages,
+        provider=provider,
+        trim=trim,
     )
     try:
         async for event in turn:
@@ -1624,7 +1818,7 @@ async def generate_chat_response(  # noqa: C901
                             _build_tool_provenance(
                                 turn_id=turn_id,
                                 question=message,
-                                model=state.model,
+                                model=model,
                                 dialect=state.sql_dialect,
                                 project_dir=state.project_dir or "",
                                 tool_call_id=block.id,
@@ -1635,6 +1829,7 @@ async def generate_chat_response(  # noqa: C901
     except Exception as e:
         # Lets the turn record results for tool calls it was waiting on.
         await turn.aclose()
+        drop_second_opinion_reasoning()
         if isinstance(e, LLMError):
             logger.error(f"LLM API error: {e}")
         else:
@@ -1652,10 +1847,12 @@ async def generate_chat_response(  # noqa: C901
         # in a cancelled scope every await here would be cancelled too.
         with anyio.CancelScope(shield=True):
             await turn.aclose()
+            drop_second_opinion_reasoning()
             await state.save_session(session_id)
             await log_early_end_cost()
         raise
 
+    drop_second_opinion_reasoning()
     if turn_end is None:
         # Cancelled: the client is gone, so there is no one to send the rest to.
         logger.info(f"[chat] Client disconnected, stopped generation for session {session_id}")
@@ -1677,7 +1874,7 @@ async def generate_chat_response(  # noqa: C901
     provenance = _build_turn_provenance(
         turn_id=turn_id,
         question=message,
-        model=state.model,
+        model=model,
         dialect=state.sql_dialect,
         project_dir=state.project_dir or "",
         tools=tool_provenance,
@@ -1691,6 +1888,13 @@ async def generate_chat_response(  # noqa: C901
     evt_log.append({"event": EventType.PROVENANCE, "data": provenance})
     await state.save_session(session_id)
     yield f"event: {EventType.PROVENANCE}\ndata: {json.dumps(provenance)}\n\n"
+
+    if second_opinion:
+        comparison = await _compare_second_opinion(state, evt_log, turn_start, turn_id)
+        if comparison is not None:
+            evt_log.append({"event": EventType.SECOND_OPINION, "data": comparison})
+            await state.save_session(session_id)
+            yield f"event: {EventType.SECOND_OPINION}\ndata: {json.dumps(comparison)}\n\n"
 
     # Cache complete first-turn answers
     if is_first_turn and turn_end.reason == "end_turn":
@@ -2186,6 +2390,7 @@ async def _explore_files(request: Request, state: AppState) -> dict[str, Any]:
 
         # Try to initialize LLM client (not required for data loading)
         init_llm_client(state)
+        init_second_opinion_client(state, settings)
 
         # Apply app settings
         state.confirm_sql = settings.app.confirm_sql
@@ -4391,6 +4596,7 @@ async def get_llm_settings(state: AppState = Depends(get_state)):
             "connected": connected,
             "env_keys": {},
             "env_models": {},
+            "second_opinion": _second_opinion_info(llm_state),
         }
     provider = os.environ.get("LLM_PROVIDER", "anthropic")
 
@@ -4421,6 +4627,16 @@ async def get_llm_settings(state: AppState = Depends(get_state)):
             "ollama": os.environ.get("OLLAMA_MODEL", ""),
             "openai": os.environ.get("OPENAI_MODEL", ""),
         },
+        "second_opinion": _second_opinion_info(state),
+    }
+
+
+def _second_opinion_info(state: AppState) -> dict[str, Any]:
+    """The second-opinion model as the settings UI shows it."""
+    return {
+        "enabled": state.second_opinion_client is not None,
+        "provider": state.second_opinion_provider,
+        "model": state.second_opinion_model,
     }
 
 
@@ -4459,26 +4675,9 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
     async with state.state_lock:
         # Set environment variables for the chosen provider
         os.environ["LLM_PROVIDER"] = provider
-
-        if provider == "anthropic":
-            if api_key:
-                os.environ["ANTHROPIC_API_KEY"] = api_key
-            if model:
-                os.environ["ANTHROPIC_MODEL"] = model
-            if base_url:
-                os.environ["ANTHROPIC_BASE_URL"] = base_url
-        elif provider == "ollama":
-            if model:
-                os.environ["OLLAMA_MODEL"] = model
-            if base_url:
-                os.environ["OLLAMA_BASE_URL"] = base_url
-        elif provider == "openai":
-            if api_key:
-                os.environ["OPENAI_API_KEY"] = api_key
-            if model:
-                os.environ["OPENAI_MODEL"] = model
-            if base_url:
-                os.environ["OPENAI_BASE_URL"] = base_url
+        _set_provider_env(provider, api_key=api_key, base_url=base_url)
+        if model:
+            os.environ[f"{provider.upper()}_MODEL"] = model
 
         # Reinitialize LLM client
         init_llm_client(state)
@@ -4493,21 +4692,12 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
     # Validate the connection with a lightweight test request
     error_msg = ""
     if connected and state.llm_client is not None:
-        try:
-            await state.llm_client.create_message(
-                model=state.model,
-                # The Responses API's minimum. Thinking models may stop at the
-                # limit without answering, which still proves the connection.
-                max_tokens=16,
-                system="Reply with OK.",
-                messages=[{"role": "user", "content": "ping"}],
-                tools=[],
-            )
-            logger.info(f"LLM configured: provider={provider}, model={state.model}")
-        except Exception as e:
-            error_msg = str(e)
-            logger.warning(f"LLM validation failed for provider={provider}: {e}")
+        error_msg = await _ping_llm(state.llm_client, state.model)
+        if error_msg:
+            logger.warning(f"LLM validation failed for provider={provider}: {error_msg}")
             connected = False
+        else:
+            logger.info(f"LLM configured: provider={provider}, model={state.model}")
     else:
         logger.warning(f"LLM configuration failed for provider={provider}")
 
@@ -4518,6 +4708,7 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
         "has_api_key": _has_llm_api_key(),
         "base_url": "",
         "error": error_msg if not connected else "",
+        "second_opinion": _second_opinion_info(state),
         "env_keys": {
             "anthropic": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
             "ollama": True,
@@ -4529,6 +4720,84 @@ async def update_llm_settings(request: Request, state: AppState = Depends(get_st
             "openai": os.environ.get("OPENAI_MODEL", ""),
         },
     }
+
+
+def _set_provider_env(provider: str, *, api_key: str = "", base_url: str = "") -> None:
+    """Store a provider's API key and base URL in the environment (local mode only)."""
+    if api_key and provider in ("anthropic", "openai"):
+        os.environ[f"{provider.upper()}_API_KEY"] = api_key
+    if base_url:
+        os.environ[f"{provider.upper()}_BASE_URL"] = base_url
+
+
+async def _ping_llm(client: LLMClient, model: str) -> str:
+    """Send a tiny request; return the error message, or "" if it worked."""
+    try:
+        await client.create_message(
+            model=model,
+            # The Responses API's minimum. Thinking models may stop at the
+            # limit without answering, which still proves the connection.
+            max_tokens=16,
+            system="Reply with OK.",
+            messages=[{"role": "user", "content": "ping"}],
+            tools=[],
+        )
+    except Exception as e:
+        return str(e)
+    return ""
+
+
+@app.post("/api/settings/second-opinion-llm")
+async def update_second_opinion_settings(request: Request, state: AppState = Depends(get_state)):
+    """Configure or turn off the second-opinion model.
+
+    Request body:
+        enabled: false turns the second-opinion model off.
+        provider: "anthropic" | "ollama" | "openai"
+        model: model name (default: the provider's configured model)
+        api_key, base_url: optional; shared with the primary model's provider settings
+    """
+    body = await request.json()
+    if body.get("enabled") is False:
+        async with state.state_lock:
+            os.environ.pop("SECOND_OPINION_LLM_PROVIDER", None)
+            os.environ.pop("SECOND_OPINION_MODEL", None)
+            init_second_opinion_client(state)
+        return {**_second_opinion_info(state), "connected": False, "error": ""}
+
+    provider = body.get("provider", "anthropic")
+    if not isinstance(provider, str) or provider not in SUPPORTED_PROVIDERS:
+        valid = ", ".join(sorted(SUPPORTED_PROVIDERS))
+        raise HTTPException(
+            status_code=400, detail=f"Unknown LLM provider {provider!r}. Choose one of: {valid}."
+        )
+    model = str(body.get("model") or "").strip()
+    async with state.state_lock:
+        os.environ["SECOND_OPINION_LLM_PROVIDER"] = provider
+        if model:
+            os.environ["SECOND_OPINION_MODEL"] = model
+        else:
+            os.environ.pop("SECOND_OPINION_MODEL", None)
+        _set_provider_env(
+            provider, api_key=body.get("api_key") or "", base_url=body.get("base_url") or ""
+        )
+        try:
+            init_second_opinion_client(state)
+        except ConfigurationError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+    error_msg = "Failed to create the client. Check the API key and settings."
+    if state.second_opinion_client is not None:
+        error_msg = await _ping_llm(state.second_opinion_client, state.second_opinion_model)
+    if error_msg:
+        logger.warning(
+            f"Second-opinion LLM validation failed for provider={provider}: {error_msg}"
+        )
+    else:
+        logger.info(
+            f"Second-opinion LLM configured: provider={provider}, model={state.second_opinion_model}"
+        )
+    return {**_second_opinion_info(state), "connected": not error_msg, "error": error_msg}
 
 
 @app.post("/api/sql-confirm/{request_id}")
@@ -4620,6 +4889,7 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
     body = await request.json()
     message = body.get("message", "").strip()
     session_id = body.get("session_id", "default")
+    second_opinion = body.get("second_opinion") is True
     truncate_raw = body.get("truncate_before_turn")
     truncate_before_turn: int | None = None
     if truncate_raw is not None:
@@ -4661,12 +4931,7 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
         )
 
     # Conversation ids are unique per project; ephemeral sessions are per user.
-    lock_key = (
-        ("project", state.project_dir, session_id)
-        if state.conversations
-        else ("user", state.user, session_id)
-    )
-    session_lock = _session_locks.setdefault(lock_key, asyncio.Lock())
+    session_lock = _session_lock(state, session_id)
 
     async def locked_generator() -> AsyncGenerator[str, None]:
         async with session_lock:
@@ -4677,6 +4942,7 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
                     state,
                     request=request,
                     truncate_before_turn=truncate_before_turn,
+                    second_opinion=second_opinion,
                 ):
                     yield event
             except Exception as exc:
@@ -4685,6 +4951,145 @@ async def chat(request: Request, state: AppState = Depends(get_state)):
                 yield "event: done\ndata: {}\n\n"
 
     return _throttled_stream(state, locked_generator)
+
+
+def _session_lock(state: AppState, session_id: str) -> asyncio.Lock:
+    # Conversation ids are unique per project; ephemeral sessions are per user.
+    lock_key = (
+        ("project", state.project_dir, session_id)
+        if state.conversations
+        else ("user", state.user, session_id)
+    )
+    return _session_locks.setdefault(lock_key, asyncio.Lock())
+
+
+DIFFERENCES_PROMPT = """\
+Two models answered the same question about a database, each with its own \
+SQL query. Explain why their results differ.
+
+List only differences that change the numbers: which rows each query \
+includes (filters, codes or categories in one list but not the other, time \
+range, joins that drop or duplicate rows), how it aggregates, and units. Be \
+specific: name the codes, tables and values involved, and say roughly how \
+much each difference moves the result when you can tell. Put the biggest \
+difference first. Do not mention differences that leave the numbers \
+unchanged, such as query structure, column names, extra columns or row \
+order. Do not say which answer is right.
+
+If the results differ only in presentation, say so in one sentence. \
+Otherwise answer with at most 5 short Markdown bullets."""
+
+
+def _result_sample(df: pd.DataFrame) -> str:
+    return f"{len(df)} rows x {df.shape[1]} columns:\n{csv_preview(df, limit=4000)}"
+
+
+async def _describe_differences(state: AppState, session_id: str, turn_id: str) -> str:
+    """Have the second-opinion model describe how a second opinion differs."""
+    if state.conversations is None:
+        msg = "Comparing answers needs a saved conversation."
+        raise ConfigurationError(msg)
+    client = state.second_opinion_client
+    if client is None or state.sql_runner is None:
+        msg = "No second-opinion model configured. Open Settings to choose one."
+        raise ConfigurationError(msg)
+    conv = await asyncio.to_thread(state.conversations.get, session_id)
+    evt = next(
+        (
+            e
+            for e in conv["events"]
+            if e.get("event") == EventType.SECOND_OPINION
+            and (e.get("data") or {}).get("turn_id") == turn_id
+        ),
+        None,
+    )
+    if evt is None:
+        msg = "That second opinion has no query results to compare."
+        raise ConfigurationError(msg)
+    data = evt["data"]
+    if data.get("differences"):
+        return data["differences"]
+    question = next(
+        e["data"]["text"]
+        for e in conv["events"]
+        if e.get("event") == EventType.USER_MESSAGE and e["data"].get("turn_id") == turn_id
+    )
+    first, second = await _rerun_answers(state, data["first_sql"], data["second_sql"])
+    prompt = (
+        f"Question: {question}\n\n"
+        f"First answer's SQL:\n{data['first_sql'].strip()}\n\n"
+        f"First answer's result: {_result_sample(first)}\n"
+        f"Second answer's SQL:\n{data['second_sql'].strip()}\n\n"
+        f"Second answer's result: {_result_sample(second)}"
+    )
+    model, provider = state.second_opinion_model, state.second_opinion_provider
+    response = await client.create_message(
+        model=model,
+        system=DIFFERENCES_PROMPT,
+        messages=[{"role": "user", "content": prompt}],
+        tools=[],
+        # Room for thinking: current models may think by default.
+        max_tokens=4096,
+    )
+    usage = response.usage
+    tokens: dict[str, Any] = {
+        "cache_creation_input_tokens": usage.cache_creation_input_tokens,
+        "cache_read_input_tokens": usage.cache_read_input_tokens,
+        "provider": provider,
+    }
+    log_query_cost(model, 1, usage.input_tokens, usage.output_tokens, **tokens)
+    if state.query_logger:
+        cost = build_cost_data(model, 1, usage.input_tokens, usage.output_tokens, **tokens)
+        await asyncio.to_thread(
+            state.query_logger.log_cost,
+            session_id=session_id,
+            user_question=question,
+            api_calls=1,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cache_creation_input_tokens=usage.cache_creation_input_tokens,
+            cache_read_input_tokens=usage.cache_read_input_tokens,
+            estimated_cost=cost.get("estimated_cost"),
+            turn_id=turn_id,
+        )
+    text = "".join(b.text for b in response.content if isinstance(b, TextBlock)).strip()
+    data["differences"] = text
+    await state.save_session(session_id)
+    return text
+
+
+@app.post("/api/second-opinion/differences")
+async def second_opinion_differences(request: Request, state: AppState = Depends(get_state)):
+    """Describe how a second opinion differs from the first answer, as one SSE event.
+
+    Request body: session_id, turn_id (the second opinion's turn).
+    """
+    body = await request.json()
+    session_id = body.get("session_id", "default")
+    turn_id = str(body.get("turn_id") or "")
+    try:
+        validate_session_id(session_id)
+    except InvalidSessionIdError:
+        raise HTTPException(status_code=400, detail="Invalid session ID") from None
+    owner = (
+        await asyncio.to_thread(state.conversations.owner_of, session_id)
+        if state.conversations
+        else None
+    )
+    if owner not in (None, state.user):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    async def events() -> AsyncGenerator[str, None]:
+        async with _session_lock(state, session_id):
+            try:
+                text = await _describe_differences(state, session_id, turn_id)
+            except Exception as exc:
+                logger.exception("Describing second-opinion differences failed")
+                yield f"event: {EventType.ERROR}\ndata: {json.dumps({'error': str(exc)})}\n\n"
+                return
+            yield f"event: differences\ndata: {json.dumps({'text': text})}\n\n"
+
+    return _throttled_stream(state, events)
 
 
 _turn_limiter = TurnLimiter()

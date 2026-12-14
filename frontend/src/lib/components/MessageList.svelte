@@ -16,7 +16,28 @@
   import ClarifyOptions from "./ClarifyOptions.svelte";
   import StarterOverview from "./StarterOverview.svelte";
   import RunDetails from "./RunDetails.svelte";
+  import SecondOpinionNote from "./SecondOpinionNote.svelte";
   import { tick } from "svelte";
+
+  // The latest question, offered to the second-opinion model.
+  let askModel = $derived(
+    settingsStore.llmConfig?.second_opinion?.enabled
+      ? settingsStore.llmConfig.second_opinion.model
+      : "",
+  );
+  // Empty after a second opinion: ask again from the first answer's turn only.
+  let latestQuestion = $derived.by(() => {
+    for (let i = chatStore.messages.length - 1; i >= 0; i--) {
+      const m = chatStore.messages[i];
+      if (m.type === "user_message") return m.model ? "" : m.content;
+    }
+    return "";
+  });
+
+  function askSecondOpinion() {
+    if (chatStore.isBusy || !latestQuestion) return;
+    sendMessage(latestQuestion, { secondOpinionModel: askModel });
+  }
 
   interface Props {
     exportMode?: boolean;
@@ -81,10 +102,12 @@
     if (turnIdx == null || turnIdx < 0) return;
 
     // Capture every later user prompt before truncating locally.
-    const subsequent: string[] = [];
+    const subsequent: { content: string; model?: string }[] = [];
     for (let i = index + 1; i < chatStore.messages.length; i++) {
       const msg = chatStore.messages[i];
-      if (msg.type === "user_message") subsequent.push(msg.content);
+      if (msg.type === "user_message") {
+        subsequent.push({ content: msg.content, model: msg.model });
+      }
     }
 
     chatStore.messages = chatStore.messages.slice(0, index);
@@ -197,6 +220,11 @@
       {/if}
       <div class="flex-1 min-w-0">
     {#if event.type === "user_message"}
+      {#if event.model}
+        <div class="text-xs text-text-secondary text-right" style="margin-bottom: 4px;">
+          Second opinion from {event.model}
+        </div>
+      {/if}
       <MessageBubble
         role="user"
         content={event.content}
@@ -283,6 +311,13 @@
         style="color: var(--orange); background: rgba(254,93,38,0.06); border-color: rgba(254,93,38,0.2); font-size: 0.85rem;">
         {event.error}
       </div>
+    {:else if event.type === "second_opinion"}
+      <SecondOpinionNote
+        turnId={event.turnId}
+        sameResult={event.sameResult}
+        note={event.note}
+        differences={event.differences}
+      />
     {:else if event.type === "typing"}
       <div class="w-full mb-4 animate-fade-in">
         <div class="inline-flex px-4 py-3">
@@ -297,4 +332,18 @@
       </div>
     </div>
   {/each}
+
+  {#if askModel && latestQuestion && !chatStore.isBusy && !exportMode}
+    <div class="mb-4">
+      <button
+        onclick={askSecondOpinion}
+        title="Ask the latest question again with the second-opinion model. It won't see this answer."
+        class="text-xs border border-border bg-surface text-text-secondary cursor-pointer
+          hover:border-teal hover:text-teal transition-colors"
+        style="padding: 4px 10px; border-radius: 6px; font-family: inherit;"
+      >
+        Ask {askModel}
+      </button>
+    </div>
+  {/if}
 </div>

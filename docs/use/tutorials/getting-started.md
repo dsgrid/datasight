@@ -64,7 +64,7 @@ Type a question in the chat input — try one of these:
 
 - *What are the top 10 power plants by total generation?*
 - *Show me the monthly trend of wind generation*
-- *Compare coal vs natural gas generation over time*
+- *Compare monthly coal vs natural gas generation*
 
 datasight writes SQL, runs it, and returns a table or an interactive chart.
 Click **Pin** on any result to add it to the dashboard.

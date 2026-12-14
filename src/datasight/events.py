@@ -24,3 +24,4 @@ class EventType(StrEnum):
     CONFIRM_RESPONSE = "confirm_response"
     CACHE_HIT = "cache_hit"
     PROVENANCE = "provenance"
+    SECOND_OPINION = "second_opinion"
