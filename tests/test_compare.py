@@ -181,3 +181,18 @@ def test_compare_rounded_ties_match_in_either_column_order():
     assert not compare_results(
         pd.DataFrame({"net_generation_mwh": [100, 101], "fuel": ["B", "A"]}), reference
     )[0]
+
+
+def test_compare_pandas_na_is_null():
+    nullable = pd.DataFrame({"n": pd.array([1, pd.NA], dtype="Int64")})
+    floats = pd.DataFrame({"n": [1.0, float("nan")]})
+    assert compare_results(nullable, floats)[0]
+    assert compare_results(floats, nullable)[0]
+
+
+def test_compare_gives_up_on_a_factorial_column_search():
+    # 14 reference columns compete for 13 generated ones: 13! dead ends.
+    reference = pd.DataFrame({f"r{i}": [0, 0] for i in range(14)})
+    generated = pd.DataFrame({**{f"g{i}": [0, 0] for i in range(13)}, "x": [5, 5]})
+    passed, detail = compare_results(generated, reference)
+    assert not passed and "no generated column has the values" in detail

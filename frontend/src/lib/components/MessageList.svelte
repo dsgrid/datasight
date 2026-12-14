@@ -313,7 +313,6 @@
       </div>
     {:else if event.type === "second_opinion"}
       <SecondOpinionNote
-        index={idx}
         turnId={event.turnId}
         sameResult={event.sameResult}
         note={event.note}

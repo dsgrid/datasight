@@ -30,7 +30,7 @@ def _normalize(value: Any) -> float | str | None:
     dates become ISO strings, so ``EXTRACT(year ...)`` and ``strftime('%Y', ...)``
     compare equal.
     """
-    if value is None:
+    if value is None or value is pd.NA:  # pd.NA: NULL in pandas' nullable dtypes
         return None
     if isinstance(value, float | np.floating) and math.isnan(value):
         return None
@@ -258,21 +258,34 @@ def _match_relabeled(
     return None
 
 
-# ponytail: at most this many column mappings are tried against the rows. More
-# only matter when several columns hold the same values; raise it if that bites.
+# ponytail: at most this many column mappings are tried against the rows, and
+# this many steps spent looking for them. More only matter when many columns
+# hold the same values, where the pairings grow factorially; a comparison that
+# runs out fails. Raise them, or check feasibility first, if that bites.
 _MAX_MAPPINGS = 24
+_MAX_SEARCH_STEPS = 5000
 
 
 def _assignments(
-    candidates: list[list[tuple[int, _Fit]]], cols: list[int], used: frozenset[int] = frozenset()
+    candidates: list[list[tuple[int, _Fit]]],
+    cols: list[int],
+    used: frozenset[int] = frozenset(),
+    steps: list[int] | None = None,
 ) -> Iterator[dict[int, tuple[int, _Fit]]]:
-    """Every way to give each of ``cols`` a distinct candidate, preferred candidates first."""
+    """Ways to give each of ``cols`` a distinct candidate, preferred candidates first.
+
+    Stops after ``_MAX_SEARCH_STEPS`` steps, dead ends included.
+    """
+    steps = [_MAX_SEARCH_STEPS] if steps is None else steps
     if not cols:
         yield {}
         return
     for j, fit in candidates[cols[0]]:
+        if steps[0] <= 0:
+            return
         if j not in used:
-            for rest in _assignments(candidates, cols[1:], used | {j}):
+            steps[0] -= 1
+            for rest in _assignments(candidates, cols[1:], used | {j}, steps):
                 yield {cols[0]: (j, fit), **rest}
 
 
@@ -343,7 +356,8 @@ def _match_columns(  # noqa: C901
                     problem = unmatched(i)
                     break
                 taken.add(free[0])
-        yield problem
+        # Never empty: an empty message would read as a match.
+        yield problem or "too many columns hold the same values to pair them up"
 
 
 def _format_row(row: tuple[float | str | None, ...]) -> str:

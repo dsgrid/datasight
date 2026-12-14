@@ -517,10 +517,22 @@ export async function replayFromEdit(
     let question = editedPrompt;
     for (const prompt of subsequentPrompts) {
       const { content, model } = typeof prompt === "string" ? { content: prompt } : prompt;
-      // A second opinion is re-asked of the second-opinion model. The server
-      // re-asks the latest question, which may be the edited one, so show that.
-      if (model) await sendMessage(question, { secondOpinionModel: model });
-      else await sendMessage((question = content));
+      if (!model) {
+        await sendMessage((question = content));
+      } else {
+        // A second opinion is re-asked as one. The server re-asks the latest
+        // question (maybe the edited one) of the model configured now, so show
+        // those, not the question and model the turn had before.
+        const current = settingsStore.llmConfig?.second_opinion;
+        if (!current?.enabled) {
+          chatStore.pushMessage({
+            type: "error",
+            error: `Replay stopped: no second-opinion model is configured to re-ask ${model}'s second opinion.`,
+          });
+          return;
+        }
+        await sendMessage(question, { secondOpinionModel: current.model });
+      }
       if (replayShouldStop()) return;
     }
   } finally {

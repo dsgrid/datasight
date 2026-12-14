@@ -4,14 +4,13 @@
   import { renderMarkdown } from "$lib/utils/markdown";
 
   interface Props {
-    index: number;
     turnId: string;
     sameResult: boolean;
     note?: string;
     differences?: string;
   }
 
-  let { index, turnId, sameResult, note, differences }: Props = $props();
+  let { turnId, sameResult, note, differences }: Props = $props();
   let loading = $state(false);
   let error = $state("");
 
@@ -20,9 +19,10 @@
     error = "";
     try {
       const text = await describeDifferences(turnId);
-      // Keep it on the message so it stays when the list re-renders.
-      chatStore.messages = chatStore.messages.map((m, i) =>
-        i === index && m.type === "second_opinion" ? { ...m, differences: text } : m,
+      // Keep it on the message so it stays when the list re-renders. Found by
+      // turn id: the list may be another conversation's by the time this returns.
+      chatStore.messages = chatStore.messages.map((m) =>
+        m.type === "second_opinion" && m.turnId === turnId ? { ...m, differences: text } : m,
       );
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
