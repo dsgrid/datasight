@@ -156,6 +156,11 @@ your project directory.
     1,500–2,500 tokens before your schema is added, and the rest has to
     hold the schema, question, SQL and results.
 
+    Ollama picks its default context window from the machine's memory (4K,
+    32K or 256K tokens), whatever the model supports. `ollama ps` shows the
+    window a loaded model is using. To set it yourself, start the Ollama
+    server with `OLLAMA_CONTEXT_LENGTH`, such as `OLLAMA_CONTEXT_LENGTH=32768`.
+
     A table with 40 columns and reasonable names uses ~200–400 schema
     tokens. **On an 8K-token model, twenty such tables leave no room for
     the actual conversation.** 131 tables will fail every time.
