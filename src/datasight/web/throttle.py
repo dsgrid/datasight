@@ -22,7 +22,7 @@ import os
 import sqlite3
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Iterable
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -138,7 +138,7 @@ class TurnLimiter:
         return max(0, self._in_turns - self._limit + 1)
 
     @asynccontextmanager
-    async def turn(self) -> AsyncIterator[tuple[int, Awaitable[object]]]:
+    async def turn(self) -> AsyncGenerator[tuple[int, Awaitable[object]]]:
         """Join the line for a slot at once; yield (place in line, wait for the slot).
 
         The place is taken before the caller does anything that may suspend

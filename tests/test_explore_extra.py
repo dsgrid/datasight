@@ -140,7 +140,7 @@ def test_create_ephemeral_session_csv_view_mode(tmp_path):
     runner, tables = create_ephemeral_session([str(csv)], import_mode="view")
     with runner:
         assert tables[0]["import_mode"] == "view"
-        relation = runner._conn.execute(  # ty: ignore[unresolved-attribute]
+        relation = runner._conn.execute(  # ty: ignore[missing-union-attribute]
             "SELECT table_type FROM information_schema.tables "
             "WHERE table_schema='main' AND table_name='generation'"
         ).fetchone()
@@ -155,7 +155,7 @@ def test_create_ephemeral_session_parquet_auto_mode_uses_view(tmp_path):
     runner, tables = create_ephemeral_session([str(parquet)])
     with runner:
         assert tables[0]["import_mode"] == "view"
-        relation = runner._conn.execute(  # ty: ignore[unresolved-attribute]
+        relation = runner._conn.execute(  # ty: ignore[missing-union-attribute]
             "SELECT table_type FROM information_schema.tables "
             "WHERE table_schema='main' AND table_name='generation'"
         ).fetchone()
@@ -170,7 +170,7 @@ def test_create_ephemeral_session_csv_table_mode_materializes(tmp_path):
     runner, tables = create_ephemeral_session([str(csv)], import_mode="table")
     with runner:
         assert tables[0]["import_mode"] == "table"
-        relation = runner._conn.execute(  # ty: ignore[unresolved-attribute]
+        relation = runner._conn.execute(  # ty: ignore[missing-union-attribute]
             "SELECT table_type FROM information_schema.tables "
             "WHERE table_schema='main' AND table_name='generation'"
         ).fetchone()
@@ -198,7 +198,7 @@ def test_create_ephemeral_session_allows_mixed_excel_and_view_mode(tmp_path):
         assert by_name["plants"]["import_mode"] == "table"
         assert by_name["generation"]["import_mode"] == "view"
         relation_types = dict(
-            runner._conn.execute(  # ty: ignore[unresolved-attribute]
+            runner._conn.execute(  # ty: ignore[missing-union-attribute]
                 "SELECT table_name, table_type FROM information_schema.tables "
                 "WHERE table_schema='main'"
             ).fetchall()
@@ -358,7 +358,7 @@ def test_xlsx_single_sheet_uses_file_stem_as_table_name(tmp_path):
         assert [t["name"] for t in tables] == ["plants"]
         assert tables[0]["type"] == "xlsx"
         assert tables[0]["sheet_name"] == "Sheet1"
-        rows = runner._conn.execute(  # ty: ignore[unresolved-attribute]
+        rows = runner._conn.execute(  # ty: ignore[missing-union-attribute]
             "SELECT plant_id, name FROM plants ORDER BY plant_id"
         ).fetchall()
         assert rows == [(1, "A"), (2, "B")]
@@ -379,8 +379,8 @@ def test_xlsx_multi_sheet_creates_one_table_per_sheet(tmp_path):
         names = {t["name"] for t in tables}
         assert names == {"generation", "plants"}
         assert all(t["type"] == "xlsx" for t in tables)
-        assert runner._conn.execute("SELECT COUNT(*) FROM generation").fetchone()[0] == 2  # ty: ignore[unresolved-attribute, not-subscriptable]
-        assert runner._conn.execute("SELECT COUNT(*) FROM plants").fetchone()[0] == 3  # ty: ignore[unresolved-attribute, not-subscriptable]
+        assert runner._conn.execute("SELECT COUNT(*) FROM generation").fetchone()[0] == 2  # ty: ignore[missing-union-attribute, not-subscriptable]
+        assert runner._conn.execute("SELECT COUNT(*) FROM plants").fetchone()[0] == 3  # ty: ignore[missing-union-attribute, not-subscriptable]
 
 
 def test_xlsx_sheet_name_collision_with_existing_table(tmp_path):

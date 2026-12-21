@@ -17,7 +17,7 @@ import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Protocol
@@ -792,7 +792,7 @@ class SparkConnectRunner:
 
     def _connect(self) -> None:
         try:
-            from pyspark.sql import SparkSession  # ty: ignore[unresolved-import]
+            from pyspark.sql import SparkSession  # ty: ignore[import-not-found]
         except ImportError as e:
             msg = (
                 "Spark Connect support requires pyspark. "
@@ -1328,7 +1328,7 @@ class CachingSqlRunner:
 
 
 @asynccontextmanager
-async def uncached_read_only(runner: SqlRunner) -> AsyncIterator[SqlRunner]:
+async def uncached_read_only(runner: SqlRunner) -> AsyncGenerator[SqlRunner]:
     """Yield a runner for re-running queries from a session that may be imported.
 
     It bypasses the result cache. PostgreSQL gets its own read-only connection,

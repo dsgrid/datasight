@@ -21,14 +21,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
 import anthropic
 import openai
-from anthropic.types import MessageParam, TextBlockParam, ToolUnionParam
+from anthropic.types import MessageParam, ToolUnionParam
 from loguru import logger
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolUnionParam
 from openai.types.responses import Response
@@ -224,7 +224,7 @@ def _parse_tool_args(raw: str | None) -> dict[str, Any]:
 
 
 @contextmanager
-def _translate_errors(sdk: Any, label: str, key_hint: str) -> Iterator[None]:
+def _translate_errors(sdk: Any, label: str, key_hint: str) -> Generator[None]:
     """Map an SDK's exceptions onto datasight's.
 
     ``sdk`` is the ``anthropic`` or ``openai`` module; both expose the same
@@ -251,7 +251,7 @@ class _StreamDropped(LLMConnectionError):
 
 
 @contextmanager
-def _stream_body(sdk: Any, label: str) -> Iterator[None]:
+def _stream_body(sdk: Any, label: str) -> Generator[None]:
     """Mark a connection lost while a response body streams in.
 
     The SDKs raise ``APIConnectionError`` both for a failed request, which
@@ -437,12 +437,7 @@ class AnthropicLLMClient:
             async with self._client.messages.stream(
                 model=model,
                 max_tokens=max_tokens,
-                system=[
-                    cast(
-                        TextBlockParam,
-                        {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}},
-                    )
-                ],
+                system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
                 tools=cast("list[ToolUnionParam]", cached_tools),
                 messages=cast(
                     "list[MessageParam]", drop_blocks(messages, _OPENAI_REASONING_TYPES)

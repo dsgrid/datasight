@@ -14,7 +14,7 @@ class StreamFromCreate:
     """
 
     async def stream_message(self, **kwargs: Any) -> AsyncGenerator[Any, None]:
-        response = await self.create_message(**kwargs)  # ty: ignore[unresolved-attribute]
+        response = await self.create_message(**kwargs)  # ty: ignore[missing-attribute]
         for block in response.content:
             if isinstance(block, TextBlock):
                 yield block.text

@@ -542,7 +542,7 @@ def _attach_duckdb_file(
     ).fetchdf()
 
     for row in tables_df.itertuples():
-        source_table = row.table_name  # ty: ignore[unresolved-attribute]
+        source_table = row.table_name  # ty: ignore[missing-attribute]
         view_name = sanitize_table_name(source_table)
 
         # Handle duplicate view names
@@ -629,9 +629,9 @@ def create_ephemeral_session(  # noqa: C901
 
             tables_info = []
             for row in tables_df.itertuples():
-                tables_info.append({"name": row.table_name, "path": db_path, "type": "duckdb"})  # ty: ignore[unresolved-attribute]
+                tables_info.append({"name": row.table_name, "path": db_path, "type": "duckdb"})  # ty: ignore[missing-attribute]
             for row in views_df.itertuples():
-                tables_info.append({"name": row.table_name, "path": db_path, "type": "duckdb"})  # ty: ignore[unresolved-attribute]
+                tables_info.append({"name": row.table_name, "path": db_path, "type": "duckdb"})  # ty: ignore[missing-attribute]
 
             if not tables_info:
                 conn.close()
