@@ -28,7 +28,7 @@ import os
 import re
 import uuid
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -151,7 +151,7 @@ def write_session_archive(
 
 
 @contextlib.contextmanager
-def _open_archive(archive: ArchiveSource) -> Iterator[zipfile.ZipFile]:
+def _open_archive(archive: ArchiveSource) -> Generator[zipfile.ZipFile]:
     """Open ``archive`` (bytes or path) as a ``ZipFile``.
 
     ``BadZipFile`` is normalized to ``ValueError`` so the CLI surfaces

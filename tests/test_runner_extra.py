@@ -373,7 +373,7 @@ async def test_postgres_runner_query_error():
     with patch.dict(sys.modules, {"psycopg": fake}):
         runner = PostgresRunner(host="h", dbname="d")
         # Make execute raise the fake Error
-        runner._conn.execute.side_effect = fake.Error("syntax error")  # ty: ignore[unresolved-attribute]
+        runner._conn.execute.side_effect = fake.Error("syntax error")  # ty: ignore[missing-attribute, missing-union-attribute]
         with pytest.raises(QueryError, match="syntax error"):
             await runner.run_sql("BADSQL")
         runner.close()
@@ -408,7 +408,7 @@ def test_postgres_runner_close_swallows_errors():
     fake = _make_fake_psycopg(rows=[])
     with patch.dict(sys.modules, {"psycopg": fake}):
         runner = PostgresRunner(host="h", dbname="d")
-        runner._conn.close.side_effect = RuntimeError("boom")  # ty: ignore[unresolved-attribute]
+        runner._conn.close.side_effect = RuntimeError("boom")  # ty: ignore[missing-attribute, missing-union-attribute]
         runner.close()  # Should not raise
 
 
@@ -563,7 +563,7 @@ def test_flightsql_runner_get_table_names_error():
         {"adbc_driver_flightsql": fake_pkg, "adbc_driver_flightsql.dbapi": fake_dbapi},
     ):
         runner = FlightSqlRunner()
-        runner._conn.adbc_get_objects.side_effect = RuntimeError("no objects")  # ty: ignore[unresolved-attribute]
+        runner._conn.adbc_get_objects.side_effect = RuntimeError("no objects")  # ty: ignore[missing-attribute, missing-union-attribute]
         with pytest.raises(QueryError, match="Failed to get table names"):
             runner.get_table_names()
         runner.close()
@@ -597,7 +597,7 @@ def test_flightsql_runner_get_table_names_success():
         objects = MagicMock()
         objects.column.return_value = column_result
         read_all_result = objects
-        runner._conn.adbc_get_objects.return_value.read_all.return_value = read_all_result  # ty: ignore[unresolved-attribute]
+        runner._conn.adbc_get_objects.return_value.read_all.return_value = read_all_result  # ty: ignore[missing-attribute, missing-union-attribute]
 
         names = runner.get_table_names()
         assert names == ["t1", "t2"]
@@ -611,5 +611,5 @@ def test_flightsql_runner_close_swallows_errors():
         {"adbc_driver_flightsql": fake_pkg, "adbc_driver_flightsql.dbapi": fake_dbapi},
     ):
         runner = FlightSqlRunner()
-        runner._conn.close.side_effect = RuntimeError("boom")  # ty: ignore[unresolved-attribute]
+        runner._conn.close.side_effect = RuntimeError("boom")  # ty: ignore[missing-attribute, missing-union-attribute]
         runner.close()  # Should not raise

@@ -1059,7 +1059,7 @@ def test_conversation_plotly_spec_sanitizes_pandas_missing_values(
 ) -> None:
     with TestClient(web_app.app) as client:
         client.post("/api/projects/load", json={"path": project_dir})
-        conv = web_app._state.conversations.get("nan_spec")  # ty: ignore[unresolved-attribute]
+        conv = web_app._state.conversations.get("nan_spec")  # ty: ignore[missing-union-attribute]
         conv["events"] = [
             {
                 "event": "tool_result",
