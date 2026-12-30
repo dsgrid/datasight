@@ -32,6 +32,13 @@ jobs:
       - name: Build frontend assets
         run: bash scripts/build-frontend.sh
 
+      # Not in dist/, which goes to PyPI.
+      - name: Build embeddable components
+        run: |
+          npm run build:embed
+          tar -czf "../datasight-embed-${GITHUB_REF_NAME#v}.tar.gz" -C dist-embed .
+        working-directory: frontend
+
       - name: Build Python distributions
         run: uv build
 
@@ -44,7 +51,9 @@ jobs:
       - name: Create GitHub release
         uses: softprops/action-gh-release@v3
         with:
-          files: dist/*
+          files: |
+            dist/*
+            datasight-embed-*.tar.gz
           generate_release_notes: true
 
       - name: Publish package distributions to PyPI

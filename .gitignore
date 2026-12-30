@@ -13,6 +13,7 @@ src/datasight/web/static/assets/
 src/datasight/web/static/datasight-icon.svg
 src/datasight/web/templates/index.html
 frontend/dist/
+frontend/dist-embed/
 frontend/node_modules/
 frontend/test-results/
 frontend/playwright-report/

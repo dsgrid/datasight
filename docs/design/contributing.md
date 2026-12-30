@@ -42,6 +42,7 @@ frontend/               # Svelte 5 + TypeScript + Tailwind source
 │   ├── App.svelte      # Root component
 │   ├── main.ts         # Entry point
 │   ├── app.css         # Tailwind + design tokens
+│   ├── embed/          # Custom elements for other applications
 │   └── lib/
 │       ├── stores/     # Svelte 5 rune-based stores
 │       ├── api/        # Typed API client functions
@@ -117,6 +118,7 @@ npm run dev           # Vite dev server on :5173 (proxies /api to :8084)
 npm run check         # Svelte + TypeScript checks
 npm test              # Vitest unit tests
 npm run build         # Production build
+npm run build:embed   # Custom elements for other applications, in dist-embed/
 ```
 
 For frontend development, run `datasight run` in another terminal for the API
@@ -148,7 +150,7 @@ pytest -m integration
 # Frontend unit tests (Vitest)
 cd frontend && npm test
 
-# Frontend E2E tests (Playwright, requires datasight run)
+# Frontend E2E tests (Playwright, requires datasight run and npm run build:embed)
 cd frontend && npm run test:e2e
 
 # Run the verification suite against a demo project

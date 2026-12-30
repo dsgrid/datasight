@@ -2,8 +2,11 @@
 
 /* ── Design tokens (theme-aware via CSS variables) ── */
 
-:root {
+/* `:host` is a custom element of `src/embed`. A page can set these on it to change them. */
+:root,
+:host {
   --navy: #023d60;
+  --navy-hover: #034b75;
   --cream: #e7e1cf;
   --teal: #15a8a8;
   --orange: #fe5d26;
@@ -23,7 +26,9 @@
   --sidebar-width: 300px;
 }
 
-[data-theme="dark"] {
+/* Not on any other element with the attribute: it would hide what a page has set. */
+:root[data-theme="dark"],
+:host([data-theme="dark"]) {
   --bg: #0d1117;
   --surface: #161b22;
   --surface-alt: #1c2129;
@@ -155,6 +160,11 @@ form,
 
 /* ── Table result styling ── */
 
+/* The server's HTML has a toolbar for pages without this component, which has its own. */
+.result-table .table-toolbar {
+  display: none;
+}
+
 .result-table th {
   background: var(--navy) !important;
   color: var(--cream) !important;
@@ -169,7 +179,7 @@ form,
 }
 
 .result-table th:hover {
-  background: #034b75 !important;
+  background: var(--navy-hover) !important;
 }
 
 [data-theme="dark"] .result-table th {
