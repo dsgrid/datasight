@@ -203,6 +203,7 @@ describe("dashboardStore", () => {
   it("clears a drawing that a rerun emptied and keeps it when one fails", async () => {
     const { dashboardStore } = await import("$lib/stores/dashboard.svelte");
     const { rerunDashboardCards } = await import("$lib/api/dashboard");
+    await import("$lib/api/dashboardServer");
     const spec = { kind: "deck", layers: [] };
     for (const ok of [true, false]) {
       dashboardStore.clear();

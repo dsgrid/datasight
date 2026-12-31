@@ -39,9 +39,9 @@
   import {
     applyDashboardData,
     clearDashboard,
-    loadDashboard,
     saveDashboard,
   } from "$lib/api/dashboard";
+  import { loadDashboard } from "$lib/api/dashboardServer";
   import { loadMeasureCatalog } from "$lib/api/measures";
   import { loadConversation } from "$lib/api/saved";
   import {

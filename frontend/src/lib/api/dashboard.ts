@@ -1,29 +1,20 @@
-/** Dashboard persistence API. */
+/** What a dashboard asks of whoever hosts it: datasight's server, or the page that embeds it. */
 
-import { fetchJson, postJson, deleteRequest } from "./client";
-import { dashboardStore } from "$lib/stores/dashboard.svelte";
-import { sessionStore } from "$lib/stores/session.svelte";
 import {
+  dashboardStore,
   filtersForCard,
   getAllCardColumns,
-  getCardColumns,
-  hasCardColumns,
 } from "$lib/stores/dashboard.svelte";
 import type { DashboardFilter, DashboardItem } from "$lib/stores/dashboard.svelte";
 
-interface DashboardData {
+export interface DashboardData {
   items: DashboardItem[];
   columns: number;
   filters?: DashboardFilter[];
   title?: string;
 }
 
-interface RunCardInput {
-  item: DashboardItem;
-  filters?: DashboardFilter[];
-}
-
-interface RunCardResponse {
+export interface RunCardResponse {
   ok: boolean;
   html?: string;
   type?: "chart" | "table";
@@ -34,19 +25,36 @@ interface RunCardResponse {
   error?: string;
 }
 
-interface FilterValuesResponse {
+export interface FilterValuesResponse {
   ok: boolean;
   values: unknown[];
   limit?: number;
   error?: string;
 }
 
-export async function loadDashboard(): Promise<DashboardData> {
-  const data = await fetchJson<DashboardData>(
-    `/api/dashboard?session_id=${encodeURIComponent(sessionStore.sessionId)}`,
-  );
-  applyDashboardData(data);
-  return data;
+export interface DashboardHost {
+  save(data: DashboardData): Promise<void>;
+  /** Without it, a cleared dashboard is saved as an empty one. */
+  clear?(): Promise<void>;
+  /** Run the card's SQL with these filters, all of which apply to it. */
+  runCard(item: DashboardItem, filters: DashboardFilter[]): Promise<RunCardResponse>;
+  /** Values of a result column, for the filter field. */
+  filterValues?(
+    column: string,
+    data: DashboardData,
+    allowedColumns: string[],
+  ): Promise<FilterValuesResponse>;
+  /** The dashboard as an HTML page. */
+  export?(data: DashboardData): Promise<string>;
+}
+
+let host: DashboardHost | null = null;
+
+/** Without a host, a dashboard can only be read. */
+export function setDashboardHost(value: DashboardHost | null): void {
+  host = value;
+  dashboardStore.readonly = value === null;
+  dashboardStore.canExport = Boolean(value?.export);
 }
 
 export function applyDashboardData(data: DashboardData): void {
@@ -64,43 +72,41 @@ export function applyDashboardData(data: DashboardData): void {
   dashboardStore.pinnedIdCounter = maxId;
 }
 
-export async function saveDashboard(): Promise<DashboardData> {
-  return postJson<DashboardData>("/api/dashboard", {
+export function dashboardData(): DashboardData {
+  return {
     items: dashboardStore.pinnedItems,
     columns: dashboardStore.columns,
     filters: dashboardStore.filters,
     title: dashboardStore.title,
-    session_id: sessionStore.sessionId,
-  });
+  };
+}
+
+export async function saveDashboard(): Promise<void> {
+  await host?.save(dashboardData());
 }
 
 export async function clearDashboard(): Promise<void> {
-  await deleteRequest("/api/dashboard");
+  if (host?.clear) await host.clear();
   dashboardStore.clear();
+  if (host && !host.clear) await saveDashboard();
 }
 
-export async function runDashboardCard({
-  item,
-  filters = dashboardStore.filters,
-}: RunCardInput): Promise<RunCardResponse> {
-  const cardFilters = filtersForCard(item, filters);
-  return postJson<RunCardResponse>("/api/dashboard/run-card", {
-    sql: item.sql,
-    tool: item.tool || (item.type === "chart" ? "visualize_data" : "run_sql"),
-    title: item.title || "Dashboard card",
-    plotly_spec: item.plotly_spec,
-    filters: cardFilters,
-    allowed_columns: hasCardColumns(item) ? getCardColumns(item) : null,
-  });
+export async function exportDashboard(): Promise<string> {
+  if (!host?.export) throw new Error("This dashboard cannot be exported");
+  return host.export(dashboardData());
 }
 
+/** Run the cards again. Only those that have never run if `missing`, which saves nothing. */
 export async function rerunDashboardCards(
   filters: DashboardFilter[] = dashboardStore.filters,
+  { missing = false } = {},
 ): Promise<void> {
+  if (!host) return;
   const items = dashboardStore.pinnedItems;
   for (const item of items) {
     if (!item.sql || (item.type !== "chart" && item.type !== "table")) continue;
-    const result = await runDashboardCard({ item, filters });
+    if (missing && (item.html !== undefined || item.render_plotly_spec !== undefined)) continue;
+    const result = await host.runCard(item, filtersForCard(item, filters));
     if (!result.html && !result.plotly_spec && !result.meta) continue;
     // A successful run with nothing to draw (no rows) clears the old drawing; a
     // failed one keeps it. null, unlike undefined, survives saving.
@@ -117,18 +123,13 @@ export async function rerunDashboardCards(
       },
     });
   }
-  await saveDashboard();
+  if (!missing) await saveDashboard();
 }
 
 export async function loadDashboardFilterValues(
   column: string,
 ): Promise<FilterValuesResponse> {
-  const allowedColumns = getAllCardColumns(dashboardStore.pinnedItems);
-  return postJson<FilterValuesResponse>("/api/dashboard/filter-values", {
-    column,
-    items: dashboardStore.pinnedItems,
-    filters: dashboardStore.filters,
-    allowed_columns: allowedColumns,
-    limit: 100,
-  });
+  if (!host?.filterValues) return { ok: true, values: [] };
+  const data = dashboardData();
+  return host.filterValues(column, data, getAllCardColumns(data.items));
 }

@@ -50,7 +50,7 @@
   class="rounded-xl border border-dashed border-border bg-gradient-to-b
     from-teal/5 to-transparent overflow-hidden col-span-full
     {dragOver ? 'ring-2 ring-teal' : ''}"
-  draggable="true"
+  draggable={!dashboardStore.readonly}
   ondragstart={() => onDragStart(index)}
   ondragover={(e) => {
     dragOver = true;
@@ -64,6 +64,7 @@
   ondragend={() => (dragOver = false)}
 >
   <!-- Header -->
+  {#if !dashboardStore.readonly}
   <div class="flex items-center gap-2 px-3 py-1.5 border-b border-border/50">
     <span
       class="cursor-grab text-text-secondary/40 hover:text-text-secondary select-none text-xs"
@@ -88,6 +89,7 @@
       &times;
     </button>
   </div>
+  {/if}
 
   <!-- Content -->
   {#if editing}
@@ -115,7 +117,7 @@
     >
       {@html renderedHtml}
     </div>
-  {:else}
+  {:else if !dashboardStore.readonly}
     <div class="px-4 py-3 text-sm text-text-secondary/50 italic">
       Empty section — click Edit to add content.
     </div>

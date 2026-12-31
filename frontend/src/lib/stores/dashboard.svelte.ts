@@ -108,8 +108,23 @@ function createDashboardStore() {
   let filters = $state<DashboardFilter[]>([]);
   let filterIdCounter = $state(0);
   let title = $state("");
+  let readonly = $state(false);
+  let canExport = $state(false);
 
   return {
+    /** Only shown, as in an exported page: nothing can be changed or run. */
+    get readonly() {
+      return readonly;
+    },
+    set readonly(v: boolean) {
+      readonly = v;
+    },
+    get canExport() {
+      return canExport;
+    },
+    set canExport(v: boolean) {
+      canExport = v;
+    },
     get currentView() {
       return currentView;
     },

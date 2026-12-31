@@ -8,7 +8,8 @@ import tailwindcss from "@tailwindcss/vite";
  * served at any path. Plotly and the map libraries are chunks that load on first use.
  */
 export default defineConfig({
-  plugins: [svelte(), tailwindcss()],
+  // Styles of a component must be in the script, which adds them to the shadow root.
+  plugins: [svelte({ emitCss: false }), tailwindcss()],
   base: "./",
   publicDir: false,
   resolve: {
