@@ -5,13 +5,15 @@
   interface Props {
     html: string;
     title?: string;
+    /** False if the page has a download of its own, such as of rows that are not here */
+    csv?: boolean;
     onPin?: () => void;
     onBookmark?: () => void;
     onSaveReport?: () => void;
     onDelete?: () => void;
   }
 
-  let { html, title, onPin, onBookmark, onSaveReport, onDelete }: Props =
+  let { html, title, csv = true, onPin, onBookmark, onSaveReport, onDelete }: Props =
     $props();
 
   let containerEl = $state<HTMLElement | null>(null);
@@ -265,12 +267,14 @@
         </span>
       {/if}
 
-      <button
-        class="export-csv-btn ml-auto"
-        onclick={exportCsv}
-      >
-        Download CSV
-      </button>
+      {#if csv}
+        <button
+          class="export-csv-btn ml-auto"
+          onclick={exportCsv}
+        >
+          Download CSV
+        </button>
+      {/if}
     </div>
 
     <!-- Table content -->

@@ -168,7 +168,7 @@
     : ''}
     {dragOver ? 'ring-2 ring-teal' : ''}
     {item.type === 'section' ? 'border-dashed border-border' : 'border-border'}"
-  draggable="true"
+  draggable={!dashboardStore.readonly}
   ondragstart={() => onDragStart(index)}
   ondragover={(e) => {
     dragOver = true;
@@ -183,17 +183,20 @@
 >
   <!-- Header -->
   <div class="flex items-center gap-1 px-3 py-1.5 border-b border-border">
+    {#if !dashboardStore.readonly}
     <span
       class="cursor-grab text-text-secondary/40 hover:text-text-secondary select-none text-xs"
       title="Drag to reorder"
     >
       ⠿
     </span>
+    {/if}
     <input
       type="text"
       value={item.title || ""}
       onchange={handleTitleChange}
-      placeholder="Add title..."
+      placeholder={dashboardStore.readonly ? "" : "Add title..."}
+      readonly={dashboardStore.readonly}
       class="flex-1 bg-transparent text-xs font-medium text-text-primary
         placeholder:text-text-secondary/40 focus:outline-none"
     />
@@ -215,6 +218,7 @@
     >
       ⛶
     </button>
+    {#if !dashboardStore.readonly}
     <button
       class="text-text-secondary/40 hover:text-red-500 text-xs
         cursor-pointer transition-colors"
@@ -223,6 +227,7 @@
     >
       &times;
     </button>
+    {/if}
   </div>
 
   <!-- Content -->
@@ -269,7 +274,7 @@
         className="w-full h-full min-h-[300px] border-0 dashboard-chart-iframe"
         iframeClassName="w-full h-full min-h-[300px] border-0 dashboard-chart-iframe"
         title={item.title || "Chart"}
-        onPointClick={applyClickFilter}
+        onPointClick={dashboardStore.readonly ? undefined : applyClickFilter}
       />
     {:else if item.type === "table" && item.html}
       <div

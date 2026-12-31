@@ -4,10 +4,12 @@
     getAllCardColumns,
     getCardColumns,
     getValidDashboardFilters,
+    hasCardColumns,
     isFilterableCard,
   } from "$lib/stores/dashboard.svelte";
   import {
     clearDashboard,
+    exportDashboard,
     loadDashboardFilterValues,
     rerunDashboardCards,
     saveDashboard,
@@ -20,6 +22,7 @@
   import { toastStore } from "$lib/stores/toast.svelte";
 
   let exporting = $state(false);
+  let toolbarEl = $state<HTMLElement | null>(null);
   let filterColumn = $state("");
   let filterOperator = $state("eq");
   let filterValue = $state("");
@@ -130,6 +133,8 @@
   });
 
   $effect(() => {
+    // A card that has not run yet may have the column of a filter.
+    if (dashboardStore.pinnedItems.some((i) => isFilterableCard(i) && !hasCardColumns(i))) return;
     const validFilters = getValidDashboardFilters(dashboardStore.filters, filterableColumns);
     if (validFilters.length !== dashboardStore.filters.length) {
       dashboardStore.filters = validFilters;
@@ -241,11 +246,13 @@
   }
 
   async function syncScales() {
+    // An embedded dashboard is in a shadow root.
+    const root = toolbarEl?.getRootNode() as Document | ShadowRoot;
     const iframes = [
-      ...document.querySelectorAll<HTMLIFrameElement>("iframe.dashboard-chart-iframe"),
+      ...root.querySelectorAll<HTMLIFrameElement>("iframe.dashboard-chart-iframe"),
     ];
     const plots = [
-      ...document.querySelectorAll<PlotEl>("div.dashboard-chart-iframe .js-plotly-plot"),
+      ...root.querySelectorAll<PlotEl>("div.dashboard-chart-iframe .js-plotly-plot"),
     ];
     if (iframes.length + plots.length < 2) {
       toastStore.show("Need at least 2 charts to sync scales", "info");
@@ -282,21 +289,7 @@
     }
     exporting = true;
     try {
-      const res = await fetch("/api/dashboard/export", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          items: dashboardStore.pinnedItems,
-          columns: dashboardStore.columns || 2,
-          title: dashboardStore.title.trim(),
-          filters: dashboardStore.filters.filter((f) => f.enabled !== false),
-        }),
-      });
-      if (!res.ok) {
-        toastStore.show("Export failed", "error");
-        return;
-      }
-      const blob = await res.blob();
+      const blob = new Blob([await exportDashboard()], { type: "text/html" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -355,7 +348,7 @@
   }
 </script>
 
-<div class="dashboard-toolbar">
+<div class="dashboard-toolbar" bind:this={toolbarEl}>
   <!-- Title -->
   <input
     class="toolbar-field dashboard-title-input"
@@ -620,13 +613,15 @@
   >
     Save
   </button>
-  <button
-    class="toolbar-button"
-    onclick={handleExportDashboard}
-    disabled={exporting}
-  >
-    {exporting ? "Exporting..." : "Export"}
-  </button>
+  {#if dashboardStore.canExport}
+    <button
+      class="toolbar-button"
+      onclick={handleExportDashboard}
+      disabled={exporting}
+    >
+      {exporting ? "Exporting..." : "Export"}
+    </button>
+  {/if}
   <button
     class="toolbar-button danger"
     onclick={handleClear}

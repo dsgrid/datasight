@@ -1,6 +1,6 @@
 # Embed charts and tables in another application
 
-datasight's charts, maps and tables are available as custom elements, so a
+datasight's charts, maps, tables and dashboards are available as custom elements, so a
 web application of your own can show them on its pages. They work with any
 framework, or none, and need no datasight server: your application supplies
 the data.
@@ -81,7 +81,58 @@ as JSON with its quotes escaped. Setting `spec` again draws the new one.
 The element adds sorting, a filter, pages of 25 rows and a CSV download, whose
 name is `filename`. A column can be sorted if its header has `data-col`, the
 number of the column from 0. The HTML is sanitized. It can also be in the
-attribute `html`.
+attribute `html`. With the attribute `no-csv`, the download is left out.
+
+## Show a dashboard
+
+`<datasight-dashboard>` is the dashboard of datasight: cards to arrange, notes, sections and
+filters. Your page keeps it and runs its queries, as the property `host` says:
+
+```js
+const dashboard = document.querySelector("datasight-dashboard");
+dashboard.host = {
+  // Called after each change
+  save: async (data) => { /* store data */ },
+  clear: async () => { /* optional: delete it. Without this, an empty one is saved */ },
+  // Run the SQL of a card, with filters on the columns of its result
+  runCard: async (item, filters) => ({
+    ok: true,
+    plotly_spec: figure,         // of a chart or map, with its data; `html` for a table
+    meta: { columns: ["fuel", "mwh"], row_count: 2 },  // or { error: "..." }
+  }),
+  // Optional: values to choose from in the filter field
+  filterValues: async (column, data, allowedColumns) => ({ ok: true, values: [] }),
+  // Optional: the dashboard as HTML. Without it, there is no button for it.
+  export: async (data) => dashboardPage(data, script),
+};
+dashboard.data = {
+  title: "Generation",
+  columns: 2,                    // 0 for as many as fit
+  items: [
+    { id: 1, type: "chart", title: "By fuel", sql: "SELECT ...", plotly_spec: template },
+    { id: 2, type: "note", markdown: "Net generation, without pumping" },
+  ],
+};
+```
+
+`type` is `chart`, `table`, `note` or `section`. A card with `sql` that has neither
+`render_plotly_spec` (a figure or map with its data) nor `html` runs when the dashboard opens, so
+you can leave both out of what you store. Other fields of a card stay as they are, and `runCard`
+gets them.
+
+**Without a `host`, the dashboard can only be read.** A page can have one dashboard.
+
+## Export a dashboard as one file
+
+`dashboardPage` makes an HTML file that opens without a server or the internet:
+
+```js
+import { dashboardPage } from "/vendor/datasight/datasight-embed.js";
+const script = await (await fetch("/vendor/datasight/datasight-page.js")).text();
+const html = dashboardPage(data, script, "datasight-dashboard { --teal: #0b5e90 }");
+```
+
+The third argument is CSS, and is optional. Each file has about 8 MB of scripts, for charts and maps.
 
 ## Match your colors and fonts
 
@@ -90,7 +141,8 @@ how the elements look, set CSS variables on them:
 
 ```css
 datasight-chart,
-datasight-table {
+datasight-table,
+datasight-dashboard {
   --surface: #ffffff;      /* background */
   --text: #1a1a1a;
   --text-secondary: #5a6370;

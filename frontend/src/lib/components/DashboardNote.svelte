@@ -15,8 +15,8 @@
   let { item, index, onDragStart, onDragOver, onDrop }: Props = $props();
 
   let dragOver = $state(false);
-  // svelte-ignore state_referenced_locally
-  let markdown = $state(item.markdown || "");
+  // Follows the item, which another dashboard can replace, and is changed by typing.
+  let markdown = $derived(item.markdown || "");
 
   let renderedHtml = $derived(renderMarkdown(markdown));
 
@@ -44,7 +44,7 @@
 <div
   class="rounded-xl border border-border bg-surface overflow-hidden
     {dragOver ? 'ring-2 ring-teal' : ''}"
-  draggable="true"
+  draggable={!dashboardStore.readonly}
   ondragstart={() => onDragStart(index)}
   ondragover={(e) => {
     dragOver = true;
@@ -58,6 +58,7 @@
   ondragend={() => (dragOver = false)}
 >
   <!-- Header -->
+  {#if !dashboardStore.readonly}
   <div class="flex items-center gap-1 px-3 py-1.5 border-b border-border">
     <span
       class="cursor-grab text-text-secondary/40 hover:text-text-secondary select-none text-xs"
@@ -80,9 +81,15 @@
       &times;
     </button>
   </div>
+  {:else if item.title}
+  <div class="px-3 py-1.5 border-b border-border text-xs font-medium text-text-primary">
+    {item.title}
+  </div>
+  {/if}
 
   <!-- Editor + Preview -->
-  <div class="grid grid-cols-2 min-h-[120px]">
+  <div class={dashboardStore.readonly ? "" : "grid grid-cols-2 min-h-[120px]"}>
+    {#if !dashboardStore.readonly}
     <textarea
       bind:value={markdown}
       oninput={handleInput}
@@ -92,6 +99,7 @@
       class="p-3 text-xs font-mono bg-bg text-text-primary border-r border-border
         resize-y focus:outline-none focus:ring-1 focus:ring-teal/40 min-h-[120px]"
     ></textarea>
+    {/if}
     <div
       class="p-3 text-xs text-text-primary overflow-auto prose-sm
         [&_h1]:text-base [&_h1]:font-bold [&_h2]:text-sm [&_h2]:font-semibold

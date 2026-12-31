@@ -34,9 +34,9 @@
   <div class="flex-1 flex items-center justify-center">
     <div class="text-center text-text-secondary">
       <p class="text-sm">No items pinned yet</p>
-      <p class="text-xs mt-1">
+      {#if !dashboardStore.readonly}<p class="text-xs mt-1">
         Pin charts and tables from the chat, or add notes and sections above.
-      </p>
+      </p>{/if}
     </div>
   </div>
 {:else}
