@@ -194,6 +194,8 @@ window.addEventListener('message', function(e) {
           displayModeBar: true,
           modeBarButtonsToRemove: ["lasso2d", "select2d"],
           displaylogo: false,
+          // On by default, this button uploads the data of the chart to Plotly.
+          showSendToCloud: false,
         });
         if (cancelled) return;
         await animationFrame();

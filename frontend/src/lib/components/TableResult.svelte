@@ -18,6 +18,7 @@
   let bookmarked = $state(false);
   let reportSaved = $state(false);
   let currentPage = $state(0);
+  let filter = $state("");
   /** Rows that pass the filter */
   let totalRows = $state(0);
 
@@ -32,7 +33,7 @@
     if (!root) return;
     untrack(() => {
       bindTableSort(root);
-      paginateTable(root);
+      applyFilter();
     });
   });
 
@@ -74,11 +75,6 @@
       return asc ? aText.localeCompare(bText) : bText.localeCompare(aText);
     });
     rows.forEach((r) => tbody.appendChild(r));
-    currentPage = 0;
-    applyPagination();
-  }
-
-  function paginateTable(root: HTMLElement) {
     currentPage = 0;
     applyPagination();
   }
@@ -135,14 +131,9 @@
     setTimeout(() => (reportSaved = false), 1200);
   }
 
-  function handleFilter(e: Event) {
-    if (!containerEl) return;
-    const input = e.target as HTMLInputElement;
-    const term = input.value.toLowerCase();
-    const tbody = containerEl.querySelector("tbody");
-    if (!tbody) return;
-
-    tbody.querySelectorAll("tr").forEach((row) => {
+  function applyFilter() {
+    const term = filter.toLowerCase();
+    containerEl?.querySelectorAll("tbody tr").forEach((row) => {
       const match = !term || row.textContent?.toLowerCase().includes(term);
       row.classList.toggle("filtered-out", !match);
     });
@@ -240,7 +231,8 @@
       <input
         type="text"
         placeholder="Filter rows..."
-        oninput={handleFilter}
+        bind:value={filter}
+        oninput={applyFilter}
         class="border border-border bg-bg text-text-primary
           placeholder:text-text-secondary
           focus:outline-none focus:border-teal focus:shadow-[0_0_0_1px_rgba(21,168,168,0.2)]"

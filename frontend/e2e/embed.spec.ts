@@ -89,6 +89,9 @@ test("a chart takes its spec from the page, and its colors and theme", async ({ 
   await expect(chart.locator(".modebar-container")).toHaveCSS("position", "absolute");
   await expect(chart.locator("[class*=border-border]")).toHaveCSS("border-top-style", "solid");
   await expect(page.locator("body")).toHaveCSS("margin-top", "8px");
+  // Nothing offers to send the data to Plotly.
+  await expect(chart.locator(".modebar-btn")).not.toHaveCount(0);
+  await expect(chart.locator('[data-title*="Share"]')).toHaveCount(0);
 
   const axis = chart.locator(".gridlayer path").first();
   await expect(axis).toHaveCSS("stroke", "rgb(238, 238, 238)");
@@ -121,10 +124,11 @@ test("a chart follows its spec, also from before the script loaded", async ({ pa
 test("a map draws with bundled outlines and nothing from elsewhere", async ({ page }) => {
   const others = await open(
     page,
-    `<datasight-chart style="height: 400px" spec="${attribute(MAP)}"></datasight-chart>`,
+    `<datasight-chart style="height: 400px; --text: rgb(1, 2, 3)" spec="${attribute(MAP)}"></datasight-chart>`,
   );
   const chart = page.locator("datasight-chart");
   await expect(chart.locator("[data-map-legend]")).toContainText("wind");
+  await expect(chart.locator("[data-map-legend]")).toHaveCSS("color", "rgb(1, 2, 3)");
   await expect(chart.locator(".maplibregl-ctrl-top-right")).toHaveCSS("position", "absolute");
   await expect(chart.locator("canvas.maplibregl-canvas")).toBeVisible();
   await expect(chart).not.toContainText("failed");
@@ -132,7 +136,11 @@ test("a map draws with bundled outlines and nothing from elsewhere", async ({ pa
 });
 
 test("a table sorts, filters and downloads, also after it has changed", async ({ page }) => {
-  await open(page, `<datasight-table filename="generation"></datasight-table>`);
+  await open(
+    page,
+    `<datasight-table filename="generation" style="--table-header: rgb(1, 2, 3)"></datasight-table>
+     <script>document.documentElement.setAttribute("data-theme", "dark")</script>`,
+  );
   const element = page.locator("datasight-table");
   await element.evaluate((el, html) => Object.assign(el, { html }), table([3, 1, 2]));
   await expect(element).toContainText("3 rows");
@@ -146,6 +154,10 @@ test("a table sorts, filters and downloads, also after it has changed", async ({
   // Only the toolbar of the component, and not the one in the HTML of the server
   await element.getByPlaceholder("Filter rows...").filter({ visible: true }).fill("30");
   await expect(element).toContainText("1 row");
+  // A new table keeps the filter, as its field still shows it.
+  await element.evaluate((el, html) => Object.assign(el, { html }), table([30, 31, 230]));
+  await expect(element).toContainText("2 rows");
+  await expect(element.locator("th")).toHaveCSS("background-color", "rgb(1, 2, 3)");
   const download = page.waitForEvent("download");
   await element.getByText("Download CSV").click();
   expect((await download).suggestedFilename()).toBe("generation.csv");

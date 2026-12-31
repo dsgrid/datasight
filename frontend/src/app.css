@@ -6,7 +6,8 @@
 :root,
 :host {
   --navy: #023d60;
-  --navy-hover: #034b75;
+  --table-header: var(--navy);
+  --table-header-hover: #034b75;
   --cream: #e7e1cf;
   --teal: #15a8a8;
   --orange: #fe5d26;
@@ -29,6 +30,8 @@
 /* Not on any other element with the attribute: it would hide what a page has set. */
 :root[data-theme="dark"],
 :host([data-theme="dark"]) {
+  --table-header: #1a3a52;
+  --table-header-hover: #224a66;
   --bg: #0d1117;
   --surface: #161b22;
   --surface-alt: #1c2129;
@@ -166,7 +169,7 @@ form,
 }
 
 .result-table th {
-  background: var(--navy) !important;
+  background: var(--table-header) !important;
   color: var(--cream) !important;
   padding: 8px 12px;
   font-weight: 500;
@@ -179,15 +182,7 @@ form,
 }
 
 .result-table th:hover {
-  background: var(--navy-hover) !important;
-}
-
-[data-theme="dark"] .result-table th {
-  background: #1a3a52 !important;
-}
-
-[data-theme="dark"] .result-table th:hover {
-  background: #224a66 !important;
+  background: var(--table-header-hover) !important;
 }
 
 .result-table td {

@@ -96,8 +96,8 @@ datasight-table {
   --text-secondary: #5a6370;
   --border: #e2e0db;
   --bg: #f5f3ee;           /* the filter field */
-  --navy: #023d60;         /* table header, in the light theme */
-  --navy-hover: #034b75;
+  --table-header: #023d60;
+  --table-header-hover: #034b75;
   --cream: #e7e1cf;        /* text of the table header */
   --teal: #15a8a8;         /* focus and hover */
   --radius: 12px;
