@@ -88,21 +88,39 @@ window.addEventListener('message', function(e) {
       .replace(/(<\/body>)|$/i, (_, body) => Y_RANGE_HANDLER + (body ?? "")),
   );
 
-  function themedLayout(layout: Record<string, unknown>, theme: string) {
+  function themedLayout(layout: Record<string, unknown>, theme: string, el: Element) {
     const dark = theme === "dark";
-    const font = { color: dark ? "#e6edf3" : "#1a1a1a" };
+    const token = (name: string) => getComputedStyle(el).getPropertyValue(name).trim();
+    const surface = token("--surface") || (dark ? "#161b22" : "white");
+    const font: Record<string, string> = {
+      color: token("--text") || (dark ? "#e6edf3" : "#1a1a1a"),
+    };
+    // Only a page that embeds the chart sets this one.
+    const family = token("--chart-font");
+    if (family) font.family = family;
     const axis = dark
       ? { gridcolor: "#30363d", linecolor: "#30363d", zerolinecolor: "#30363d" }
       : { gridcolor: "#eee", linecolor: "#ddd", zerolinecolor: "#ddd" };
     return {
       ...layout,
       autosize: true,
-      paper_bgcolor: dark ? "#161b22" : "white",
-      plot_bgcolor: dark ? "#161b22" : "white",
+      paper_bgcolor: surface,
+      plot_bgcolor: surface,
       font: { ...(layout.font as Record<string, unknown> | undefined), ...font },
       xaxis: { ...(layout.xaxis as Record<string, unknown> | undefined), ...axis },
       yaxis: { ...(layout.yaxis as Record<string, unknown> | undefined), ...axis },
     };
+  }
+
+  /** Plotly adds its styles to the page, which a shadow root does not see. */
+  function copyPlotlyStyles(el: Element) {
+    const root = el.getRootNode();
+    if (!(root instanceof ShadowRoot) || root.querySelector("style[data-plotly]")) return;
+    const own = document.getElementById("plotly.js-style-global") as HTMLStyleElement | null;
+    const style = document.createElement("style");
+    style.dataset.plotly = "";
+    style.textContent = Array.from(own?.sheet?.cssRules ?? [], (rule) => rule.cssText).join("\n");
+    root.append(style);
   }
 
   function animationFrame(): Promise<void> {
@@ -167,14 +185,17 @@ window.addEventListener('message', function(e) {
       try {
         const Plotly = (await import("plotly.js-dist-min")).default;
         if (cancelled) return;
+        copyPlotlyStyles(plotEl);
         const cloned = cloneSpec(renderSpec);
-        const layout = themedLayout(cloned.layout || {}, currentTheme());
+        const layout = themedLayout(cloned.layout || {}, currentTheme(), plotEl);
         plotEl.removeAllListeners?.("plotly_click");
         await Plotly.react(plotEl, cloned.data || [], layout, {
           responsive: true,
           displayModeBar: true,
           modeBarButtonsToRemove: ["lasso2d", "select2d"],
           displaylogo: false,
+          // On by default, this button uploads the data of the chart to Plotly.
+          showSendToCloud: false,
         });
         if (cancelled) return;
         await animationFrame();

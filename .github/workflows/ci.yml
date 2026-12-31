@@ -84,6 +84,10 @@ jobs:
       - name: Build frontend and copy to FastAPI dirs
         run: bash scripts/build-frontend.sh
 
+      - name: Build embeddable components
+        run: npm run build:embed
+        working-directory: frontend
+
       - name: Run frontend unit tests
         run: npm test
         working-directory: frontend

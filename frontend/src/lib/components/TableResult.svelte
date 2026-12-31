@@ -1,6 +1,6 @@
 <script lang="ts">
   import { sanitizeHtml } from "$lib/utils/markdown";
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
 
   interface Props {
     html: string;
@@ -18,17 +18,23 @@
   let bookmarked = $state(false);
   let reportSaved = $state(false);
   let currentPage = $state(0);
+  let filter = $state("");
+  /** Rows that pass the filter */
+  let totalRows = $state(0);
 
   const PAGE_SIZE = 25;
 
   let sanitized = $derived(sanitizeHtml(html));
 
-  /** Initialize table interactivity after mount. */
-  onMount(() => {
-    if (containerEl) {
-      bindTableSort(containerEl);
-      paginateTable(containerEl);
-    }
+  /** Initialize table interactivity, again for each new table. */
+  $effect(() => {
+    void sanitized;
+    const root = containerEl;
+    if (!root) return;
+    untrack(() => {
+      bindTableSort(root);
+      applyFilter();
+    });
   });
 
   function bindTableSort(root: HTMLElement) {
@@ -73,19 +79,14 @@
     applyPagination();
   }
 
-  function paginateTable(root: HTMLElement) {
-    currentPage = 0;
-    applyPagination();
-  }
-
   function applyPagination() {
     if (!containerEl) return;
     const tbody = containerEl.querySelector("tbody");
-    if (!tbody) return;
+    if (!tbody) {
+      totalRows = 0;
+      return;
+    }
 
-    const rows = Array.from(
-      tbody.querySelectorAll<HTMLElement>("tr:not(.filtered-out)"),
-    );
     const start = currentPage * PAGE_SIZE;
     const end = start + PAGE_SIZE;
 
@@ -99,14 +100,8 @@
         visibleIdx >= start && visibleIdx < end ? "" : "none";
       visibleIdx++;
     });
+    totalRows = visibleIdx;
   }
-
-  let totalRows = $derived.by(() => {
-    if (!containerEl) return 0;
-    const tbody = containerEl.querySelector("tbody");
-    if (!tbody) return 0;
-    return tbody.querySelectorAll("tr:not(.filtered-out)").length;
-  });
 
   let totalPages = $derived(Math.max(1, Math.ceil(totalRows / PAGE_SIZE)));
 
@@ -136,14 +131,9 @@
     setTimeout(() => (reportSaved = false), 1200);
   }
 
-  function handleFilter(e: Event) {
-    if (!containerEl) return;
-    const input = e.target as HTMLInputElement;
-    const term = input.value.toLowerCase();
-    const tbody = containerEl.querySelector("tbody");
-    if (!tbody) return;
-
-    tbody.querySelectorAll("tr").forEach((row) => {
+  function applyFilter() {
+    const term = filter.toLowerCase();
+    containerEl?.querySelectorAll("tbody tr").forEach((row) => {
       const match = !term || row.textContent?.toLowerCase().includes(term);
       row.classList.toggle("filtered-out", !match);
     });
@@ -241,7 +231,8 @@
       <input
         type="text"
         placeholder="Filter rows..."
-        oninput={handleFilter}
+        bind:value={filter}
+        oninput={applyFilter}
         class="border border-border bg-bg text-text-primary
           placeholder:text-text-secondary
           focus:outline-none focus:border-teal focus:shadow-[0_0_0_1px_rgba(21,168,168,0.2)]"
@@ -289,7 +280,7 @@
         [&_table]:w-full [&_table]:border-collapse
         [&_th]:text-left
         [&_td]:border-b [&_td]:border-border"
-      style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 0.82rem;"
+      style="font-family: var(--font-family-mono, 'JetBrains Mono', ui-monospace, monospace); font-size: 0.82rem;"
     >
       {@html sanitized}
     </div>

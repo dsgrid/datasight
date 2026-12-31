@@ -2,8 +2,12 @@
 
 /* ── Design tokens (theme-aware via CSS variables) ── */
 
-:root {
+/* `:host` is a custom element of `src/embed`. A page can set these on it to change them. */
+:root,
+:host {
   --navy: #023d60;
+  --table-header: var(--navy);
+  --table-header-hover: #034b75;
   --cream: #e7e1cf;
   --teal: #15a8a8;
   --orange: #fe5d26;
@@ -23,7 +27,11 @@
   --sidebar-width: 300px;
 }
 
-[data-theme="dark"] {
+/* Not on any other element with the attribute: it would hide what a page has set. */
+:root[data-theme="dark"],
+:host([data-theme="dark"]) {
+  --table-header: #1a3a52;
+  --table-header-hover: #224a66;
   --bg: #0d1117;
   --surface: #161b22;
   --surface-alt: #1c2129;
@@ -155,8 +163,13 @@ form,
 
 /* ── Table result styling ── */
 
+/* The server's HTML has a toolbar for pages without this component, which has its own. */
+.result-table .table-toolbar {
+  display: none;
+}
+
 .result-table th {
-  background: var(--navy) !important;
+  background: var(--table-header) !important;
   color: var(--cream) !important;
   padding: 8px 12px;
   font-weight: 500;
@@ -169,15 +182,7 @@ form,
 }
 
 .result-table th:hover {
-  background: #034b75 !important;
-}
-
-[data-theme="dark"] .result-table th {
-  background: #1a3a52 !important;
-}
-
-[data-theme="dark"] .result-table th:hover {
-  background: #224a66 !important;
+  background: var(--table-header-hover) !important;
 }
 
 .result-table td {

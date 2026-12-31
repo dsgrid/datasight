@@ -8,6 +8,7 @@
   import { rerunDashboardCards, saveDashboard } from "$lib/api/dashboard";
   import type { DashboardItem } from "$lib/stores/dashboard.svelte";
   import { sanitizeHtml } from "$lib/utils/markdown";
+  import { settingsStore } from "$lib/stores/settings.svelte";
   import { toastStore } from "$lib/stores/toast.svelte";
   import { isDeckSpec } from "$lib/map/renderDeckMap";
   import DeckMap from "./DeckMap.svelte";
@@ -256,7 +257,11 @@
       </div>
     {/if}
     {#if item.type === "chart" && isDeckSpec(item.render_plotly_spec)}
-      <DeckMap spec={item.render_plotly_spec} className="w-full h-full min-h-[300px] border-0" />
+      <DeckMap
+        spec={item.render_plotly_spec}
+        className="w-full h-full min-h-[300px] border-0"
+        streetBasemap={settingsStore.streetBasemap}
+      />
     {:else if item.type === "chart" && (item.html || item.render_plotly_spec)}
       <PlotlyChart
         html={item.html || ""}

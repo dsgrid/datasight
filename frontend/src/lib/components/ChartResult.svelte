@@ -1,5 +1,6 @@
 <script lang="ts">
   import { isDeckSpec } from "$lib/map/renderDeckMap";
+  import { settingsStore } from "$lib/stores/settings.svelte";
   import DeckMap from "./DeckMap.svelte";
   import PlotlyChart from "./PlotlyChart.svelte";
 
@@ -76,7 +77,7 @@
   {/if}
 
   {#if isDeckSpec(plotlySpec)}
-    <DeckMap spec={plotlySpec} />
+    <DeckMap spec={plotlySpec} streetBasemap={settingsStore.streetBasemap} />
   {:else}
     <PlotlyChart
       {html}

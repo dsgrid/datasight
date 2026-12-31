@@ -423,10 +423,12 @@ function div(css: string, text = ""): HTMLDivElement {
 }
 
 function panelCss(theme: string): string {
+  // The design tokens of the app. Exported pages may have none.
+  const [surface, text, border] =
+    theme === "dark" ? ["#161b22", "#e6edf3", "#30363d"] : ["#fff", "#1a1a1a", "#ddd"];
   const colors =
-    theme === "dark"
-      ? "background:rgba(22,27,34,.92);color:#e6edf3;border:1px solid #30363d;"
-      : "background:rgba(255,255,255,.92);color:#1a1a1a;border:1px solid #ddd;";
+    `background:color-mix(in srgb,var(--surface,${surface}) 92%,transparent);` +
+    `color:var(--text,${text});border:1px solid var(--border,${border});`;
   return `${colors}position:absolute;z-index:3;border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.45;`;
 }
 
