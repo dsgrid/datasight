@@ -3,10 +3,11 @@ import type { DashboardData } from "$lib/api/dashboard";
 const escapeHtml = (text: string) =>
   text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
-/** A model may have written the charts and notes. Whatever is in them, the page loads nothing. */
+/** A model may have written the charts and notes. Whatever is in them, the page loads and sends nothing. */
 const POLICY =
   "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline'; " +
-  "img-src data: blob:; font-src data:; connect-src data: blob:; worker-src data: blob:";
+  "img-src data: blob:; font-src data:; connect-src data: blob:; worker-src data: blob:; " +
+  "form-action 'none'; base-uri 'none'";
 
 /**
  * One HTML file that shows a dashboard, with its data and without a server or the internet.

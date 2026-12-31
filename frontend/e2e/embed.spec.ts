@@ -248,10 +248,97 @@ test("an exported dashboard opens as a file, and only shows", async ({ page, con
   expect(errors).toEqual([]);
   // The policy of the page stops even the picture in the note, which could carry data away.
   expect(requests.filter((url) => /^https?:/.test(url))).toEqual(["https://example.org/a.png csp"]);
+  // Nor can a form in a note send anything.
+  const sent = await shown.evaluate(
+    () =>
+      new Promise((resolve) => {
+        document.addEventListener("securitypolicyviolation", (e) => resolve(e.effectiveDirective));
+        const form = Object.assign(document.createElement("form"), { action: "https://example.org/" });
+        document.body.append(form);
+        form.submit();
+        setTimeout(() => resolve("sent"), 1000);
+      }),
+  );
+  expect(sent).toBe("form-action");
 });
 
 test("a table can leave its download to the page", async ({ page }) => {
   await open(page, `<datasight-table no-csv html="${table([1]).replaceAll('"', "&quot;")}"></datasight-table>`);
   await expect(page.locator("datasight-table")).toContainText("1 row");
   await expect(page.locator("datasight-table").getByText("Download CSV")).toHaveCount(0);
+});
+
+/** A page whose cards have only SQL. Card 2 has no column `fuel`, and `slow` waits for `window.go`. */
+const LATER = (data: unknown) => `<script>
+  const own = document.querySelector("datasight-dashboard");
+  window.saved = []; window.ran = []; window.cleared = [];
+  const gate = new Promise((ok) => { window.go = ok });
+  own.host = {
+    save: async (data) => { window.saved.push(structuredClone(data)) },
+    clear: async () => { window.cleared.push(true) },
+    runCard: async (item, filters) => {
+      window.ran.push({ sql: item.sql, filters: filters.map((f) => f.column) });
+      if (item.sql === "slow") await gate;
+      const columns = item.id === 2 ? ["mwh"] : ["fuel", "mwh"];
+      if (filters.some((f) => !columns.includes(f.column))) return { ok: false, error: "no column", meta: { error: "no column" } };
+      return { ok: true, html: "<table><tbody><tr><td>" + item.sql + "</td></tr></tbody></table>", meta: { columns } };
+    },
+  };
+  own.data = ${JSON.stringify(data)};
+</script>`;
+const TABLES = [
+  { id: 1, type: "table", sql: "one" },
+  { id: 2, type: "table", sql: "two" },
+];
+const FILTER = { id: 1, column: "fuel", operator: "eq", value: "wind", scope: { type: "all" } };
+
+test("a dashboard keeps its filters when it opens, and runs each card once", async ({ page }) => {
+  await open(page, `<datasight-dashboard></datasight-dashboard>${LATER({ items: TABLES, columns: 0, filters: [FILTER] })}`);
+  const own = page.locator("datasight-dashboard");
+  await expect(own.locator("td")).toHaveText(["one", "two"]);
+  await page.waitForTimeout(200);
+  expect(await asks(page, "saved")).toEqual([]);
+  expect(await own.evaluate((el) => (el as any).data.filters.length)).toBe(1);
+  // The second one fails with a filter on a column that it does not have, and then runs without.
+  expect(await asks(page, "ran")).toEqual([
+    { sql: "one", filters: ["fuel"] },
+    { sql: "two", filters: ["fuel"] },
+    { sql: "two", filters: [] },
+  ]);
+});
+
+test("another dashboard replaces all of the one before", async ({ page }) => {
+  const note = (markdown: string) => ({ id: 9, type: "note", markdown });
+  const section = (markdown: string) => ({ id: 8, type: "section", markdown });
+  const first = { items: [{ ...TABLES[0], sql: "slow" }, note("old note"), section("old section")], columns: 0 };
+  await open(page, `<datasight-dashboard></datasight-dashboard>${LATER(first)}`);
+  const own = page.locator("datasight-dashboard");
+  await expect(own).toContainText("old section");
+  await own.evaluate((el, items) => Object.assign(el, { data: { items, columns: 0 } }), [
+    TABLES[0],
+    note("new note"),
+    section("new section"),
+  ]);
+  await expect(own.locator("td")).toHaveText("one");
+  await page.evaluate(() => (window as any).go());
+  await page.waitForTimeout(200);
+  await expect(own.locator("td")).toHaveText("one");
+  await expect(own).toContainText("new section");
+  await expect(own.locator("textarea").first()).toHaveValue("new note");
+});
+
+test("a dashboard keeps its changes when it moves or gets another host", async ({ page }) => {
+  await open(page, `<datasight-dashboard></datasight-dashboard><main></main>${LATER({ items: TABLES, columns: 0 })}`);
+  const own = page.locator("datasight-dashboard");
+  await expect(own.locator("td")).toHaveText(["one", "two"]);
+  await own.getByText("+ Note").click();
+  await own.evaluate((el) => document.querySelector("main")!.append(el));
+  await expect(own.locator("textarea")).toHaveCount(1);
+  await own.evaluate((el) => Object.assign(el, { host: { ...(el as any).host } }));
+  await expect(own.locator("textarea")).toHaveCount(1);
+  await expect(own.locator("td")).toHaveText(["one", "two"]);
+  expect(await asks(page, "ran")).toHaveLength(2);
+  page.on("dialog", (dialog) => dialog.accept());
+  await own.getByText("Clear Dashboard").click();
+  await expect.poll(async () => (await asks(page, "cleared")).length).toBe(1);
 });

@@ -15,8 +15,8 @@
   let { item, index, onDragStart, onDragOver, onDrop }: Props = $props();
 
   let dragOver = $state(false);
-  // svelte-ignore state_referenced_locally
-  let markdown = $state(item.markdown || "");
+  // Follows the item, which another dashboard can replace, and is changed by typing.
+  let markdown = $derived(item.markdown || "");
 
   let renderedHtml = $derived(renderMarkdown(markdown));
 

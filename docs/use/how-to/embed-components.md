@@ -93,6 +93,7 @@ const dashboard = document.querySelector("datasight-dashboard");
 dashboard.host = {
   // Called after each change
   save: async (data) => { /* store data */ },
+  clear: async () => { /* optional: delete it. Without this, an empty one is saved */ },
   // Run the SQL of a card, with filters on the columns of its result
   runCard: async (item, filters) => ({
     ok: true,

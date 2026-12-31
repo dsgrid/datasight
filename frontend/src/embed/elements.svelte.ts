@@ -10,6 +10,7 @@ import appCss from "../app.css?inline";
 import TableResult from "$lib/components/TableResult.svelte";
 import {
   applyDashboardData,
+  dashboardData,
   rerunDashboardCards,
   setDashboardHost,
   type DashboardData,
@@ -51,6 +52,11 @@ abstract class DatasightElement extends HTMLElement {
     shadow.adoptedStyleSheets = sheets;
     this.#root.style.cssText = "height:100%;color:var(--text);font-family:var(--font-family-sans)";
     shadow.append(this.#root);
+  }
+
+  /** False while the properties from before this script are taken over */
+  protected get isShown(): boolean {
+    return this.#view !== null;
   }
 
   /** Mount the component. Its props are getters, so that it follows changes. */
@@ -186,22 +192,33 @@ export class DatasightDashboard extends DatasightElement {
 
   set host(value: DashboardHost | null) {
     this.#host = value;
-    if (this.isConnected) this.#open();
+    if (this.isShown) this.#run();
   }
 
+  /** With what the user has changed since */
   get data(): DashboardData {
-    return this.#data;
+    return this.isShown ? ($state.snapshot(dashboardData()) as DashboardData) : this.#data;
   }
 
   /** Cards with SQL and without `html` or `render_plotly_spec` run at once. */
   set data(value: DashboardData) {
     this.#data = value;
-    if (this.isConnected) this.#open();
+    if (this.isShown) this.#open();
+  }
+
+  disconnectedCallback(): void {
+    // It may only move to another place.
+    this.#data = this.data;
+    super.disconnectedCallback();
   }
 
   #open(): void {
-    setDashboardHost(this.#host && plain(this.#host));
     applyDashboardData(this.#data);
+    this.#run();
+  }
+
+  #run(): void {
+    setDashboardHost(this.#host && plain(this.#host));
     void rerunDashboardCards(undefined, { missing: true });
   }
 
@@ -217,6 +234,7 @@ export class DatasightDashboard extends DatasightElement {
 function plain(host: DashboardHost): DashboardHost {
   return {
     save: (data) => host.save($state.snapshot(data) as DashboardData),
+    clear: host.clear && (() => host.clear!()),
     runCard: (item, filters) =>
       host.runCard($state.snapshot(item) as typeof item, $state.snapshot(filters) as typeof filters),
     filterValues:

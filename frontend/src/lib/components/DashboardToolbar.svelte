@@ -4,6 +4,7 @@
     getAllCardColumns,
     getCardColumns,
     getValidDashboardFilters,
+    hasCardColumns,
     isFilterableCard,
   } from "$lib/stores/dashboard.svelte";
   import {
@@ -132,6 +133,8 @@
   });
 
   $effect(() => {
+    // A card that has not run yet may have the column of a filter.
+    if (dashboardStore.pinnedItems.some((i) => isFilterableCard(i) && !hasCardColumns(i))) return;
     const validFilters = getValidDashboardFilters(dashboardStore.filters, filterableColumns);
     if (validFilters.length !== dashboardStore.filters.length) {
       dashboardStore.filters = validFilters;

@@ -4,6 +4,7 @@ import {
   dashboardStore,
   filtersForCard,
   getAllCardColumns,
+  hasCardColumns,
 } from "$lib/stores/dashboard.svelte";
 import type { DashboardFilter, DashboardItem } from "$lib/stores/dashboard.svelte";
 
@@ -49,15 +50,19 @@ export interface DashboardHost {
 }
 
 let host: DashboardHost | null = null;
+/** The run that counts. A newer one, another dashboard or another host ends those before. */
+let currentRun = 0;
 
 /** Without a host, a dashboard can only be read. */
 export function setDashboardHost(value: DashboardHost | null): void {
   host = value;
+  currentRun++;
   dashboardStore.readonly = value === null;
   dashboardStore.canExport = Boolean(value?.export);
 }
 
 export function applyDashboardData(data: DashboardData): void {
+  currentRun++;
   dashboardStore.pinnedItems = data.items;
   dashboardStore.columns = data.columns;
   dashboardStore.filters = (data.filters || []).map((f) => ({
@@ -96,17 +101,43 @@ export async function exportDashboard(): Promise<string> {
   return host.export(dashboardData());
 }
 
+/**
+ * The columns of a card that has never run are unknown, so a filter may not fit it. If it
+ * fails, run it without filters, and then with those that do fit.
+ */
+async function runCard(
+  from: DashboardHost,
+  item: DashboardItem,
+  filters: DashboardFilter[],
+): Promise<RunCardResponse> {
+  const applied = filtersForCard(item, filters);
+  const result = await from.runCard(item, applied);
+  if (result.ok || applied.length === 0 || hasCardColumns(item)) return result;
+  const bare = await from.runCard(item, []);
+  if (!bare.ok) return result;
+  const known = {
+    ...item,
+    source_meta: { question: "", resultType: item.type, meta: bare.meta },
+  };
+  const fitting = filtersForCard(known, filters);
+  if (fitting.length === applied.length) return result;
+  return fitting.length > 0 ? from.runCard(item, fitting) : bare;
+}
+
 /** Run the cards again. Only those that have never run if `missing`, which saves nothing. */
 export async function rerunDashboardCards(
   filters: DashboardFilter[] = dashboardStore.filters,
   { missing = false } = {},
 ): Promise<void> {
   if (!host) return;
+  const from = host;
+  const run = ++currentRun;
   const items = dashboardStore.pinnedItems;
   for (const item of items) {
     if (!item.sql || (item.type !== "chart" && item.type !== "table")) continue;
     if (missing && (item.html !== undefined || item.render_plotly_spec !== undefined)) continue;
-    const result = await host.runCard(item, filtersForCard(item, filters));
+    const result = await runCard(from, item, filters);
+    if (run !== currentRun) return;
     if (!result.html && !result.plotly_spec && !result.meta) continue;
     // A successful run with nothing to draw (no rows) clears the old drawing; a
     // failed one keeps it. null, unlike undefined, survives saving.
